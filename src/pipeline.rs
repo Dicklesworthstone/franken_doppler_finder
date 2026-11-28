@@ -1,5 +1,6 @@
 //! `fdop locate`: media file + dates + coarse US region -> location, radius, map, place.
 
+pub use crate::analysis_window::AnalysisWindow;
 use fdop_core::curvematch;
 use fdop_core::detect::{self, DetectParams, Detection};
 use fdop_core::measure::{self, MeasureParams, MeasuredEvent};
@@ -22,6 +23,7 @@ use std::time::{Duration, Instant};
 pub struct LocateArgs {
     pub media: PathBuf,
     pub audio_selection: audio::AudioSelection,
+    pub analysis_window: AnalysisWindow,
     /// Recover a single usable channel before searching, if the downmix has fewer than two aircraft.
     pub auto_channel: bool,
     /// Recover one complete audio source across tracks and channels before searching.
@@ -291,6 +293,28 @@ fn media_metadata_start_window(
         decoded_duration
     };
     metadata_start_window(full, creation, duration, tolerance)
+}
+
+fn analysis_metadata_start_window(
+    original_window: (f64, f64),
+    info: &audio::MediaInfo,
+    decoded_duration: f64,
+    tolerance: f64,
+    window: AnalysisWindow,
+) -> Result<Option<(f64, f64)>, String> {
+    // A capped decode cannot identify the file's end. Without its original duration,
+    // treating a creation tag as the excerpt's end could exclude the true clock.
+    if window.duration_s.is_some() && (!info.duration_s.is_finite() || info.duration_s <= 0.0) {
+        return Ok(None);
+    }
+    media_metadata_start_window(
+        original_window,
+        info,
+        window.offset_s + decoded_duration,
+        tolerance,
+    )
+    .map(|clock| window.shift_clock(clock))
+    .transpose()
 }
 
 const MAX_WIND_GATE_ALLOWANCE_MPS: f64 = 10.0;
@@ -894,7 +918,7 @@ fn curve_support_at(
         return (
             false,
             format!(
-                "logged curves could not be scored at the trace answer's place and recording start {}; the standing curve's start is {}",
+                "logged curves could not be scored at the trace answer's place and analysis start {}; the standing curve's analysis start is {}",
                 iso_utc(clock),
                 iso_utc(verdict.clock_unix),
             ),
@@ -913,7 +937,7 @@ fn curve_support_at(
     (
         supported,
         format!(
-            "logged curves at the trace answer's exact place and recording start {}: {} independent flyovers (need 2), {:.2} nats, {lead:+.2} over the best decoy (must exceed {:+.1}), {gap:.2} below the best curve match (at most {:.1}); the standing curve's start is {}",
+            "logged curves at the trace answer's exact place and analysis start {}: {} independent flyovers (need 2), {:.2} nats, {lead:+.2} over the best decoy (must exceed {:+.1}), {gap:.2} below the best curve match (at most {:.1}); the standing curve's analysis start is {}",
             iso_utc(clock),
             at.n_heard,
             at.evidence,
@@ -1137,6 +1161,7 @@ fn curve_only_answer(
     confidence: &str,
     flights: &str,
     trace_summary: &str,
+    media_offset_s: f64,
 ) -> Answer {
     Answer {
         lat: v.lat,
@@ -1150,7 +1175,7 @@ fn curve_only_answer(
         confidence: confidence.into(),
         verdict: format!(
             "from the curve match; {trace_summary}. Logged Doppler curves of {flights} at one place and one recording clock (start {}): {}. {CURVE_ALONE_LOW}",
-            iso_utc(v.clock_unix), v.why
+            iso_utc(v.clock_unix - media_offset_s), v.why
         ),
         gates: vec![("curve match".into(), v.stands, v.why.clone())],
     }
@@ -1546,7 +1571,8 @@ fn decoy_gate(evidence: ClockEvidence, runs: &[(f64, Option<ClockEvidence>)]) ->
 /// 2026-11-08T17:51Z).
 fn decoy_args(a: &LocateArgs, t0: f64, tol: f64, shift: f64, run_dir: &Path) -> LocateArgs {
     let mut d = a.clone();
-    d.start = Some((t0 + shift).to_string());
+    // t0 is the analyzed window's clock; --start remains the original file clock.
+    d.start = Some((t0 + shift - a.analysis_window.offset_s).to_string());
     d.clock_tol_s = tol;
     d.out = Some(run_dir.join(format!("decoy_clock_{:+.0}h", shift / 3600.0)));
     d.quiet = true;
@@ -2015,6 +2041,10 @@ fn locate_with_clock(
     // and requests no tiles or place names for a place nobody asked about.
     let extras = !decoy;
     // ---- inputs -------------------------------------------------------------------------
+    a.analysis_window.validate()?;
+    if a.analysis_window.is_partial() && (a.auto_channel || a.auto_audio) {
+        return Err("--offset and --duration require an explicitly selected audio source; they cannot be combined with --auto-channel or --auto-audio".into());
+    }
     if a.auto_channel && a.audio_selection.channel.is_some() {
         return Err("--auto-channel cannot be combined with --audio-channel".into());
     }
@@ -2092,18 +2122,19 @@ fn locate_with_clock(
         .map(parse_iso_utc)
         .transpose()
         .map_err(|e| format!("--start: {e}"))?;
-    let full_window = requested_start_window(
+    let original_window = requested_start_window(
         start_window(d0, d1, region.utc_offset_h),
         given_start,
         a.clock_tol_s,
     )?;
+    let full_window = a.analysis_window.shift_clock(original_window)?;
     // Archive and weather coverage follow the selected audio, not a longer video or a
     // missing/incorrect duration tag. Decode before publication clipping; weather still
     // overlaps detection and measurement. Metadata retains both start/end conventions.
     let t = Instant::now();
     let mut x = match probe.as_ref() {
         Some(probe) if !a.auto_audio => {
-            audio::decode_probed(probe, 0.0, None, a.sr, a.audio_selection)?
+            audio::decode_probed(probe, a.analysis_window.offset_s, a.analysis_window.duration_s, a.sr, a.audio_selection)?
         }
         // Whole-source recovery records decode failures and can continue to another track.
         _ => Vec::new(),
@@ -2145,6 +2176,14 @@ fn locate_with_clock(
         ));
     }
     let dur = recording.map_or_else(|| x.len() as f64 / a.sr as f64, |r| r.duration_s);
+    if a.analysis_window.is_partial() && dur <= 0.0 {
+        return Err("the selected analysis window contains no decoded audio".into());
+    }
+    if a.analysis_window.is_partial() {
+        let notice = a.analysis_window.notice(dur);
+        log.say(&notice);
+        warnings.push(notice);
+    }
     let low_band = match recording {
         Some(r) => r.low_band_warning.map(str::to_owned),
         None => low_band_warning(&x, a.sr),
@@ -2158,10 +2197,18 @@ fn locate_with_clock(
         timings.insert("decode_s".into(), json!(decode_s));
     }
     let metadata_window = if given_start.is_none() && !a.ignore_metadata_time {
-        media_metadata_start_window(full_window, &info, dur, a.clock_tol_s)
+        analysis_metadata_start_window(original_window, &info, dur, a.clock_tol_s, a.analysis_window)?
     } else {
         None
     };
+    if a.analysis_window.duration_s.is_some()
+        && given_start.is_none()
+        && !a.ignore_metadata_time
+        && info.creation_unix.is_some()
+        && (!info.duration_s.is_finite() || info.duration_s <= 0.0)
+    {
+        warnings.push("creation_time was not used to narrow this partial analysis: the original media duration is unavailable, so its end-time convention cannot be bounded".into());
+    }
     // Measurement and weather can widen this footprint. Even the smallest search
     // needs the normal catalogue padding around the requested observer region.
     let minimum_box = search_data_bounds(region.bbox, &[], None).1;
@@ -2172,11 +2219,16 @@ fn locate_with_clock(
     }
     let mut checked_box = minimum_box;
     let mut metadata_fallback = metadata_window.is_some() && !meta_window;
+    let clock_label = if a.analysis_window.is_partial() {
+        "analysis window"
+    } else {
+        "recording"
+    };
     let describe_window = |w: &PublishedWindow, metadata: bool, fallback: bool| {
         let (lo, hi) = w.clock;
         let mut note = if metadata {
             format!(
-                "recording start in [{}, {}] from the file's creation_time {} (start or end convention, +-{:.0} s); full-day fallback if neither search finds an answer",
+                "{clock_label} start in [{}, {}] from the file's creation_time {} (start or end convention, +-{:.0} s); full-day fallback if neither search finds an answer",
                 iso_utc(lo),
                 iso_utc(hi),
                 iso_utc(info.creation_unix.unwrap()),
@@ -2184,7 +2236,7 @@ fn locate_with_clock(
             )
         } else if let Some(t) = given_start {
             format!(
-                "recording start between {} and {} (--start {} +- {:.0} s, within local dates {})",
+                "{clock_label} start between {} and {} (--start {} +- {:.0} s for the original file, within local dates {})",
                 iso_utc(lo),
                 iso_utc(hi),
                 iso_utc(t),
@@ -2193,13 +2245,13 @@ fn locate_with_clock(
             )
         } else if fallback {
             format!(
-                "recording start between {} and {} (full date window after the creation_time window could not locate the recording)",
+                "{clock_label} start between {} and {} (full date window after the creation_time window could not locate the recording)",
                 iso_utc(lo),
                 iso_utc(hi)
             )
         } else {
             format!(
-                "recording start between {} and {} (local dates {} at UTC{:+}..{:+})",
+                "{clock_label} start between {} and {} (original file's local dates {} at UTC{:+}..{:+})",
                 iso_utc(lo),
                 iso_utc(hi),
                 a.dates,
@@ -2220,6 +2272,12 @@ fn locate_with_clock(
     let output = reserve_output(a.out.as_deref(), &default_run_dir(&a.media))?;
     let run_dir = output.path.clone();
     *claimed_dir = Some(output);
+    if a.analysis_window.is_partial() {
+        write_json(
+            &run_dir.join("analysis_window.json"),
+            &a.analysis_window.summary(dur),
+        )?;
+    }
     let mut weather_rx = start_weather(a, region.bbox, &archive, dur, &curve_params, &[]);
     let mut curve_clock = archive.clock;
     // whether `curve_clock` is the creation_time window; it stays so if a wider retry keeps the
@@ -2578,7 +2636,7 @@ fn locate_with_clock(
             image_skipped_for_window = false;
             let t = Instant::now();
             let selection = audio::AudioSelection { stream: info.audio_stream, channel: info.audio_channel };
-            match audio::decode_probed(probe, 0.0, None, a.sr, selection)
+            match audio::decode_probed(probe, a.analysis_window.offset_s, a.analysis_window.duration_s, a.sr, selection)
                 .and_then(|pcm| curvematch::build_image(&pcm, a.sr, &curve_params))
             {
                 Ok(im) => curve_image = Some(im),
@@ -2652,7 +2710,7 @@ fn locate_with_clock(
             // Move the actual searched interval, including when publication or the dates
             // narrowed the explicitly requested start. The controls need the same width.
             let (centre, tol) = searched_clock_centre(archive.clock);
-            let dates = start_window(d0, d1, region.utc_offset_h);
+            let dates = a.analysis_window.shift_clock(start_window(d0, d1, region.utc_offset_h))?;
             let recording = PreparedRecording {
                 info: &info,
                 duration_s: dur,
@@ -3113,7 +3171,7 @@ fn locate_with_clock(
             (call, standing, curve.as_ref())
         {
             discarded_trace = Some(json!({
-                "lat": lat, "lon": lon, "recording_start_utc": iso_utc(trace_clock),
+                "lat": lat, "lon": lon, "recording_start_utc": iso_utc(trace_clock - a.analysis_window.offset_s),
                 "confidence": trace_confidence, "gates": gates,
             }));
             let trace_note = format!(
@@ -3121,7 +3179,7 @@ fn locate_with_clock(
                 fdop_types::geo::haversine_m(lat, lon, v.lat, v.lon) / 1000.0
             );
             (
-                curve_only_answer(v, confidence, &curve_flights(r), &trace_note),
+                curve_only_answer(v, confidence, &curve_flights(r), &trace_note, a.analysis_window.offset_s),
                 v.n_heard,
             )
         } else {
@@ -3162,7 +3220,7 @@ fn locate_with_clock(
                         ))
                         .collect::<Vec<_>>()
                         .join(", "),
-                    iso_utc(trace_clock)
+                    iso_utc(trace_clock - a.analysis_window.offset_s)
                 ),
             );
             (
@@ -3215,7 +3273,7 @@ fn locate_with_clock(
                 evidence_nats: cnd.score,
                 n_explained: cnd.n_explained,
                 unheard: cnd.unheard_close_passes.len(),
-                recording_start_utc: iso_utc(cnd.t_start_utc),
+                recording_start_utc: iso_utc(cnd.t_start_utc - a.analysis_window.offset_s),
                 matches: cnd
                     .events
                     .iter()
@@ -3349,6 +3407,7 @@ fn locate_with_clock(
             assessment.confidence,
             &curve_flights(r),
             &format!("the trace search found no candidate ({} usable flyover events)", sevs.len()),
+            a.analysis_window.offset_s,
         );
         report.place = Some(place.clone());
         draw_map(
@@ -3451,6 +3510,9 @@ fn locate_with_clock(
         })),
         "log": log.lines(),
     });
+    if a.analysis_window.is_partial() {
+        report.extra["analysis_window"] = a.analysis_window.summary(dur);
+    }
     if let Some(diagnostic) = discarded_trace {
         report.extra["discarded_trace"] = diagnostic;
     }
@@ -4922,6 +4984,7 @@ mod tests {
         LocateArgs {
             media: dir.join("recording.mka"),
             audio_selection: audio::AudioSelection::default(),
+            analysis_window: AnalysisWindow::default(),
             auto_channel: false,
             auto_audio: false,
             dates: "2026-09-07..2026-09-09".into(),
@@ -4958,6 +5021,82 @@ mod tests {
                     assert!(error.contains("not a file"), "{error}");
                 }
             }
+        }
+        assert!(!args.out.as_ref().unwrap().exists());
+    }
+
+    #[test]
+    fn analysis_window_preserves_original_dates_metadata_and_decoy_clocks() {
+        let mut args = offline_test_args("selected-window-clocks");
+        args.analysis_window = AnalysisWindow {
+            offset_s: 7200.25,
+            duration_s: Some(120.0),
+        };
+        let day = unix_from_utc(2026, 9, 8, 0, 0, 0.0);
+        // The file begins before midnight and the selected audio falls on the next day.
+        let original = day + 23.0 * 3600.0;
+        let dates = (day, day + 86_400.0);
+        let full = requested_start_window(dates, Some(original), 60.0).unwrap();
+        let selected = args.analysis_window.shift_clock(full).unwrap();
+        assert_eq!(selected, (original + 7140.25, original + 7260.25));
+        assert!(selected.0 > dates.1);
+        let info = audio::MediaInfo {
+            creation_unix: Some(original + 10_000.0),
+            duration_s: 10_000.0,
+            ..Default::default()
+        };
+        let metadata =
+            analysis_metadata_start_window(dates, &info, 120.0, 60.0, args.analysis_window)
+                .unwrap()
+                .unwrap();
+        assert_eq!(metadata.0, original - 60.0 + args.analysis_window.offset_s);
+        assert_eq!(metadata.1, dates.1 + args.analysis_window.offset_s);
+        let unknown = audio::MediaInfo {
+            duration_s: f64::NAN,
+            ..info.clone()
+        };
+        assert!(
+            analysis_metadata_start_window(dates, &unknown, 120.0, 60.0, args.analysis_window)
+                .unwrap()
+                .is_none()
+        );
+
+        let centre = original + args.analysis_window.offset_s;
+        let decoy = decoy_args(&args, centre, 60.0, 3600.0, Path::new("run"));
+        let decoy_original = parse_iso_utc(decoy.start.as_deref().unwrap()).unwrap();
+        assert_eq!(decoy_original, original + 3600.0);
+        assert_eq!(
+            decoy
+                .analysis_window
+                .shift_clock((decoy_original, decoy_original))
+                .unwrap()
+                .0,
+            centre + 3600.0,
+            "a recursive control must not apply the offset twice"
+        );
+    }
+
+    #[test]
+    fn invalid_analysis_windows_fail_before_opening_media() {
+        let mut args = offline_test_args("invalid-analysis-window");
+        args.analysis_window.offset_s = f64::NAN;
+        assert!(
+            locate(&args, &Log::new(true))
+                .unwrap_err()
+                .contains("--offset")
+        );
+        args.analysis_window = AnalysisWindow {
+            offset_s: 30.0,
+            duration_s: Some(60.0),
+        };
+        for (auto_channel, auto_audio) in [(true, false), (false, true)] {
+            args.auto_channel = auto_channel;
+            args.auto_audio = auto_audio;
+            assert!(
+                locate(&args, &Log::new(true))
+                    .unwrap_err()
+                    .contains("explicitly selected audio source")
+            );
         }
         assert!(!args.out.as_ref().unwrap().exists());
     }
@@ -5558,25 +5697,38 @@ mod tests {
 
     #[test]
     fn offline_metadata_locates_with_only_its_archive_day() {
-        offline_location_with_selected_audio(false, false);
+        offline_location_with_selected_audio(false, false, false);
     }
 
     #[test]
     fn selected_audio_does_not_require_the_longer_videos_unpublished_day() {
-        offline_location_with_selected_audio(true, false);
+        offline_location_with_selected_audio(true, false, false);
     }
 
     #[test]
     fn offline_tonal_jets_locate_with_expanded_catalogue() {
         // Synthetic harmonic flyovers with jet-labelled tracks exercise policy wiring,
         // not a jet-specific acoustic model or evidence of real-recording performance.
-        offline_location_with_selected_audio(false, true);
+        offline_location_with_selected_audio(false, true, false);
     }
 
-    fn offline_location_with_selected_audio(long_video: bool, include_jets: bool) {
+    #[test]
+    #[ignore = "requires ffmpeg, ffprobe and the complete offline location search"]
+    fn offline_selected_window_recovers_original_recording_clock() {
+        offline_location_with_selected_audio(false, false, true);
+    }
+
+    fn offline_location_with_selected_audio(
+        long_video: bool,
+        include_jets: bool,
+        selected_window: bool,
+    ) {
         use fdop_types::geo::{Enu, ecef_to_geodetic, haversine_m};
         use fdop_types::store::{FlightLeg, TrackPoint, alt_src};
-        let mut a = offline_test_args(if include_jets {
+        assert!(!(long_video && selected_window));
+        let mut a = offline_test_args(if selected_window {
+            "selected-window"
+        } else if include_jets {
             "tonal-jets"
         } else if long_video {
             "selected-audio"
@@ -5589,6 +5741,17 @@ mod tests {
         let atmo = fdop_types::atmo::StandardAtmosphere::new(15.0, 0.0, 0.5);
         let fixture =
             crate::selftest::synthesize(a.media.parent().unwrap(), &atmo, &|_| {}).unwrap();
+        let original_start = if selected_window {
+            a.analysis_window = AnalysisWindow {
+                offset_s: 60.5,
+                duration_s: Some(fixture.duration),
+            };
+            let start = fixture.start - a.analysis_window.offset_s;
+            a.start = Some(start.to_string());
+            start
+        } else {
+            fixture.start
+        };
         let mut mux = std::process::Command::new("ffmpeg");
         mux.args(["-nostdin", "-v", "error", "-i"])
             .arg(&fixture.wav);
@@ -5611,10 +5774,17 @@ mod tests {
             ]);
             fixture.start + 28_800.0
         } else {
-            fixture.start
+            original_start
         };
+        if selected_window {
+            // Move only the media's origin. The original physical waveforms and
+            // UTC flight tracks remain unchanged, and PCM encoding is lossless.
+            mux.args(["-af", "adelay=60500:all=1", "-c:a", "pcm_s16le"]);
+        } else {
+            mux.args(["-c:a", "copy"]);
+        }
         let mux = mux
-            .args(["-c:a", "copy", "-metadata"])
+            .arg("-metadata")
             .arg(format!("creation_time={}", iso_utc(creation)))
             .arg(&a.media)
             .output()
@@ -5626,6 +5796,22 @@ mod tests {
         );
         let info = audio::probe(&a.media).unwrap();
         assert_eq!(info.creation_unix, Some(creation));
+        if selected_window {
+            assert!((info.duration_s - fixture.duration - 60.5).abs() < 0.001);
+            let selected = audio::decode_with_selection(
+                &a.media,
+                a.analysis_window.offset_s,
+                a.analysis_window.duration_s,
+                a.sr,
+                a.audio_selection,
+            )
+            .unwrap();
+            assert_eq!(
+                selected,
+                audio::decode(&fixture.wav, 0.0, None, a.sr).unwrap(),
+                "selecting the delayed physical fixture must preserve every audio sample"
+            );
+        }
         if long_video {
             let midnight = unix_from_utc(2026, 9, 9, 0, 0, 0.0);
             assert!(fixture.start + info.duration_s > midnight, "{info:?}");
@@ -5724,6 +5910,19 @@ mod tests {
         );
         assert_eq!(outcome.report.extra["audio_analysis_reused"], json!(false));
         assert_eq!(outcome.report.extra["include_jets"], json!(include_jets));
+        if selected_window {
+            let summary = &outcome.report.extra["analysis_window"];
+            assert_eq!(summary["offset_s"], 60.5);
+            assert_eq!(summary["requested_duration_s"], fixture.duration);
+            assert_eq!(summary["decoded_duration_s"], fixture.duration);
+            assert_eq!(summary["end_s"], fixture.duration + 60.5);
+            assert_eq!(summary["relative_time_origin"], "analysis_window_start");
+            let saved: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(outcome.run_dir.join("analysis_window.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(&saved, summary);
+        }
         assert_eq!(
             outcome
                 .report
@@ -5735,8 +5934,8 @@ mod tests {
         assert!(outcome.found, "{}", outcome.report.answer.verdict);
         let answer = &outcome.report.answer;
         // Metamorphic: moved by hours, the clock lines up no true pass, so the known answer must
-        // lead its decoy clocks, whether its clock window came from --start (the long video) or
-        // from the file's creation_time (1300 s of audio +- 60 s, so 1 h steps).
+        // lead its decoy clocks, whether its clock window came from --start (the long video
+        // or selected window) or the file's creation_time (1300 s of audio +- 60 s, so 1 h steps).
         let decoys = answer.gates.iter().find(|g| g.0 == "decoy clocks");
         assert!(
             decoys.is_some_and(|g| g.1),
@@ -5760,6 +5959,12 @@ mod tests {
                 serde_json::from_slice(&std::fs::read(dir.join("result.json")).unwrap()).unwrap();
             assert_eq!(report["extra"]["audio_analysis_reused"], json!(true));
             assert_eq!(report["extra"]["include_jets"], json!(include_jets));
+            if selected_window {
+                assert_eq!(
+                    report["extra"]["analysis_window"], outcome.report.extra["analysis_window"],
+                    "a decoy must reuse the same selected media interval"
+                );
+            }
             for stage in ["decode_s", "detect_s", "measure_s"] {
                 assert_eq!(report["timings"][stage], json!(0.0), "{stage}");
             }
@@ -5863,10 +6068,32 @@ mod tests {
         let best = &outcome.report.candidates[0];
         let clock = parse_iso_utc(&best.recording_start_utc).unwrap();
         assert!(
-            (clock - fixture.start).abs() < 2.0,
+            (clock - original_start).abs() < 2.0,
             "clock offset {} s",
-            clock - fixture.start
+            clock - original_start
         );
+        if selected_window {
+            let raw: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(outcome.run_dir.join("search.json")).unwrap(),
+            )
+            .unwrap();
+            let raw_clock = raw["candidates"][0]["t_start_utc"].as_f64().unwrap();
+            assert!((raw_clock - fixture.start).abs() < 2.0);
+            assert!(
+                (raw_clock - a.analysis_window.offset_s - clock).abs() <= 0.001,
+                "raw search time must name the window start, reported time the original file"
+            );
+            let answer_clock = raw["refine"]["t_start_utc"].as_f64().unwrap_or(raw_clock)
+                - a.analysis_window.offset_s;
+            assert!((answer_clock - original_start).abs() < 2.0);
+            assert!(
+                answer
+                    .verdict
+                    .contains(&format!("start {}", iso_utc(answer_clock))),
+                "the answer must report the original recording clock: {}",
+                answer.verdict
+            );
+        }
         // Unlike the direct selftest, this path reloads a merged day store, whose flight
         // keys are canonical {lowercase ICAO}_{UTC date}_{leg number} identities.
         for flight in ["a1dfeb_20260908_0", "ace391_20260908_0"] {
@@ -5875,16 +6102,13 @@ mod tests {
                 "missing {flight}"
             );
         }
-        assert!(
-            outcome.report.extra["window"]
-                .as_str()
-                .unwrap()
-                .contains(if long_video {
-                    "--start"
-                } else {
-                    "creation_time"
-                })
-        );
+        assert!(outcome.report.extra["window"].as_str().unwrap().contains(
+            if long_video || selected_window {
+                "--start"
+            } else {
+                "creation_time"
+            }
+        ));
         assert!(
             !outcome
                 .report
@@ -6270,7 +6494,7 @@ mod tests {
     fn adopted_curve_answer_uses_its_own_gate_location_and_aircraft() {
         let mut v = stands_at(0.0, 0.0, true);
         v.why = "synthetic standing curve".into();
-        let a = curve_only_answer(&v, "low", "curve-flight", "trace candidate 5 km away");
+        let a = curve_only_answer(&v, "low", "curve-flight", "trace candidate 5 km away", 0.0);
         assert_eq!((a.lat, a.lon, a.radius_m), (v.lat, v.lon, v.radius_m));
         assert_eq!(a.gates, vec![("curve match".into(), true, v.why)]);
         assert_eq!(a.confidence, "low");

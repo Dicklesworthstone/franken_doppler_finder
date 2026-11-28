@@ -1,6 +1,6 @@
 //! Command line: `fdop locate | detect | mute | fetch | report | runs | doctor | selftest`.
 
-use crate::pipeline::{self, LocateArgs, Log};
+use crate::pipeline::{self, AnalysisWindow, LocateArgs, Log};
 use clap::{Args, Parser, Subcommand};
 use fdop_core::audio::{self, AudioSelection};
 use std::path::PathBuf;
@@ -128,17 +128,36 @@ impl AudioCli {
     }
 }
 
+#[derive(Args, Debug, Clone, Copy)]
+pub struct AnalysisWindowCli {
+    /// Begin analysis this many seconds into the original recording.
+    #[arg(long, default_value_t = 0.0, value_name = "SECONDS", value_parser = parse_offset)]
+    pub offset: f64,
+    /// Analyze at most this many seconds after --offset (default: through the selected track's end).
+    #[arg(long, value_name = "SECONDS", value_parser = parse_duration)]
+    pub duration: Option<f64>,
+}
+
+impl AnalysisWindowCli {
+    fn window(self) -> AnalysisWindow {
+        AnalysisWindow {
+            offset_s: self.offset,
+            duration_s: self.duration,
+        }
+    }
+}
+
 #[derive(Args, Debug)]
 pub struct LocateCli {
     /// Audio or video file (anything ffmpeg reads).
     pub media: PathBuf,
     /// Try individual channels when the selected track's mono mix has fewer than two measured aircraft.
-    #[arg(long, conflicts_with = "audio_channel")]
+    #[arg(long, conflicts_with_all = ["audio_channel", "offset", "duration"])]
     pub auto_channel: bool,
     /// Recover one audio source across tracks and channels when the first mix lacks two measured aircraft.
     #[arg(
         long,
-        conflicts_with_all = ["audio_stream", "audio_channel", "auto_channel"]
+        conflicts_with_all = ["audio_stream", "audio_channel", "auto_channel", "offset", "duration"]
     )]
     pub auto_audio: bool,
     /// Local date(s) of the recording: YYYY-MM-DD, or a range YYYY-MM-DD..YYYY-MM-DD (also "D0 to D1" or "D0,D1"; YYYY/MM/DD and YYYYMMDD work too). At most 15 days.
@@ -175,6 +194,8 @@ pub struct LocateCli {
     #[command(flatten)]
     pub audio: AudioCli,
     #[command(flatten)]
+    pub window: AnalysisWindowCli,
+    #[command(flatten)]
     pub common: Common,
 }
 
@@ -183,10 +204,10 @@ pub struct DetectCli {
     /// Audio or video file (anything ffmpeg reads).
     pub media: PathBuf,
     /// Audit every audio stream, its mono mix and each channel of multichannel audio.
-    #[arg(long, conflicts_with_all = ["audio_stream", "audio_channel"])]
+    #[arg(long, conflicts_with_all = ["audio_stream", "audio_channel", "offset", "duration"])]
     pub all_audio: bool,
     /// Audit the whole file and exit 1 on measured flyovers, location metadata, GPS tracks, captions or cover art, route attachments, or incomplete checks.
-    #[arg(long, conflicts_with_all = ["audio_stream", "audio_channel"])]
+    #[arg(long, conflicts_with_all = ["audio_stream", "audio_channel", "offset", "duration"])]
     pub fail_on_findings: bool,
     /// Restrict media probing and decoding to local files and embedded data.
     #[arg(long)]
@@ -202,6 +223,8 @@ pub struct DetectCli {
     pub quiet: bool,
     #[command(flatten)]
     pub audio: AudioCli,
+    #[command(flatten)]
+    pub window: AnalysisWindowCli,
 }
 
 #[derive(Args, Debug)]
@@ -279,6 +302,22 @@ fn parse_padding(value: &str) -> Result<f64, String> {
         .ok_or_else(|| "padding must be a finite, nonnegative number of seconds".to_owned())
 }
 
+fn parse_offset(value: &str) -> Result<f64, String> {
+    value
+        .parse::<f64>()
+        .ok()
+        .filter(|s| s.is_finite() && *s >= 0.0)
+        .ok_or_else(|| "offset must be finite and nonnegative".to_owned())
+}
+
+fn parse_duration(value: &str) -> Result<f64, String> {
+    value
+        .parse::<f64>()
+        .ok()
+        .filter(|s| s.is_finite() && *s > 0.0)
+        .ok_or_else(|| "duration must be finite and positive".to_owned())
+}
+
 fn run(cli: Cli) -> Result<i32, String> {
     match cli.cmd {
         Cmd::Locate(l) => {
@@ -288,6 +327,7 @@ fn run(cli: Cli) -> Result<i32, String> {
             let args = LocateArgs {
                 media: l.media.clone(),
                 audio_selection: l.audio.selection(),
+                analysis_window: l.window.window(),
                 auto_channel: l.auto_channel,
                 auto_audio: l.auto_audio,
                 dates: l.dates.clone(),
@@ -613,6 +653,8 @@ struct AudioAuditSummary {
     channels_in_stream: u32,
     audit_limited: bool,
     decoded_duration_s: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    analysis_window: Option<serde_json::Value>,
     location_tag_detected: bool,
     independent_pass_count: usize,
     independent_event_ids: Vec<String>,
@@ -635,6 +677,18 @@ fn measure_audio_source(
     out: Option<&std::path::Path>,
     log: &std::sync::Arc<Log>,
 ) -> Result<DetectionAudit, String> {
+    measure_audio_window(probe, info, selection, out, log, AnalysisWindow::default())
+}
+
+fn measure_audio_window(
+    probe: &audio::AudioProbe<'_>,
+    info: &audio::MediaInfo,
+    selection: AudioSelection,
+    out: Option<&std::path::Path>,
+    log: &std::sync::Arc<Log>,
+    window: AnalysisWindow,
+) -> Result<DetectionAudit, String> {
+    window.validate()?;
     log.say(&format!(
         "audio: stream {}, {}, {} {} Hz x{}",
         selection.stream,
@@ -648,7 +702,21 @@ fn measure_audio_source(
     if let Some(dir) = out {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
-    let x = audio::decode_probed(probe, 0.0, None, 4000, selection)?;
+    let x = audio::decode_probed(probe, window.offset_s, window.duration_s, 4000, selection)?;
+    if window.is_partial() && x.is_empty() {
+        return Err("the selected analysis window contains no decoded audio".into());
+    }
+    let decoded_duration_s = x.len() as f64 / 4000.0;
+    let analysis_window = window
+        .is_partial()
+        .then(|| window.summary(decoded_duration_s));
+    if let (Some(out), Some(summary)) = (out, analysis_window.as_ref()) {
+        std::fs::write(
+            out.join("analysis_window.json"),
+            serde_json::to_vec_pretty(summary).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+    }
     let low_band = pipeline::low_band_warning(&x, 4000);
     if let Some(w) = &low_band {
         eprintln!("fdop: warning: {w}");
@@ -657,13 +725,17 @@ fn measure_audio_source(
     // recovery after ordinary measurement finds no aircraft and its final event IDs.
     let survey = out.map(|dir| dir.join("survey.png"));
     let measured = pipeline::measure_recording(&x, 4000, log, survey.as_deref())?;
-    let decoded_duration_s = x.len() as f64 / 4000.0;
     drop(x);
     for warning in &measured.warnings {
         eprintln!("fdop: warning: {warning}");
     }
     let mut warnings = measured.warnings;
     warnings.extend(low_band);
+    if window.is_partial() {
+        let notice = window.notice(decoded_duration_s);
+        log.say(&notice);
+        warnings.push(notice);
+    }
     let location_tag_detected = info.location_iso6709.is_some();
     if location_tag_detected {
         let note = "the media carries a location tag that could disclose where it was recorded, even after audible flyovers are removed";
@@ -712,6 +784,7 @@ fn measure_audio_source(
             channels_in_stream: probe.selected_info(selection)?.channels,
             audit_limited: measured.audit_limited,
             decoded_duration_s,
+            analysis_window,
             location_tag_detected,
             independent_pass_count: ids.len(),
             independent_event_ids: ids,
@@ -1041,7 +1114,12 @@ fn run_all_audio(d: DetectCli, mut stdout: impl std::io::Write) -> Result<i32, S
 }
 
 fn run_detect(d: DetectCli, mut stdout: impl std::io::Write) -> Result<i32, String> {
+    let window = d.window.window();
+    window.validate()?;
     if d.all_audio || d.fail_on_findings {
+        if window.is_partial() {
+            return Err("whole-file audio audits cannot be restricted with --offset or --duration".into());
+        }
         return run_all_audio(d, stdout);
     }
     let log = Log::new(d.quiet);
@@ -1055,12 +1133,17 @@ fn run_detect(d: DetectCli, mut stdout: impl std::io::Write) -> Result<i32, Stri
     let default = PathBuf::from("fdop_runs").join("detect");
     let reservation = pipeline::reserve_output(d.out.as_deref(), &default)?;
     let out = &reservation.path;
-    let audit = measure_audio_source(&probe, &info, selection, Some(out), &log)?;
+    let audit = measure_audio_window(&probe, &info, selection, Some(out), &log, window)?;
     log.say(&format!("wrote {}", out.join("events.json").display()));
     if d.json {
         serde_json::to_writer_pretty(&mut stdout, &audit).map_err(|e| e.to_string())?;
         writeln!(stdout).map_err(|e| e.to_string())?;
         return Ok(0);
+    }
+    if window.is_partial() {
+        writeln!(stdout, "analysis window {}..{} s; t_rec is relative to this window (add {} s for original media time)",
+            window.offset_s, window.offset_s + audit.summary.decoded_duration_s, window.offset_s)
+            .map_err(|e| e.to_string())?;
     }
     for e in &audit.events {
         match &e.fit {
@@ -1103,6 +1186,71 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn media_analysis_windows_keep_defaults_and_reject_partial_audits() {
+        for command in ["locate", "detect"] {
+            let mut args = vec!["fdop", command, "recording.mkv"];
+            if command == "locate" {
+                args.extend(["--dates", "2026-09-08", "--near", "NY"]);
+            }
+            let window = |parsed: Cli| match parsed.cmd {
+                Cmd::Locate(l) => l.window.window(),
+                Cmd::Detect(d) => d.window.window(),
+                _ => panic!("expected an audio analysis command"),
+            };
+            assert_eq!(
+                window(Cli::try_parse_from(&args).unwrap()),
+                AnalysisWindow::default()
+            );
+            let mut selected = args.clone();
+            selected.extend([
+                "--offset",
+                "3600.000125",
+                "--duration",
+                "600",
+                "--audio-stream",
+                "1",
+                "--audio-channel",
+                "0",
+            ]);
+            assert_eq!(
+                window(Cli::try_parse_from(selected).unwrap()),
+                AnalysisWindow {
+                    offset_s: 3600.000125,
+                    duration_s: Some(600.0),
+                }
+            );
+            for (flag, values) in [
+                ("--offset", vec!["-1", "NaN", "inf", "-inf"]),
+                ("--duration", vec!["0", "-1", "NaN", "inf", "-inf"]),
+            ] {
+                for value in values {
+                    let mut invalid = args.clone();
+                    invalid.extend([flag, value]);
+                    assert!(
+                        Cli::try_parse_from(invalid).is_err(),
+                        "{command} {flag} {value}"
+                    );
+                }
+            }
+            let incompatible = if command == "locate" {
+                ["--auto-audio", "--auto-channel"]
+            } else {
+                ["--all-audio", "--fail-on-findings"]
+            };
+            for mode in incompatible {
+                for (flag, value) in [("--offset", "1"), ("--duration", "30")] {
+                    let mut invalid = args.clone();
+                    invalid.extend([flag, value, mode]);
+                    assert!(
+                        Cli::try_parse_from(invalid).is_err(),
+                        "{command} {flag} {mode}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn report_reads_saved_results_without_the_original_media() {
@@ -1369,6 +1517,40 @@ mod tests {
             for event in expected.events.iter().filter(|e| e.fit.is_some()) {
                 assert!(out.join(format!("{}.png", event.id)).is_file());
                 assert!(out.join(format!("{}_trace.csv", event.id)).is_file());
+            }
+            if label == "fast" {
+                // Analyze the same physical pass inside a longer file. The submillisecond
+                // offset is exactly one 4 kHz sample beyond 2.5 s; excluded audio must
+                // neither alter the observations nor move their window-relative clock.
+                let mut padded = vec![0.2_f32; 10_001];
+                padded.extend_from_slice(&pcm);
+                padded.resize(padded.len() + 12_000, 0.9);
+                let raw_window = dir.join("padded.f32le");
+                let media_window = dir.join("padded.wav");
+                let out_window = dir.join("selected-window");
+                std::fs::write(&raw_window, padded.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>()).unwrap();
+                let encoded = Command::new("ffmpeg")
+                    .args(["-nostdin", "-v", "error", "-f", "f32le", "-ar", "4000", "-ac", "1", "-i"])
+                    .arg(&raw_window).args(["-c:a", "pcm_f32le"]).arg(&media_window)
+                    .output().unwrap();
+                assert!(encoded.status.success(), "{}", String::from_utf8_lossy(&encoded.stderr));
+                let cli = Cli::try_parse_from([
+                    "fdop", "detect", media_window.to_str().unwrap(), "--offset", "2.50025",
+                    "--duration", "30", "--offline", "--quiet", "--json", "-o", out_window.to_str().unwrap(),
+                ]).unwrap();
+                let Cmd::Detect(selected_cli) = cli.cmd else { unreachable!() };
+                let mut selected_stdout = Vec::new();
+                assert_eq!(run_detect(selected_cli, &mut selected_stdout).unwrap(), 0);
+                let selected_audit: serde_json::Value = serde_json::from_slice(&selected_stdout).unwrap();
+                assert_eq!(selected_audit["events"], audit["events"]);
+                assert_eq!(selected_audit["independent_pass_count"], 1);
+                assert_eq!(selected_audit["decoded_duration_s"], 30.0);
+                assert_eq!(selected_audit["analysis_window"]["offset_s"], 2.50025);
+                assert_eq!(selected_audit["analysis_window"]["end_s"], 32.50025);
+                let saved: serde_json::Value = serde_json::from_slice(
+                    &std::fs::read(out_window.join("analysis_window.json")).unwrap()
+                ).unwrap();
+                assert_eq!(saved, selected_audit["analysis_window"]);
             }
         }
 
@@ -1863,6 +2045,7 @@ mod tests {
                 channels_in_stream: 1,
                 audit_limited: false,
                 decoded_duration_s: 10.0,
+                analysis_window: None,
                 location_tag_detected: false,
                 independent_pass_count: spans.len(),
                 independent_event_ids: vec![],

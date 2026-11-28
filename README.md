@@ -813,6 +813,8 @@ much later than the video. Ordinary compressed audio retains its original decode
 | `<MEDIA>` | required | Audio or video file, anything ffmpeg reads |
 | `--audio-stream <N>` | `0` | Audio track to analyse, counted from 0 among audio streams |
 | `--audio-channel <N>` | mono mix | One channel of that audio track, counted from 0; avoids mixing other microphone channels |
+| `--offset <SECONDS>` | `0` | Begin analysis this many seconds into the original media; finite and nonnegative, including fractions |
+| `--duration <SECONDS>` | to end | Analyze at most this many seconds after `--offset`; finite and positive |
 | `--auto-channel` | off | If the selected track's mono mix has fewer than two independent measured aircraft, try its channels in order and select one source before the flight search |
 | `--auto-audio` | off | Find one usable audio source across all tracks and their channels before the flight search; incompatible with explicit stream/channel selection |
 | `--dates <D>` | required | Local date(s) of the recording: `YYYY-MM-DD` or `YYYY-MM-DD..YYYY-MM-DD` (also `D0 to D1`, `D0,D1`, `YYYY/MM/DD`, `YYYYMMDD`). The year comes first: `09/08/2026` is refused as ambiguous. At most 15 days |
@@ -837,7 +839,26 @@ fdop locate clip.mov --dates 2026-09-08 --near NY --audio-stream 1 --audio-chann
 fdop locate clip.wav --dates 2026-09-08 --near NY --include-jets
 fdop locate clip.mov --dates 2026-09-08 --near NY --audio-stream 1 --auto-channel
 fdop locate clip.mov --dates 2026-09-08 --near NY --auto-audio
+fdop locate long-recording.mkv --dates 2026-09-08 --near NY --offset 3600 --duration 1200
 ```
+
+**Analyze a useful interval of a long recording.** `--offset` and `--duration` limit
+decoding, detection, measurement and both location searches to the selected interval.
+They work with an explicit audio track/channel or the default first-track mix. They
+cannot be combined with `--auto-channel` or `--auto-audio`. Leaving both options out
+retains whole-recording behavior. A duration extending beyond the available audio is
+clipped at its end; a window with no decoded audio returns an error.
+
+Keep `--start` and `--dates` tied to the **original file**, including when the selected
+interval crosses midnight. The search shifts that clock by `--offset` and requests
+the aircraft coverage needed for the selected audio. Reported `recording_start_utc`
+values and the answer's start clock still describe the original file. Event, trace
+and plot seconds instead start at zero for the analyzed interval: add `--offset` to
+find them in the original media. Raw `search.json` and `curvematch.json` search clocks
+describe the interval's start. `analysis_window.json` and `extra.analysis_window`
+record this convention, the requested interval and the actual decoded duration.
+Fractional offsets are passed to FFmpeg without rounding to milliseconds; decoded
+sample boundaries remain subject to the codec and output sample clock.
 
 **Automatic channel recovery is opt-in.** `--auto-channel` addresses aircraft tones canceled
 or masked by a track's mono mix. It measures the mix first and keeps it when two independent
@@ -991,6 +1012,12 @@ An explicit `-o` directory must be new or empty.
 
 `--audio-stream N` and `--audio-channel N` select the same source as in `locate`. For example,
 `fdop detect clip.mov --audio-stream 1 --audio-channel 0` measures the first channel of the second audio track.
+
+Use `fdop detect long-recording.mkv --offset 3600 --duration 1200 --json` to measure
+only a selected interval. It uses the same interval and relative-time convention as
+`locate`, and adds `analysis_window` to its JSON plus `analysis_window.json` to the
+output directory. A partial analysis cannot establish anything about the omitted
+audio and cannot be combined with `--all-audio` or `--fail-on-findings`.
 
 For a prepublication check of the whole file, run `fdop detect clip.mov --all-audio --json`. Add `--offline` to restrict every media probe and decode to local inputs.
 
@@ -1352,7 +1379,8 @@ returns an error and the directory contains partial outputs.
 | `map.png`, `map.svg` | Static 1024² map on USGS Topo tiles with the radius ring and runner-up markers |
 | `result.json` | Everything: answer and gates, place, top 25 candidates, events, chance-match calibration, atmosphere, funnel, margin, warnings, heat map, figures, timings |
 | `candidates.csv` | The top 25 candidates, one row per (candidate, matched event) |
-| `survey.png` | Whole-file log-frequency spectrogram with detections and traces marked |
+| `survey.png` | Log-frequency spectrogram of the analyzed audio, with detections and traces marked |
+| `analysis_window.json` | Present for partial analyses: original-media offset, requested and decoded duration, and time-origin conventions |
 | `e<N>.png`, `e<N>_trace.csv` | Per-event spectrogram with the fitted curve, and the traced points |
 | `e<N>_match.png` | Each winning event's trace against the ADS-B prediction |
 | `decoy_clock_<shift>h/` | On a high or medium trace answer from a `--start` or `creation_time` window: one run directory per [decoy clock](#the-gates), with its JSON, CSV and report files but no figures or map |

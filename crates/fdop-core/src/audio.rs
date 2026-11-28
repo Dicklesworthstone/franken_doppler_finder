@@ -209,7 +209,7 @@ impl<'a> AudioProbe<'a> {
             cmd.args(FULL_PROBE_ARGS);
         }
         if start > 0.0 || full_probe {
-            cmd.args(["-ss", &format!("{start:.3}")]);
+            cmd.args(["-ss", &start.to_string()]);
         }
     }
 
@@ -800,10 +800,26 @@ pub fn decode_with_selection(
     sr: u32,
     selection: AudioSelection,
 ) -> Result<Vec<f32>, String> {
+    validate_decode_window(start, dur, sr)?;
     decode_probed(&AudioProbe::open(path)?, start, dur, sr, selection)
 }
 
+fn validate_decode_window(start: f64, dur: Option<f64>, sr: u32) -> Result<(), String> {
+    if !start.is_finite() || start < 0.0 {
+        return Err("audio offset must be finite and nonnegative".into());
+    }
+    if dur.is_some_and(|d| !d.is_finite() || d <= 0.0 || !(start + d).is_finite()) {
+        return Err("audio duration must be finite and positive, with a finite end time".into());
+    }
+    if sr == 0 {
+        return Err("audio output sample rate must be positive".into());
+    }
+    Ok(())
+}
+
 /// Decode a view using discovery shared by all selections from this file.
+/// The returned sample clock starts at the requested offset. Preserve its decimal
+/// precision for FFmpeg; the source and output sample clocks still quantize boundaries.
 pub fn decode_probed(
     probe: &AudioProbe<'_>,
     start: f64,
@@ -811,13 +827,13 @@ pub fn decode_probed(
     sr: u32,
     selection: AudioSelection,
 ) -> Result<Vec<f32>, String> {
+    validate_decode_window(start, dur, sr)?;
     // `pan` can silently fill an unavailable input channel with zeroes. Validate the
     // source first so an invalid selection cannot look like a silent recording.
     let path = probe.path;
     let info = probe.selected_info(selection)?;
     let clock_filter = probe.clock_resampler(&info, sr);
-    let start = start.max(0.0);
-    let start_s = format!("{start:.3}");
+    let start_s = start.to_string();
     let stream = format!("0:a:{}", selection.stream);
     let channel = selection
         .channel
@@ -878,7 +894,7 @@ pub fn decode_probed(
     if let Some(d) = dur {
         // Limit output after gap filling: an input limit can stop before the next packet
         // and return no samples for a requested interval wholly inside a timestamp gap.
-        cmd.args(["-t", &format!("{d:.3}")]);
+        cmd.args(["-t", &d.to_string()]);
     }
     cmd.args(["-f", "f32le", "-"]);
     let (samples, width) = decode_command(cmd, audit_width).map_err(|error| {
@@ -908,6 +924,36 @@ mod tests {
             assert_eq!(args, ["-protocol_whitelist", "file,crypto,data"]);
             assert_eq!(InputAccess::Default.command(program).get_args().count(), 0);
         }
+    }
+
+    #[test]
+    fn invalid_decode_windows_fail_before_opening_media() {
+        let path = Path::new("fdop-invalid-window-file-does-not-exist.wav");
+        let probe = AudioProbe {
+            path,
+            complete: serde_json::Value::Null,
+            ordinary: OnceCell::new(),
+            audit_widths: Vec::new(),
+            access: InputAccess::Offline,
+        };
+        let check = |start, duration, rate, expected| {
+            for error in [
+                decode(path, start, duration, rate).unwrap_err(),
+                decode_probed(&probe, start, duration, rate, AudioSelection::default())
+                    .unwrap_err(),
+            ] {
+                assert!(error.contains(expected), "{error}");
+            }
+            assert!(probe.ordinary.get().is_none());
+        };
+        for invalid in [-1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            check(invalid, None, 4000, "audio offset");
+        }
+        for invalid in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            check(0.0, Some(invalid), 4000, "audio duration");
+        }
+        check(f64::MAX, Some(f64::MAX), 4000, "audio duration");
+        check(0.0, None, 0, "sample rate");
     }
 
     fn recovery_test_probe(complete: serde_json::Value) -> (AudioProbe<'static>, usize) {
@@ -2386,10 +2432,20 @@ mod tests {
             // Surviving samples are identical: timestamp repair must not stretch the tones.
             assert!(pcm[..16_000] == reference[..16_000]);
             assert!(pcm[32_000..] == reference[32_000..]);
-            for (start, dur) in [(1.5, 3.0), (2.5, 2.0), (2.5, 1.0), (4.5, 1.0)] {
+            for (start, dur) in [
+                (1.5, 3.0),
+                (2.5, 2.0),
+                (2.5, 1.0),
+                (4.5, 1.0),
+                // One 8 kHz sample is 0.125 ms. Millisecond formatting silently
+                // changed both the selected samples and their returned duration.
+                (1.500125, 3.000375),
+                (2.500125, 1.000375),
+                (4.500125, 1.000375),
+            ] {
                 let clip = decode(&path, start, Some(dur), SR).unwrap();
-                let lo = (start * SR as f64) as usize;
-                let hi = ((start + dur) * SR as f64) as usize;
+                let lo = (start * SR as f64).round() as usize;
+                let hi = lo + (dur * SR as f64).round() as usize;
                 assert_eq!(clip.len(), hi - lo, "{name}: seek {start} duration {dur}");
                 assert!(
                     clip == pcm[lo..hi],
@@ -2427,6 +2483,32 @@ mod tests {
         assert_eq!(pcm.len(), reference.len());
         assert!(pcm[..16_000].iter().all(|&x| x == 0.0));
         assert!(pcm[16_000..] == reference[..32_000]);
+        for (start, dur) in [(1.500125, 2.000375), (2.500125, 1.000375), (5.500125, 2.0)] {
+            let clip = decode(&delayed, start, Some(dur), SR).unwrap();
+            let lo = (start * SR as f64).round() as usize;
+            let hi = (lo + (dur * SR as f64).round() as usize).min(pcm.len());
+            assert_eq!(clip, pcm[lo..hi], "delayed source: window {start}, {dur}");
+        }
+        // Fractional sample boundaries are quantized by FFmpeg's time/sample
+        // clocks. They must stay within one sample, without promising a codec-
+        // independent rounding convention for a boundary between two samples.
+        let (start, dur) = (2.5001875, 1.0004375);
+        let clip = decode(&delayed, start, Some(dur), SR).unwrap();
+        let lo = (start * SR as f64).floor() as usize;
+        assert!((clip.len() as f64 - dur * SR as f64).abs() <= 1.0);
+        assert!(
+            clip == pcm[lo..lo + clip.len()] || clip == pcm[lo + 1..lo + 1 + clip.len()],
+            "fractional sample seek changed the waveform beyond boundary quantization"
+        );
+        for duration in [None, Some(1.0)] {
+            // FFmpeg versions differ when an input seek leaves linked audio
+            // graphs without any frame to initialize them. Preserve its decode
+            // failure, or an empty result; neither may fabricate playable audio.
+            match decode(&delayed, 7.0, duration, SR) {
+                Ok(samples) => assert!(samples.is_empty()),
+                Err(error) => assert!(error.contains("ffmpeg decode failed"), "{error}"),
+            }
+        }
 
         // MPEG-TS otherwise sanitizes jumps over ten seconds before the resampler sees them.
         // Its nonzero starting PTS must still be normalized, even when keeping the gap.

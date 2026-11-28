@@ -19,6 +19,33 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+### Analyze a selected interval without losing the original recording clock
+
+Add `--offset SECONDS` and `--duration SECONDS` to `locate` and single-source `detect`.
+Long recordings can now focus decoding and acoustic analysis on a useful interval
+before the detector and measurement limits are applied. Location search, archive
+coverage, metadata fallback, curve-image rebuilding and recursive decoy controls all
+use the selected audio. Input dates and `--start`, candidate recording-start fields
+and the answer's clock retain their original-file meaning. Event, trace and plot
+seconds are window-local; output metadata and a sidecar state both time conventions.
+Automatic audio-source selection and whole-file publication audit modes reject partial
+analysis. Default full-recording calls retain their prior behavior.
+
+Validate decode intervals before opening media and preserve fractional seek/duration
+arguments instead of rounding to milliseconds. Native checks of the actual production
+audio, subtitle and cover-art modules pass all 35 tests, including FFmpeg packet gaps, delayed
+tracks, nonzero origins, fractional windows and EOF clipping. Three native tests of
+the actual analysis-window module and eight tests of the extracted production CLI
+declarations and parsers pass. The four endpoint controls also pass after integrating
+concurrent main changes: 50 focused native tests, with no failures or ignored tests.
+Root regressions cover CLI conflicts, metadata
+and midnight clocks, decoy offset handling, and recovery of the same synthetic aircraft
+from a padded recording, including original-file answer clocks and all four decoys.
+The complete application check was killed by the execution environment. A narrower
+library check also stopped before project code when the compiler was SIGKILLed in
+the pinned `zerocopy` dependency. Root integration tests, selftest and real recording
+replays have not run for this feature.
+
 - Verify the selected track's declared speaker layout when exporting original audio.
   Withhold the output if ALAC remaps speakers, including a 6.1 track encoded as 6.1(back).
 
