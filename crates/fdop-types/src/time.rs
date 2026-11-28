@@ -107,11 +107,12 @@ pub fn days_in_month(y: i64, m: u32) -> u32 {
 }
 
 /// Parse an ISO-8601 instant. A missing zone designator means **UTC** (never local time).
-/// Accepts `Z`, `+HH:MM`, `-HHMM`, fractional seconds, a space instead of `T`, a date alone,
-/// and plain unix seconds.
+/// Accepts `Z`, signed offsets (`HH`, `HHMM` or `HH:MM`), fractional seconds,
+/// a space instead of `T`, a date alone, and plain Unix seconds.
 pub fn parse_iso_utc(s: &str) -> Result<f64, String> {
     let t = s.trim();
     if let Ok(v) = t.parse::<f64>()
+        && v.is_finite()
         && v > 1.0e8
     {
         return Ok(v);
@@ -130,16 +131,23 @@ pub fn parse_iso_utc(s: &str) -> Result<f64, String> {
     } else if let Some(i) = rest.rfind(['+', '-']) {
         let (c, z) = (&rest[..i], &rest[i..]);
         let sign = if z.starts_with('-') { -1.0 } else { 1.0 };
-        let digits: String = z[1..].chars().filter(|ch| ch.is_ascii_digit()).collect();
-        let (hh, mm) = match digits.len() {
-            2 => (digits[..2].parse::<f64>().unwrap_or(0.0), 0.0),
-            4 => (
-                digits[..2].parse::<f64>().unwrap_or(0.0),
-                digits[2..].parse::<f64>().unwrap_or(0.0),
-            ),
-            _ => return Err(format!("bad zone offset in '{s}'")),
+        let bad_zone = || format!("bad zone offset in '{s}'");
+        let pair = |a: u8, b: u8| {
+            if a.is_ascii_digit() && b.is_ascii_digit() {
+                Ok((a - b'0') * 10 + (b - b'0'))
+            } else {
+                Err(bad_zone())
+            }
         };
-        (c, sign * (hh * 3600.0 + mm * 60.0))
+        let (hh, mm) = match z.as_bytes()[1..] {
+            [a, b] => (pair(a, b)?, 0),
+            [a, b, c, d] | [a, b, b':', c, d] => (pair(a, b)?, pair(c, d)?),
+            _ => return Err(bad_zone()),
+        };
+        if hh > 23 || mm > 59 {
+            return Err(bad_zone());
+        }
+        (c, sign * (f64::from(hh) * 3600.0 + f64::from(mm) * 60.0))
     } else {
         (rest, 0.0)
     };
@@ -158,7 +166,8 @@ pub fn parse_iso_utc(s: &str) -> Result<f64, String> {
     } else {
         0.0
     };
-    if h > 24 || mi > 59 || !(0.0..61.0).contains(&sec) {
+    if h > 24 || mi > 59 || !(0.0..61.0).contains(&sec) || (h == 24 && (mi != 0 || sec != 0.0))
+    {
         return Err(format!("time out of range in '{s}'"));
     }
     Ok(unix_from_utc(y, mo, d, h, mi, sec) - offset_s)
@@ -191,6 +200,36 @@ mod tests {
             parse_iso_utc("2026-09-08").unwrap(),
             unix_from_utc(2026, 9, 8, 0, 0, 0.0)
         );
+    }
+
+    #[test]
+    fn iso_offsets_and_end_of_day_do_not_normalize_invalid_clocks() {
+        let midnight = unix_from_utc(2024, 3, 1, 0, 0, 0.0);
+        for (input, expected) in [
+            ("2024-02-29T24:00:00.000Z", midnight),
+            ("2024-02-29T24:00-04", midnight + 14_400.0),
+            ("2024-03-01 05:30:00.25+0530", midnight + 0.25),
+            ("2024-03-01T00:00:00-03:30", midnight + 12_600.0),
+            ("2024-03-01t23:59:00+23:59", midnight),
+            ("2016-12-31T23:59:60Z", unix_from_utc(2017, 1, 1, 0, 0, 0.0)),
+            ("1709251200.25", midnight + 0.25),
+        ] {
+            assert_eq!(parse_iso_utc(input).unwrap(), expected, "{input}");
+        }
+        for zone in ["+0x4:00", "-04:60", "+24", "-2400", "+4:00", "+123", "+00::00", "+０４"] {
+            let text = format!("2024-02-29T12:00:00{zone}");
+            assert!(parse_iso_utc(&text).is_err(), "{text}");
+        }
+        for input in [
+            "2024-02-29T24:01Z",
+            "2024-02-29T24:00:00.1-05",
+            "2023-02-29T24:00:00Z",
+            "inf",
+            "1e999",
+            "NaN",
+        ] {
+            assert!(parse_iso_utc(input).is_err(), "{input}");
+        }
     }
 
     #[test]

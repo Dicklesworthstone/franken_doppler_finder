@@ -19,6 +19,13 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+### Apply the requested tolerance at the boundaries of the recording dates
+
+A creation-time hint just outside the date window can still identify a valid start inside it. The search now
+intersects the full start/end-tag uncertainty interval with the requested dates. Explicit times reject
+malformed offsets, nonfinite epoch values and non-midnight hour-24 times. Regression cases cover each
+window edge, fractional and compact offsets, leap-day rollover, and a valid leap second.
+
 ### Grade the synthetic fixture against its known answer
 
 An inflated radius can no longer excuse a position error over 100 m in `fdop selftest`. A pass also requires

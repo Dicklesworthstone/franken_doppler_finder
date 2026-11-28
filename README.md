@@ -818,7 +818,7 @@ much later than the video. Ordinary compressed audio retains its original decode
 | `--dates <D>` | required | Local date(s) of the recording: `YYYY-MM-DD` or `YYYY-MM-DD..YYYY-MM-DD` (also `D0 to D1`, `D0,D1`, `YYYY/MM/DD`, `YYYYMMDD`). The year comes first: `09/08/2026` is refused as ambiguous. At most 15 days |
 | `--near <REGION>` | required | Coarse US region; see [Region syntax](#region-syntax) |
 | `-o, --out <DIR>` | `fdop_runs/<name>_<unix time>` | New or empty output directory |
-| `--start <ISO>` | — | Exact recording start if known, e.g. `2026-09-08T19:17:30-04:00`. Without a zone it is read as **UTC**. Unix seconds also work. With it, a high or medium answer from the trace search is also checked at four [decoy clocks](#the-gates), which runs the search four more times without the curve match |
+| `--start <ISO>` | — | Exact recording start if known, e.g. `2026-09-08T19:17:30-04:00`. Without a zone it is read as **UTC**. Signed offsets accept `±HH`, `±HHMM` and `±HH:MM`, with hours 00–23 and minutes 00–59. Unix seconds also work. With it, a high or medium answer from the trace search is also checked at four [decoy clocks](#the-gates), which runs the search four more times without the curve match |
 | `--clock-tol <S>` | `120` | Finite, nonnegative clock tolerance (s) around `--start` or the file's `creation_time`. The [curve match](#the-curve-match) can judge only a clock window of 300 s or less: with `--start`, 150 s or less. Before 2026-11-07 the default was 180 s, at which a run with `--start` never could |
 | `--ignore-metadata-time` | off | Ignore the container's `creation_time` |
 | `--no-history` | off | Skip the run ledger for this attempt, including on error |
@@ -913,9 +913,9 @@ its observer-specific weather maps it into the existing still-air template speed
 the physical range and minimum-speed gates still apply.
 
 **The time window.** Without `--start`, recording starts are searched from local midnight on the first date to
-local midnight after the last, using every UTC offset the region spans, DST included. If the file's
-`creation_time` falls inside that window, the search first narrows to it, allowing for both start and end
-conventions, and a high or medium trace answer found there meets the [decoy clocks](#the-gates). Both the trace
+local midnight after the last, using every UTC offset the region spans, DST included. If a file's `creation_time` could mark the start or end of the recording within the specified clock
+tolerance, the search first tries the overlap with the local-date window. A high or medium trace answer
+found there meets the [decoy clocks](#the-gates). Both the trace
 search and, when eligible, the independent curve match try that window. A standing curve match with no trace
 answer at its place gives a low answer, so it does not keep that window by itself. The metadata window is
 retained only if the complete assessment reaches high or medium confidence, including any required decoy-clock

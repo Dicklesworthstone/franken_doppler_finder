@@ -257,9 +257,18 @@ fn metadata_start_window(
     duration: f64,
     tolerance: f64,
 ) -> Option<(f64, f64)> {
-    if !creation.is_finite() || creation < full.0 - duration || creation > full.1 + duration {
+    if !full.0.is_finite()
+        || !full.1.is_finite()
+        || !creation.is_finite()
+        || !duration.is_finite()
+        || duration < 0.0
+        || !tolerance.is_finite()
+        || tolerance < 0.0
+    {
         return None;
     }
+    // Intersect only after accounting for both creation-time conventions and clock
+    // error. Even a tag outside the dates can constrain starts near midnight.
     let window = (
         (creation - duration - tolerance).max(full.0),
         (creation + tolerance).min(full.1),
@@ -6037,6 +6046,30 @@ mod tests {
             None
         );
         assert_eq!(metadata_start_window(full, f64::NAN, 300.0, 10.0), None);
+    }
+
+    #[test]
+    fn metadata_clock_tolerance_reaches_across_either_date_boundary() {
+        let full = (1000.0, 2000.0);
+        // A start tag may precede the first midnight by the clock tolerance.
+        // An end tag may follow the last by the duration plus that tolerance.
+        for (tag, expected) in [
+            (879.0, None),
+            (880.0, Some((1000.0, 1000.0))),
+            (950.0, Some((1000.0, 1070.0))),
+            (2125.0, Some((1995.0, 2000.0))),
+            (2130.0, Some((2000.0, 2000.0))),
+            (2131.0, None),
+        ] {
+            assert_eq!(metadata_start_window(full, tag, 10.0, 120.0), expected);
+        }
+        for invalid in [-1.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(metadata_start_window(full, 1500.0, invalid, 120.0), None);
+            assert_eq!(metadata_start_window(full, 1500.0, 10.0, invalid), None);
+        }
+        for dates in [(f64::NAN, 2000.0), (1000.0, f64::INFINITY), (2000.0, 1000.0)] {
+            assert_eq!(metadata_start_window(dates, 1500.0, 10.0, 120.0), None);
+        }
     }
 
     fn stands_at(lat: f64, lon: f64, stands: bool) -> curvematch::CurveVerdict {
