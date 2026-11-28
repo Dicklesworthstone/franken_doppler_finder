@@ -3,6 +3,7 @@
 
 use crate::geocode::PlaceReport;
 use crate::{GeoError, esc};
+use fdop_types::CoreBasis;
 use frankenpandas::{
     CsvWriteOptions, DataFrame, MarkdownWriteOptions, NullKind, Scalar,
     write_csv_string_with_options, write_markdown_string_with_options,
@@ -92,6 +93,9 @@ pub struct MatchRow {
     pub chi: f64,
     /// Chance-match surprise (nats).
     pub nats: f64,
+    /// Captured when the search evaluated this match. Older reports omit it.
+    #[serde(default)]
+    pub core_basis: CoreBasis,
     pub d_m: f64,
     pub speed_mps: f64,
     pub alt_m: f64,
@@ -265,6 +269,16 @@ impl ReportInput {
     }
 }
 
+/// Earlier core-gate descriptions attributed every core to calibrated trace evidence.
+fn gate_detail<'a>(gate: &str, detail: &'a str) -> std::borrow::Cow<'a, str> {
+    const LEGACY: &str = ", trace beats chance by >= 2 nats):";
+    if gate == "core matches" && detail.contains(LEGACY) {
+        detail.replacen(LEGACY, "; individual core evidence sources were unrecorded):", 1).into()
+    } else {
+        detail.into()
+    }
+}
+
 fn f(v: f64, prec: usize) -> String {
     if v.is_finite() {
         format!("{v:.prec$}")
@@ -354,6 +368,7 @@ pub fn matches_display_frame(inp: &ReportInput) -> Result<DataFrame, GeoError> {
         ("track", col(&|r| r.flight.clone())),
         ("chi", col(&|r| f(r.chi, 2))),
         ("nats", col(&|r| f(r.nats, 1))),
+        ("core evidence", col(&|r| r.core_basis.label().into())),
         ("CPA dist (m)", col(&|r| f(r.d_m, 0))),
         ("speed (m/s)", col(&|r| f(r.speed_mps, 1))),
         ("alt MSL (m)", col(&|r| f(r.alt_m, 0))),
@@ -425,10 +440,11 @@ pub fn candidates_frame(inp: &ReportInput) -> Result<DataFrame, GeoError> {
         ("wind_along", n(&|_, m| num(m.wind_along))),
         ("f0", n(&|_, m| num(m.f0))),
         ("f0_after", n(&|_, m| numo(m.f0_after))),
+        ("core_basis", n(&|_, m| txt(m.core_basis.label()))),
     ])
 }
 
-const CANDIDATES_CSV_HEADER: &str = "rank,lat,lon,km_from_top,evidence_nats,n_explained,unheard,recording_start_utc,event,role,flight,reg,type,chi,nats,d_m,speed_mps,alt_m,dt_free_s,cpa_heard_utc,c_path,wind_along,f0,f0_after\n";
+const CANDIDATES_CSV_HEADER: &str = "rank,lat,lon,km_from_top,evidence_nats,n_explained,unheard,recording_start_utc,event,role,flight,reg,type,chi,nats,d_m,speed_mps,alt_m,dt_free_s,cpa_heard_utc,c_path,wind_along,f0,f0_after,core_basis\n";
 
 pub fn events_display_frame(inp: &ReportInput) -> Result<DataFrame, GeoError> {
     let e = &inp.events;
@@ -584,7 +600,7 @@ pub fn render_markdown(inp: &ReportInput) -> String {
             o.push_str(&format!(
                 "| {g} | {} | {} |\n",
                 if *ok { "pass" } else { "FAIL" },
-                d.replace('|', "\\|")
+                gate_detail(g, d).replace('|', "\\|")
             ));
         }
         o.push('\n');
@@ -748,7 +764,7 @@ pub fn render_html(inp: &ReportInput, out_dir: &Path) -> Result<PathBuf, GeoErro
                 esc(g),
                 if *ok { "pass" } else { "fail" },
                 if *ok { "pass" } else { "FAIL" },
-                esc(d)
+                esc(&gate_detail(g, d))
             ));
         }
         gates.push_str("</tbody></table>");
@@ -1146,6 +1162,7 @@ pub(crate) mod tests {
                             typ: "PC12".into(),
                             chi: 1.16,
                             nats: 18.7,
+                            core_basis: CoreBasis::EmpiricalTrace,
                             d_m: 6117.0,
                             speed_mps: 136.9,
                             alt_m: 5557.0,
@@ -1283,6 +1300,37 @@ pub(crate) mod tests {
         let (answer, diagnostics) = legacy.split_once("## Discarded trace candidate").unwrap();
         assert!(!answer.contains("old trace margin"));
         assert!(diagnostics.contains("old trace margin"));
+    }
+
+    #[test]
+    fn recorded_core_basis_survives_reports_and_legacy_matches_stay_unspecified() {
+        let mut input = sample();
+        input.candidates[0].matches[0].core_basis = CoreBasis::SmallNullFit;
+        let row = &input.candidates[0].matches[0];
+        let mut old = serde_json::to_value(row).unwrap();
+        assert_eq!(old["core_basis"], "small_null_fit");
+        old.as_object_mut().unwrap().remove("core_basis");
+        let restored: MatchRow = serde_json::from_value(old).unwrap();
+        assert_eq!(restored.core_basis, CoreBasis::Unspecified);
+        input.candidates[0].matches[1] = restored;
+        input.answer.gates = vec![(
+            "core matches".into(), true,
+            "2 of 2 matches locate the observer (chi <= 4, own clock within 4 s, trace beats chance by >= 2 nats): e1 trace 0.0 nats (core)".into(),
+        )];
+        let dir = std::env::temp_dir().join(format!("fdop-core-basis-{}", std::process::id()));
+        let html = std::fs::read_to_string(render_html(&input, &dir).unwrap()).unwrap();
+        let md = render_markdown(&input);
+        for report in [&html, &md] {
+            assert!(report.contains("individual core evidence sources were unrecorded"));
+            assert!(report.contains("e1 trace 0.0 nats (core)"));
+        }
+        let csv_path = dir.join("candidates.csv");
+        write_candidates_csv(&input, &csv_path).unwrap();
+        let csv = std::fs::read_to_string(csv_path).unwrap();
+        for output in [&html, &md, &csv] {
+            assert!(output.contains(CoreBasis::SmallNullFit.label()));
+            assert!(output.contains(CoreBasis::Unspecified.label()));
+        }
     }
 
     #[test]

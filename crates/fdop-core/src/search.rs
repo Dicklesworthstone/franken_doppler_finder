@@ -22,7 +22,7 @@ use crate::measure::MeasuredEvent;
 use crate::track::{EMISSION_RESIDUAL_S, Prop, TrackBounds, TrackModel};
 use fdop_types::atmo::Atmosphere;
 use fdop_types::geo::{Enu, V3, dot, ecef_to_geodetic, geodetic_to_ecef, haversine_m, norm, sub};
-use fdop_types::{BBox, Elevation, MIC_HEIGHT_M};
+use fdop_types::{BBox, CoreBasis, Elevation, MIC_HEIGHT_M};
 use rayon::prelude::*;
 use serde::Serialize;
 use std::collections::HashMap;
@@ -2220,9 +2220,9 @@ pub struct EventMatch {
     /// (the rest is the gates: a flight was there at all).
     pub nats: f64,
     pub trace_nats: f64,
-    /// Fits cleanly (chi <= 4), locks within 4 s and beats chance matches by >= 2 nats: the
-    /// matches that locate the observer.
+    /// Fits cleanly, locks to the joint clock and satisfies the calibrated trace or small-null fit rule.
     pub core: bool,
+    pub core_basis: CoreBasis,
 }
 
 impl EventMatch {
@@ -2966,6 +2966,7 @@ fn make_match(
         nats: 0.0,
         trace_nats: 0.0,
         core: false,
+        core_basis: CoreBasis::Unspecified,
     }
 }
 
@@ -3046,9 +3047,16 @@ impl EventNull {
     /// chance sample would cap at ln(n+1)), so the lower tail is log-normal, fitted to the null's
     /// median and 5 % quantile, and reaches at most `NULL_TAIL_EXTRA_NATS` past ln(n+1).
     pub fn trace_nats(&self, chi: f64) -> f64 {
+        self.trace_evidence(chi).0
+    }
+
+    fn trace_evidence(&self, chi: f64) -> (f64, CoreBasis) {
         let n = self.chi_null.len();
-        if n < 20 || !chi.is_finite() {
-            return 0.0;
+        if n < MIN_NULL_SAMPLES {
+            return (0.0, CoreBasis::SmallNullFit);
+        }
+        if !chi.is_finite() {
+            return (0.0, CoreBasis::NotCore);
         }
         let k = self.chi_null.partition_point(|&c| c <= chi);
         let emp = (k as f64 + 0.5) / (n as f64 + 1.0);
@@ -3060,7 +3068,9 @@ impl EventNull {
             emp
         };
         let reach = ((n + 1) as f64).ln() + NULL_TAIL_EXTRA_NATS;
-        (-p.max(1e-300).ln()).min(reach).min(25.0)
+        let score = (-p.max(1e-300).ln()).min(reach).min(25.0);
+        let basis = if p < emp { CoreBasis::FittedTraceTail } else { CoreBasis::EmpiricalTrace };
+        (score, basis)
     }
     pub fn nats(&self, chi: f64) -> f64 {
         self.gate_nats + self.trace_nats(chi)
@@ -3505,14 +3515,18 @@ fn evidence(events: &mut [EventMatch], nulls: &[EventNull], unheard: usize) -> f
     let mut s = 0.0;
     for m in events.iter_mut() {
         let null = nulls.iter().find(|n| n.event == m.event);
-        let (n, t) = null.map_or((0.0, 0.0), |n| (n.nats(m.chi), n.trace_nats(m.chi)));
-        // too few chance matches to calibrate against (tiny region): demand a near-noise fit
-        let thin = null.is_none_or(|n| n.chi_null.len() < 20);
+        let (n, t, basis) = null.map_or((0.0, 0.0, CoreBasis::MissingNullFit), |n| {
+            let (trace, basis) = n.trace_evidence(m.chi);
+            (n.gate_nats + trace, trace, basis)
+        });
+        let qualifies = match basis {
+            CoreBasis::SmallNullFit | CoreBasis::MissingNullFit => m.chi <= CORE_SMALL_NULL_CHI,
+            _ => t >= CORE_TRACE_NATS,
+        };
         m.nats = n;
         m.trace_nats = t;
-        m.core = m.chi <= CORE_CHI
-            && m.dt_free.is_some_and(|d| d.abs() <= CORE_LOCK_S)
-            && (t >= CORE_TRACE_NATS || (thin && m.chi <= 2.0));
+        m.core = m.chi <= CORE_CHI && m.dt_free.is_some_and(|d| d.abs() <= CORE_LOCK_S) && qualifies;
+        m.core_basis = if m.core { basis } else { CoreBasis::NotCore };
         s += n;
     }
     s - UNHEARD_NATS * unheard as f64
@@ -3524,6 +3538,15 @@ const UNHEARD_NATS: f64 = 2.3;
 const CORE_CHI: f64 = 4.0;
 const CORE_LOCK_S: f64 = 4.0;
 const CORE_TRACE_NATS: f64 = 2.0;
+const MIN_NULL_SAMPLES: usize = 20;
+const CORE_SMALL_NULL_CHI: f64 = 2.0;
+
+/// Human-readable rule for the same gate used by `evidence`.
+pub fn core_match_rule() -> String {
+    format!(
+        "chi <= {CORE_CHI} and own clock within {CORE_LOCK_S} s; trace >= {CORE_TRACE_NATS} nats, or chi <= {CORE_SMALL_NULL_CHI} with fewer than {MIN_NULL_SAMPLES} chance samples or no calibration"
+    )
+}
 
 /// How far an event's own best clock may sit from the joint clock before the match counts as a
 /// coincidence: its timing tolerance, within [4, 6] s. True matches observed so far lock within
@@ -6891,6 +6914,49 @@ mod tests {
             assert!(!result.margin_passes(3.0));
             assert!(!result.margin_passes(6.0));
         }
+    }
+
+    #[test]
+    fn core_basis_tracks_the_score_source_and_resets_after_rescoring() {
+        let mut m = EventMatch {
+            event: "pass".into(), chi: 1.0, dt_free: Some(0.0), ..Default::default()
+        };
+        let mut null = EventNull {
+            event: m.event.clone(),
+            chi_null: vec![3.0; MIN_NULL_SAMPLES - 1],
+            chi_null_p05: 3.0,
+            chi_null_median: 3.0,
+            gate_nats: 1.25,
+            ..Default::default()
+        };
+        let score = |m: &mut EventMatch, nulls: &[EventNull]| {
+            evidence(std::slice::from_mut(m), nulls, 0)
+        };
+        assert_eq!(score(&mut m, &[]), 0.0);
+        assert!(m.core);
+        assert_eq!(m.core_basis, CoreBasis::MissingNullFit);
+        assert_eq!(score(&mut m, std::slice::from_ref(&null)), 1.25);
+        assert_eq!(m.trace_nats, 0.0);
+        assert_eq!(m.core_basis, CoreBasis::SmallNullFit);
+        m.chi = CORE_SMALL_NULL_CHI + 0.01;
+        score(&mut m, std::slice::from_ref(&null));
+        assert!(!m.core);
+        assert_eq!(m.core_basis, CoreBasis::NotCore);
+
+        m.chi = 1.0;
+        null.chi_null.push(3.0);
+        score(&mut m, std::slice::from_ref(&null));
+        assert_eq!(m.core_basis, CoreBasis::EmpiricalTrace);
+        assert_eq!(m.trace_nats, -(0.5 / 21.0_f64).ln());
+        null.chi_null[10..].fill(3.05);
+        null.chi_null_median = 3.05;
+        score(&mut m, std::slice::from_ref(&null));
+        assert_eq!(m.core_basis, CoreBasis::FittedTraceTail);
+        assert_eq!(m.trace_nats, 21.0_f64.ln() + NULL_TAIL_EXTRA_NATS);
+        m.dt_free = None;
+        score(&mut m, std::slice::from_ref(&null));
+        assert!(!m.core);
+        assert_eq!(m.core_basis, CoreBasis::NotCore);
     }
 
     #[test]

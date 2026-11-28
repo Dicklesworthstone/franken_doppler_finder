@@ -279,7 +279,7 @@ retain their original results.
 
 | Gate | Passes when |
 |---|---|
-| core matches | at least 2 matches locate the observer: each fits its ADS-B prediction with chi ≤ 4, has its own best clock within 4 s, and beats chance by ≥ 2 nats. When an event has fewer than 20 chance samples to calibrate against (a tiny region), chi ≤ 2 stands in for the nats test |
+| core matches | At least two matches must qualify. Each needs chi ≤ 4 and its own best clock within 4 s. A calibrated trace must beat chance by ≥ 2 nats. With fewer than 20 chance samples or no calibration, the stricter chi ≤ 2 fit can qualify instead. Each match’s `core_basis` records which rule it met, including whether calibrated evidence came from the empirical sample or its fitted tail. Older reports retain an unspecified basis. |
 | clock lock | every match has a finite independent clock fit covering at least 60% of its trace, and its best supported clock is within its timing tolerance (clamped to 4–6 s) of the shared clock. An unavailable offset fails the trace clock-lock gate |
 | margin | the search completed its configured comparison and the answer beats the best *different* explanation by ≥ 6 nats or no rival survived. A memory budget that prevents an event from seeding a possible pair fails this gate, as does a pair, fine or confirmation comparison cut. A rival is different if it matches a shared event to another flight, shares no match, or lies more than 5 km away. Both are compared at the same polish (below) |
 | no unheard close pass | no supported tonal aircraft passed much closer than the heard ones without leaving a detection; its closest approach must be interior to the archived track and its surrounding reports at most 90 s apart |

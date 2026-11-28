@@ -2848,16 +2848,14 @@ fn locate_with_clock(
                 "core matches".to_string(),
                 n_core >= 2,
                 format!(
-                    "{n_core} of {} matches locate the observer (chi <= 4, own clock within 4 s, trace beats chance by >= 2 nats): {}",
+                    "{n_core} of {} matches locate the observer ({}): {}",
                     top.n_explained,
+                    search::core_match_rule(),
                     top.events
                         .iter()
                         .map(|m| format!(
-                            "{} chi {:.2} trace {:.1} nats{}",
-                            m.event,
-                            m.chi,
-                            m.trace_nats,
-                            if m.core { " (core)" } else { "" }
+                            "{} chi {:.2} trace {:.1} nats ({})",
+                            m.event, m.chi, m.trace_nats, m.core_basis.label()
                         ))
                         .collect::<Vec<_>>()
                         .join("; ")
@@ -3143,6 +3141,7 @@ fn locate_with_clock(
                         typ: m.typ.clone(),
                         chi: m.chi,
                         nats: m.nats,
+                        core_basis: m.core_basis,
                         d_m: m.d,
                         speed_mps: m.speed,
                         alt_m: m.alt_m,

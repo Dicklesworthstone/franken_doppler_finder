@@ -7,6 +7,33 @@ pub mod geo;
 pub mod store;
 pub mod time;
 
+/// Evidence used to count a trace match toward the core-match gate.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CoreBasis {
+    /// Older reports and matches that have not yet been scored.
+    #[default]
+    Unspecified,
+    NotCore,
+    EmpiricalTrace,
+    FittedTraceTail,
+    SmallNullFit,
+    MissingNullFit,
+}
+
+impl CoreBasis {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Unspecified => "basis unrecorded",
+            Self::NotCore => "not core",
+            Self::EmpiricalTrace => "core: empirical trace evidence",
+            Self::FittedTraceTail => "core: fitted lower-tail trace evidence",
+            Self::SmallNullFit => "core: near-noise fit with too few chance samples",
+            Self::MissingNullFit => "core: near-noise fit without a chance calibration",
+        }
+    }
+}
+
 /// Speed of sound used by the model (m/s); matches the reference fit tool.
 pub const C_SOUND: f64 = 343.0;
 /// Microphone height above ground (m).
