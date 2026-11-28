@@ -19,6 +19,27 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+### Recover supported acceleration at the ends of flight tracks
+
+Missing speed or heading reports formerly left first-order endpoint secants in the
+Hermite trajectory, distorting the position and Doppler prediction in the first or
+last interval of an accelerating flight. Recover a horizontal endpoint tangent only
+when four fresh positions pass the existing independent acceleration checks. Keep
+the correction within the existing velocity-consistency limit and check the actual
+tangent against every available endpoint speed or heading. Accepted complete reports,
+interior derivatives and independently supported vertical motion keep their behavior.
+
+Analytic regressions cover acceleration and deceleration, both directions and edges,
+regular and irregular sampling, local and Unix clocks, and missing speed, heading or
+both. Controls cover stale, sparse, contradictory and unresolved motion, including a
+fourth position whose tolerated deviation would otherwise contradict the endpoint's
+available scalar speed or heading. Four native checks of the actual production
+track/physics modules and `fdop-types` pass. Across 96 analytic cases, the maximum
+position/frequency errors are 0.000030 m and 0.0000025 Hz. The same fixture fails on
+parent `0484ec9` at 29.4 m and 3.74 Hz. These are synthetic interpolation results;
+the complete track/workspace suites, CLI selftest and reference/field replays remain
+unrun for this change.
+
 - Add `mute --keep-audio` to export a whole selected audio track to M4A or MP4
   while removing cover art, alternate tracks, subtitles, chapters and copied metadata.
   Combine it with `--check-audio` to check the finished soundtrack before publishing.

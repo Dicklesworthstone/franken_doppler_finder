@@ -2757,6 +2757,21 @@ second weather wait; a larger footprint can require another archive download.
 
 ## Testing
 
+### Recover acceleration at the edges of a flight track
+
+When an endpoint lacks speed or heading telemetry, four fresh, mutually consistent
+positions can supply its horizontal tangent. This prevents a one-sided position
+secant from bending the first or last Hermite interval of a resolved accelerating
+flight. The correction uses the existing motion limits, checks the recovered tangent
+against available endpoint reports, and preserves accepted complete velocities,
+interior derivatives and supported vertical motion.
+
+`missing_endpoint_motion_recovers_accelerating_track_edges` compares positions and
+received frequencies with analytic accelerating sources across both edges, directions,
+sampling grids and clock epochs. The `endpoint_motion_recovery_*` controls retain the
+old fallback for unsupported motion and conflicting telemetry. These are synthetic
+interpolation checks; they do not establish real-recording accuracy or confidence.
+
 ### Preserve direct curve matching through digital silence
 
 The curve matcher had a separate missing-background problem from the detector's
