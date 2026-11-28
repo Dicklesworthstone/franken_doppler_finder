@@ -153,8 +153,7 @@ fn verify_silence(
     Ok(())
 }
 
-/// Check that the local media audited across multiple decodes is still the file
-/// being exported. Read it again after verification, before publishing the result.
+/// Detect changes to local media between inventory, subsequent decodes and publication.
 #[derive(PartialEq, Eq)]
 pub(crate) struct SourceRevision {
     len: u64,
@@ -166,6 +165,16 @@ pub(crate) struct SourceRevision {
 impl SourceRevision {
     pub(crate) fn read(path: &Path) -> Result<Self, String> {
         let meta = path.metadata().map_err(|e| format!("cannot inspect {}: {e}", path.display()))?;
+        Self::from_metadata(meta)
+    }
+
+    /// FFmpeg also accepts URLs, pipes and other inputs with no regular local file.
+    pub(crate) fn regular_file(path: &Path) -> Result<Option<Self>, String> {
+        path.metadata().ok().filter(std::fs::Metadata::is_file)
+            .map(Self::from_metadata).transpose()
+    }
+
+    fn from_metadata(meta: std::fs::Metadata) -> Result<Self, String> {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
         Ok(Self {

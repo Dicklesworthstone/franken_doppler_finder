@@ -895,6 +895,7 @@ fn require_clear_audio_view(name: &str, view: &AudioAuditSummary) -> Result<(), 
 }
 
 fn run_all_audio(d: DetectCli, mut stdout: impl std::io::Write) -> Result<i32, String> {
+    let revision = crate::mute::SourceRevision::regular_file(&d.media)?;
     let (probe, inventory) = if d.offline {
         audio::AudioProbe::for_offline_audit(&d.media)
     } else {
@@ -922,6 +923,11 @@ fn run_all_audio(d: DetectCli, mut stdout: impl std::io::Write) -> Result<i32, S
     }
     let subtitle_tracks = probe.audit_subtitles()?;
     let cover_art = probe.audit_cover_art()?;
+    // Each decoder reopens the supplied path. Check that path (including any
+    // symlink) before issuing a single verdict across those separate reads.
+    if revision != crate::mute::SourceRevision::regular_file(&d.media)? {
+        return Err(format!("input changed during the whole-file audit; partial outputs in {}", out.display()));
+    }
     let review_required = location_tag_detected
         || subtitle_tracks.iter().any(audio::SubtitleAudit::requires_review)
         || cover_art.iter().any(audio::CoverArtAudit::requires_review)

@@ -19,6 +19,9 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+- Withhold a whole-file publication verdict when a local input changes between
+  the opening inventory and the final inspection.
+
 - Flag standard and extended Adobe XMP in JPEG covers that expose no GPS frame tags.
   The publication audit withholds a clear result when it cannot inspect the cover
   within its size limit.

@@ -1047,6 +1047,10 @@ or extended Adobe XMP also require review because the frame tag check can miss l
 fields in those packets. The original JPEG inspection is limited to 16 MiB per cover;
 larger covers require review. A JPEG reported as
 `no_recognized_gps_tag` can still show a place in the picture itself.
+For a regular local file the audit compares its revision before the first probe and after
+the final inspection. If the recording was edited or replaced, the command exits with
+an error and withholds the summary. Finish recording before auditing. A local playlist
+can reference separate media files whose revisions this check does not cover.
 The complete summary appears on stdout after every view succeeds. A decode or measurement failure exits
 with an error and identifies the failed view and partial output directory. Each view has its own artifact
 directory under a fresh `fdop_runs/detect-all` (with a numeric suffix when occupied) or a new or empty
