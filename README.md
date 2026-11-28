@@ -1032,6 +1032,10 @@ from its output. `--fail-on-findings` flags recognized pairs and tracks that cou
 including image subtitles. Unlabelled coordinates and burned-in text require visual review.
 See [GoPro GPMF (`gpmd`)](https://github.com/gopro/gpmf-parser) and
 [Camera Motion Metadata (`camm`)](https://developers.google.com/streetview/publish/camm-spec).
+The `possible_location_attachments` list identifies embedded files declared as GPX, KML,
+KMZ, FIT, TCX or GeoJSON by filename extension or MIME type. Each entry contains the stream
+index and recognized format. An embedded route file triggers `--fail-on-findings`, including
+on silent video. Attachment names, contents and coordinates stay out of the audit report.
 The complete summary appears on stdout after every view succeeds. A decode or measurement failure exits
 with an error and identifies the failed view and partial output directory. Each view has its own artifact
 directory under a fresh `fdop_runs/detect-all` (with a numeric suffix when occupied) or a new or empty

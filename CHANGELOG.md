@@ -19,6 +19,8 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+- Include recognized route and geospatial attachments in whole-file publication audits and strict exit status. Exercise a real silent Matroska with embedded GPX and verify late subtitle timestamps in both MP4 and Matroska fixtures.
+
 - Record the qualifying evidence for each core match in JSON, HTML, Markdown and CSV, including strict-fit fallbacks with insufficient or absent chance calibration. Report the scoring rule from the scorer's thresholds.
 
 - Scope recent-day archive preflight to the search footprint and jet policy in `locate` and `fetch`. Eligible neighboring tiles can establish coverage together and an unrelated local file no longer masks a trailing unpublished day.

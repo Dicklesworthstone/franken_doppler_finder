@@ -250,12 +250,21 @@ pub struct TelemetryTrack {
     pub codec_tag: String,
 }
 
+/// A file embedded in the container whose declared format can carry a route.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct LocationAttachment {
+    pub stream_index: u64,
+    /// A fixed format label. Attachment names and bytes stay out of the report.
+    pub format: &'static str,
+}
+
 /// Stream inventory and metadata findings for a publication audit.
 pub struct AudioInventory {
     pub streams: Vec<MediaInfo>,
     pub location_tag_detected: bool,
     /// Data track formats that can carry GPS. Their packets have not been inspected.
     pub possible_location_telemetry: Vec<TelemetryTrack>,
+    pub possible_location_attachments: Vec<LocationAttachment>,
     /// A complete inventory showed one non-cover video stream and zero chapters.
     pub single_video_without_chapters: bool,
     /// Exactly one non-cover video, one audio stream, no other streams and no chapters.
@@ -266,6 +275,39 @@ pub struct AudioInventory {
 
 pub fn probe_audio_inventory(path: &Path) -> Result<AudioInventory, String> {
     audit_inventory(path, &probe_document(path, true, true, InputAccess::Default)?)
+}
+
+// Prefer the declared MIME type when two recognized formats disagree. A generic
+// MIME type does not hide a recognized filename extension (or vice versa).
+fn location_attachment_format(stream: &serde_json::Value) -> Option<&'static str> {
+    let tags = stream["tags"].as_object()?;
+    let tag = |name: &str| {
+        tags.iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .and_then(|(_, value)| value.as_str())
+            .unwrap_or("")
+            .trim()
+    };
+    let mime = tag("mimetype").split(';').next()?.trim().to_ascii_lowercase();
+    match mime.as_str() {
+        "application/gpx+xml" => return Some("GPX"),
+        "application/vnd.google-earth.kml+xml" => return Some("KML"),
+        "application/vnd.google-earth.kmz" => return Some("KMZ"),
+        "application/vnd.ant.fit" => return Some("FIT"),
+        "application/vnd.garmin.tcx+xml" => return Some("TCX"),
+        "application/geo+json" | "application/vnd.geo+json" => return Some("GeoJSON"),
+        _ => {}
+    }
+    let extension = Path::new(tag("filename")).extension()?.to_str()?;
+    match extension.to_ascii_lowercase().as_str() {
+        "gpx" => Some("GPX"),
+        "kml" => Some("KML"),
+        "kmz" => Some("KMZ"),
+        "fit" => Some("FIT"),
+        "tcx" => Some("TCX"),
+        "geojson" => Some("GeoJSON"),
+        _ => None,
+    }
 }
 
 fn audit_inventory(path: &Path, doc: &serde_json::Value) -> Result<AudioInventory, String> {
@@ -290,7 +332,16 @@ fn audit_inventory(path: &Path, doc: &serde_json::Value) -> Result<AudioInventor
     };
     let location_tag_detected = media_tags(doc).any(|(k, v)| is_location_tag(k, v));
     let mut possible_location_telemetry = Vec::new();
+    let mut possible_location_attachments = Vec::new();
     for stream in streams {
+        if stream["codec_type"] == "attachment"
+            && let Some(format) = location_attachment_format(stream)
+        {
+            possible_location_attachments.push(LocationAttachment {
+                stream_index: stream["index"].as_u64().ok_or("route attachment lacks an index")?,
+                format,
+            });
+        }
         if stream["codec_type"] == "data"
             && let Some(tag @ ("gpmd" | "camm")) = stream["codec_tag_string"].as_str()
         {
@@ -316,6 +367,7 @@ fn audit_inventory(path: &Path, doc: &serde_json::Value) -> Result<AudioInventor
         streams: audio,
         location_tag_detected,
         possible_location_telemetry,
+        possible_location_attachments,
         single_video_without_chapters,
         video_with_soundtrack_without_chapters,
         single_audio_without_chapters,
@@ -1008,6 +1060,40 @@ mod tests {
         ] {
             assert!(audit_inventory(path, &invalid).is_err());
         }
+    }
+
+    #[test]
+    fn location_attachments_use_declared_formats_without_disclosing_names() {
+        let mut streams = Vec::new();
+        let mut expected = Vec::new();
+        for (extension, mime, label) in [
+            ("GPX", "application/gpx+xml", "GPX"),
+            ("kml", "application/vnd.google-earth.kml+xml", "KML"),
+            ("KmZ", "application/vnd.google-earth.kmz", "KMZ"),
+            ("FiT", "application/vnd.ant.fit", "FIT"),
+            ("tcx", "application/vnd.garmin.tcx+xml", "TCX"),
+            ("geojson", "application/geo+json", "GeoJSON"),
+        ] {
+            for (filename, mimetype) in [
+                (format!("private-route.{extension}"), "application/octet-stream".into()),
+                ("private-route.bin".to_owned(), format!("{}; charset=UTF-8", mime.to_uppercase())),
+            ] {
+                let index = streams.len() as u64;
+                streams.push(serde_json::json!({"codec_type":"attachment","index":index,
+                    "tags":{"FileName":filename, "MimeType":mimetype}}));
+                expected.push(LocationAttachment { stream_index: index, format: label });
+            }
+        }
+        streams.push(serde_json::json!({"codec_type":"attachment","index":12,
+            "tags":{"filename":"private-route.gpx.txt","mimetype":"text/plain"}}));
+        streams.push(serde_json::json!({"codec_type":"video","index":13,
+            "tags":{"filename":"private-route.gpx"}}));
+        let doc = serde_json::json!({"format":{"format_name":"matroska","nb_streams":streams.len()},
+                                     "streams":streams});
+        let inventory = audit_inventory(Path::new("media.mkv"), &doc).unwrap();
+        assert_eq!(inventory.possible_location_attachments, expected);
+        let json = serde_json::to_string(&inventory.possible_location_attachments).unwrap();
+        assert!(!json.contains("private-route"));
     }
 
     #[test]

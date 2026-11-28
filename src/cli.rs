@@ -177,7 +177,7 @@ pub struct DetectCli {
     /// Audit every audio stream, its mono mix and each channel of multichannel audio.
     #[arg(long, conflicts_with_all = ["audio_stream", "audio_channel"])]
     pub all_audio: bool,
-    /// Audit the whole file and exit 1 on measured flyovers, location metadata, GPS tracks or captions, or incomplete checks.
+    /// Audit the whole file and exit 1 on measured flyovers, location metadata, GPS tracks or captions, route attachments, or incomplete checks.
     #[arg(long, conflicts_with_all = ["audio_stream", "audio_channel"])]
     pub fail_on_findings: bool,
     /// Restrict media probing and decoding to local files and embedded data.
@@ -894,6 +894,7 @@ fn run_all_audio(d: DetectCli, mut stdout: impl std::io::Write) -> Result<i32, S
     let review_required = location_tag_detected
         || subtitle_tracks.iter().any(audio::SubtitleAudit::requires_review)
         || !inventory.possible_location_telemetry.is_empty()
+        || !inventory.possible_location_attachments.is_empty()
         || tracks.iter().any(|track| !track.measured_ranges.is_empty())
         || sources.iter().any(|source| source.summary.audit_limited);
     if d.json {
@@ -903,6 +904,7 @@ fn run_all_audio(d: DetectCli, mut stdout: impl std::io::Write) -> Result<i32, S
             audio_stream_count: usize,
             location_tag_detected: bool,
             possible_location_telemetry: Vec<audio::TelemetryTrack>,
+            possible_location_attachments: Vec<audio::LocationAttachment>,
             subtitle_tracks: Vec<audio::SubtitleAudit>,
             tracks: Vec<TrackRanges>,
             sources: Vec<SourceAudit>,
@@ -912,6 +914,7 @@ fn run_all_audio(d: DetectCli, mut stdout: impl std::io::Write) -> Result<i32, S
             audio_stream_count: streams.len(),
             location_tag_detected,
             possible_location_telemetry: inventory.possible_location_telemetry,
+            possible_location_attachments: inventory.possible_location_attachments,
             subtitle_tracks,
             tracks,
             sources,
@@ -938,6 +941,10 @@ fn run_all_audio(d: DetectCli, mut stdout: impl std::io::Write) -> Result<i32, S
             };
             writeln!(stdout, "subtitle stream {} ({}): {finding}", subtitle.stream_index, subtitle.codec)
                 .map_err(|e| e.to_string())?;
+        }
+        for attachment in inventory.possible_location_attachments {
+            writeln!(stdout, "attachment stream {} ({}) may contain route or location data",
+                attachment.stream_index, attachment.format).map_err(|e| e.to_string())?;
         }
         for track in inventory.possible_location_telemetry {
             writeln!(
@@ -1496,7 +1503,15 @@ mod tests {
         let ordinary = root.path().join("dialogue.srt");
         let gps = root.path().join("telemetry.srt");
         std::fs::write(&ordinary, "1\n00:00:00,000 --> 00:00:01,000\nOrdinary captions.\n").unwrap();
-        std::fs::write(&gps, "1\n00:00:00,000 --> 00:00:01,000\nTakeoff\n\n2\n02:00:00,000 --> 02:00:01,000\n[latitude: 42.1234]\n[longitude: -72.4321]\n").unwrap();
+        // mov_text uses microsecond ticks; a two-hour gap between packets
+        // overflows FFmpeg's MP4 sample-duration limit and collapses the gap.
+        std::fs::write(&gps, concat!(
+            "1\n00:00:00,000 --> 00:00:01,000\nTakeoff\n\n",
+            "2\n00:30:00,000 --> 00:30:01,000\nCruising\n\n",
+            "3\n01:00:00,000 --> 01:00:01,000\nCruising\n\n",
+            "4\n01:30:00,000 --> 01:30:01,000\nCruising\n\n",
+            "5\n02:00:00,000 --> 02:00:01,000\n[latitude: 42.1234]\n[longitude: -72.4321]\n",
+        )).unwrap();
         for (extension, codec) in [("mp4", "mov_text"), ("mkv", "subrip")] {
             for include_gps in [false, true] {
                 let stem = format!("{extension}-{include_gps}");
@@ -1514,6 +1529,16 @@ mod tests {
                 }
                 let made = mux.args(["-c:v", "mpeg4", "-c:s", codec]).arg(&media).output().unwrap();
                 assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+                if include_gps {
+                    let packets = std::process::Command::new("ffprobe")
+                        .args(["-v", "error", "-select_streams", "s:1", "-show_packets",
+                               "-show_entries", "packet=pts_time", "-of", "csv=p=0"])
+                        .arg(&media).output().unwrap();
+                    assert!(packets.status.success() && packets.stderr.is_empty());
+                    assert!(String::from_utf8(packets.stdout).unwrap().lines().any(|t| {
+                        t.trim().parse::<f64>().ok() == Some(7200.0)
+                    }), "alternate track lost its two-hour cue in {extension}");
+                }
 
                 let args = ["fdop", "detect", media.to_str().unwrap(), "--fail-on-findings", "--offline",
                             "--quiet", "--json", "-o", out.to_str().unwrap()];
@@ -1533,6 +1558,54 @@ mod tests {
                 let text = String::from_utf8(stdout).unwrap();
                 for private in ["42.1234", "-72.4321", "Ordinary captions.", "Takeoff"] {
                     assert!(!text.contains(private));
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires ffmpeg and ffprobe"]
+    fn publication_audit_flags_attached_routes_on_a_silent_video() {
+        let root = tempfile::tempdir().unwrap();
+        let gpx = root.path().join("private-trail.gpx");
+        let note = root.path().join("private-notes.txt");
+        std::fs::write(&gpx, r#"<gpx><wpt lat="42.1234" lon="-72.4321"/></gpx>"#).unwrap();
+        std::fs::write(&note, "private ordinary attachment content").unwrap();
+        for route in [false, true] {
+            let media = root.path().join(format!("{route}.mkv"));
+            let mut mux = std::process::Command::new("ffmpeg");
+            mux.args(["-nostdin", "-v", "error", "-f", "lavfi", "-i", "color=s=16x16:d=0.2",
+                      "-map", "0:v:0", "-c:v", "ffv1", "-attach"]).arg(&note)
+                .args(["-metadata:s:t:0", "mimetype=text/plain"]);
+            if route {
+                mux.arg("-attach").arg(&gpx).args(["-metadata:s:t:1", "mimetype=application/gpx+xml"]);
+            }
+            let made = mux.arg(&media).output().unwrap();
+            assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+            for (flag, json) in [("--fail-on-findings", true), ("--all-audio", false)] {
+                let out = root.path().join(format!("{route}-{json}"));
+                let mut args = vec!["fdop", "detect", media.to_str().unwrap(), flag, "--offline",
+                                    "--quiet", "-o", out.to_str().unwrap()];
+                if json { args.push("--json"); }
+                let Cmd::Detect(opts) = Cli::try_parse_from(args).unwrap().cmd else { unreachable!() };
+                let mut stdout = Vec::new();
+                assert_eq!(run_detect(opts, &mut stdout).unwrap(), i32::from(route && json));
+                let output = String::from_utf8(stdout).unwrap();
+                if json {
+                    let report: serde_json::Value = serde_json::from_str(&output).unwrap();
+                    assert_eq!(report["audio_stream_count"], 0);
+                    assert_eq!(report["review_required"], route);
+                    let expected = if route {
+                        serde_json::json!([{"stream_index":2,"format":"GPX"}])
+                    } else {
+                        serde_json::json!([])
+                    };
+                    assert_eq!(report["possible_location_attachments"], expected);
+                } else {
+                    assert_eq!(output.contains("attachment stream 2 (GPX)"), route);
+                }
+                for private in ["private-trail", "private-notes", "private ordinary", "42.1234", "-72.4321"] {
+                    assert!(!output.contains(private));
                 }
             }
         }
