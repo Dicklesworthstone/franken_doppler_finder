@@ -8,7 +8,7 @@
 //! Census gazetteer is already cached.
 
 use crate::GeoError;
-use crate::gazetteer::{GazRecord, Gazetteer};
+use crate::gazetteer::{GazRecord, Gazetteer, split_descriptor};
 use crate::states::{self, StateInfo, find_state, normalize_name};
 use fdop_types::BBox;
 use serde::{Deserialize, Serialize};
@@ -153,6 +153,13 @@ pub fn parse_region(input: &str, ctx: &RegionContext) -> Result<Region, GeoError
     }
     loop {
         let lower = s.to_ascii_lowercase();
+        // IN alone before a list separator is Indiana. "in New York" still
+        // has the ordinary leading preposition.
+        if lower.starts_with("in ")
+            && split_list(&s).first().is_some_and(|part| part.eq_ignore_ascii_case("IN"))
+        {
+            break;
+        }
         match LEAD_PHRASES
             .iter()
             .find(|p| lower.starts_with(*p) && s.len() > p.len())
@@ -194,11 +201,15 @@ pub fn parse_region(input: &str, ctx: &RegionContext) -> Result<Region, GeoError
                     sts.push(st);
                 }
             }
-            // "New York, NY" names the city, not the state twice.
+            // "New York, NY" names the city. A missing gazetteer must not
+            // silently broaden that request to the entire state.
             if parts.len() == 2
                 && sts.len() == 1
-                && let Ok(rec) = ctx.gaz.find_place(&parts[0], Some(sts[0].abbr))
+                && s.contains(',')
+                && sts[0].abbr == "NY"
+                && normalize_name(&parts[0]) == "new york"
             {
+                let rec = ctx.gaz.find_place(&parts[0], Some(sts[0].abbr))?;
                 return Ok(place_region(&rec));
             }
             return Ok(states_region(&sts));
@@ -211,24 +222,26 @@ pub fn parse_region(input: &str, ctx: &RegionContext) -> Result<Region, GeoError
         if name.is_empty() {
             return Ok(states_region(&[st]));
         }
-        if let Some(cname) = strip_county_word(name) {
-            let rec = ctx.gaz.find_county(&cname, st.abbr)?;
+        let (base, descriptor) = split_descriptor(name);
+        if county_descriptor(&descriptor, Some(st.abbr)) {
+            let rec = ctx.gaz.find_county(&base, st.abbr)?;
             return Ok(county_region(&rec));
         }
-        match ctx.gaz.find_place(name, Some(st.abbr)) {
-            Ok(rec) => return Ok(place_region(&rec)),
-            Err(GeoError::NotFound(m)) => {
-                // "Suffolk, NY" may mean the county.
-                if let Ok(rec) = ctx.gaz.find_county(name, st.abbr) {
-                    return Ok(county_region(&rec));
+        return match ctx.gaz.find_place(name, Some(st.abbr)) {
+            Ok(rec) => Ok(place_region(&rec)),
+            Err(place_error @ GeoError::NotFound(_)) if descriptor.is_empty() => {
+                // An unqualified name such as "Suffolk, NY" may mean the county.
+                match ctx.gaz.find_county(name, st.abbr) {
+                    Ok(rec) => Ok(county_region(&rec)),
+                    Err(GeoError::NotFound(_)) => Err(place_error),
+                    Err(e) => Err(e),
                 }
-                return Err(GeoError::NotFound(m));
             }
-            Err(e) => return Err(e),
-        }
+            Err(e) => Err(e),
+        };
     }
     // Bare name: a unique place name anywhere in the US.
-    if strip_county_word(&s).is_some() {
+    if county_descriptor(&split_descriptor(&s).1, None) {
         return Err(GeoError::Parse(format!(
             "'{s}': give the county's state, e.g. \"{s}, NY\""
         )));
@@ -408,21 +421,14 @@ fn split_trailing_state(s: &str) -> (String, Option<&'static StateInfo>) {
     (t.to_string(), None)
 }
 
-/// "Suffolk County" -> Some("Suffolk"); also Parish, Borough, Census Area.
-fn strip_county_word(name: &str) -> Option<String> {
-    let lower = name.to_ascii_lowercase();
-    for w in [
-        " county",
-        " parish",
-        " borough",
-        " census area",
-        " municipality",
-    ] {
-        if lower.ends_with(w) && lower.len() > w.len() {
-            return Some(name[..name.len() - w.len()].trim().to_string());
-        }
+/// Boroughs and municipalities can designate places or county equivalents.
+fn county_descriptor(descriptor: &str, state: Option<&str>) -> bool {
+    match descriptor.to_ascii_lowercase().as_str() {
+        "county" | "parish" | "census area" | "city and borough" => true,
+        "borough" => state.is_none_or(|st| st == "AK"),
+        "municipality" => state.is_none_or(|st| matches!(st, "AK" | "PR")),
+        _ => false,
     }
-    None
 }
 
 /// Coordinates or a bbox. Returns Ok(None) when the text is not numeric.
@@ -584,6 +590,10 @@ mod tests {
         assert!(r.bbox.south < 39.0 && r.bbox.north > 45.0);
         let r = parse_region("NY+TX", &ctx()).unwrap();
         assert_eq!(r.utc_offset_h, (-7.0, -4.0));
+        for input in ["IN + NY", "near IN and NY"] {
+            assert_eq!(parse_region(input, &ctx()).unwrap().states, ["IN", "NY"]);
+        }
+        assert_eq!(parse_region("in New York", &ctx()).unwrap().states, ["NY"]);
         let r = parse_region("Texas and Oklahoma", &ctx()).unwrap();
         assert_eq!(r.states.len(), 2);
     }
@@ -632,6 +642,31 @@ mod tests {
     }
 
     #[test]
+    fn qualified_town_and_cdp_use_their_own_gazetteer_footprints() {
+        let c = ctx();
+        let town = parse_region("Oyster Bay town, NY", &c).unwrap();
+        let cdp = parse_region("Oyster Bay CDP, NY", &c).unwrap();
+        assert_eq!(town.center, (40.8, -73.5));
+        assert_eq!(cdp.center, (40.866940, -73.531318));
+        assert_ne!(town.bbox, cdp.bbox);
+        assert_eq!(parse_region("Oyster Bay, NY", &c).unwrap(), cdp);
+        assert!(matches!(
+            parse_region("Nassau city, NY", &c),
+            Err(GeoError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn a_borough_place_can_be_selected_by_its_full_name() {
+        let mut rec = fixture().find_place("Glen Cove", Some("NY")).unwrap();
+        rec.usps = "PA".into();
+        rec.name = "Example borough".into();
+        (rec.base_name, rec.place_kind) = split_descriptor(&rec.name);
+        let c = RegionContext::from_gazetteer(Gazetteer::from_records(vec![rec]), false);
+        assert_eq!(parse_region("Example borough, PA", &c).unwrap().kind, RegionKind::Place);
+    }
+
+    #[test]
     fn numeric_forms() {
         let r = parse_region("40.87,-73.52", &ctx()).unwrap();
         assert_eq!((r.kind, r.radius_km), (RegionKind::Point, Some(30.0)));
@@ -660,7 +695,13 @@ mod tests {
             parse_region("Oyster Bay, NY", &c),
             Err(GeoError::Offline(_))
         ));
-        assert!(parse_region("NY", &c).is_ok());
+        assert!(matches!(
+            parse_region("New York, NY", &c),
+            Err(GeoError::Offline(_))
+        ));
+        for states in ["NY", "NY, NY", "Texas, TX", "New York + NY", "New York and New Jersey"] {
+            assert_eq!(parse_region(states, &c).unwrap().kind, RegionKind::States, "{states}");
+        }
         assert!(parse_region("", &c).is_err());
     }
 }

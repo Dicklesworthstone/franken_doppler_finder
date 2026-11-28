@@ -19,6 +19,13 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+### Preserve the geographic area specified by the operator
+
+An explicit Census place or town descriptor now participates in the lookup. `New York, NY` reports a missing
+offline gazetteer rather than silently searching the state, and state lists beginning with `IN` retain Indiana.
+Native region and gazetteer fixtures cover distinct town and CDP centers, official names ending in `City`,
+boroughs, and state lists.
+
 ### Use a whole-file publication audit in scripts
 
 `detect --fail-on-findings` checks every mix and channel and returns status 1 for measured flyovers,

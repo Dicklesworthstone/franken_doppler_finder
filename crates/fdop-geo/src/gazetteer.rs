@@ -128,7 +128,13 @@ pub fn split_descriptor(name: &str) -> (String, String) {
 /// "saint"/"st" unified, "fort"/"ft" unified, "mount"/"mt" unified.
 pub fn name_key(s: &str) -> String {
     let (base, _) = split_descriptor(s.trim());
-    let n = normalize_name(&base);
+    full_name_key(&base)
+}
+
+// Unlike name_key, preserve the last word: it may be a requested descriptor
+// or part of the official base name (for example, "Kansas City").
+fn full_name_key(name: &str) -> String {
+    let n = normalize_name(name);
     n.split(' ')
         .map(|w| match w {
             "saint" => "st",
@@ -309,7 +315,7 @@ impl Gazetteer {
     /// Falls back to county subdivisions (New England / NY / NJ / PA towns). With no state
     /// and matches in several states the result is `Ambiguous`, listing the candidates.
     pub fn find_place(&self, name: &str, state: Option<&str>) -> Result<GazRecord, GeoError> {
-        let key = name_key(name);
+        let key = full_name_key(name);
         if key.is_empty() {
             return Err(GeoError::Parse("empty place name".into()));
         }
@@ -320,7 +326,8 @@ impl Gazetteer {
             cands = recs
                 .iter()
                 .filter(|r| {
-                    st.as_deref().is_none_or(|s| r.usps == s) && name_key(&r.base_name) == key
+                    st.as_deref().is_none_or(|s| r.usps == s)
+                        && (full_name_key(&r.base_name) == key || full_name_key(&r.name) == key)
                 })
                 .collect();
             if !cands.is_empty() {
@@ -591,6 +598,19 @@ VT\t5000710675\t01462073\tStowe town\tA\t187000000\t2000\t72.2\t0.1\t44.465000\t
         let (z, d) = g.nearest_zcta(40.876466, -73.524951).unwrap();
         assert_eq!(z.geoid, "11771");
         assert!(d < 500.0);
+    }
+
+    #[test]
+    fn descriptor_words_can_be_part_of_a_places_base_name() {
+        // Reuse a fixture point: only the official Census name matters in this test.
+        let mut rec = fixture().find_place("Glen Cove", Some("NY")).unwrap();
+        rec.name = "Example City village".into();
+        (rec.base_name, rec.place_kind) = split_descriptor(&rec.name);
+        let g = Gazetteer::from_records(vec![rec]);
+        for name in ["Example City", "Example City village"] {
+            assert_eq!(g.find_place(name, Some("NY")).unwrap().name, "Example City village");
+        }
+        assert!(matches!(g.find_place("Example", Some("NY")), Err(GeoError::NotFound(_))));
     }
 
     #[test]

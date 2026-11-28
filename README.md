@@ -1278,6 +1278,9 @@ upper case (`Oyster Bay NY`; `oyster bay, ny` also works). Leading words such as
 | Box | `40.6,-73.9,41.1,-73.2` (S,W,N,E) | the box |
 
 A bare place name must be unique in the US; otherwise `fdop` lists the matches and asks for a state.
+Use an official descriptor to select a specific Census record. For example, `Oyster Bay town, NY` and
+`Oyster Bay CDP, NY` select different centers. The unqualified `Oyster Bay, NY` selects the Census place.
+`New York, NY` requests the city and needs its gazetteer record, including offline. `IN + NY` selects both states.
 
 ### Outputs
 
