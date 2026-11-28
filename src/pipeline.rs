@@ -1936,6 +1936,12 @@ pub(crate) fn locate_recorded(
     claimed_dir: &mut Option<RunDirectory>,
 ) -> Result<LocateOutcome, String> {
     *claimed_dir = None;
+    if !a.curve_match && a.max_events < 2 {
+        return Err(format!(
+            "--max-events {} cannot seed a pair with --no-curve-match; allow at least 2 events or enable the curve match",
+            a.max_events
+        ));
+    }
     locate_with_clock(a, log, &unix_now, false, None, claimed_dir)
 }
 
@@ -3266,7 +3272,9 @@ fn locate_with_clock(
             verdict: format!(
                 "no location found: {} usable flyover events; {}",
                 sevs.len(),
-                if sevs.len() < 2 {
+                if a.max_events < 2 {
+                    "the trace pair search was disabled by --max-events below 2 and the curve match supplied no location"
+                } else if sevs.len() < 2 {
                     "need at least two clear tonal aircraft flyovers"
                 } else if !res.funnel.truncated.is_empty() {
                     "the trace comparison stopped at a search budget; a matching flight pair may remain unchecked (see funnel.truncated)"
@@ -4833,6 +4841,28 @@ mod tests {
             sr: 4000,
             quiet: true,
         }
+    }
+
+    #[test]
+    fn locate_checks_that_a_search_is_enabled_before_opening_media() {
+        let mut args = offline_test_args("disabled-search");
+        let log = Log::new(true);
+        // A missing input distinguishes preflight rejection from a configuration
+        // that still has a search method and proceeds to the normal media check.
+        for cap in [0, 1, 2] {
+            args.max_events = cap;
+            for curves in [false, true] {
+                args.curve_match = curves;
+                let error = locate(&args, &log).unwrap_err();
+                if cap < 2 && !curves {
+                    assert!(error.contains("--no-curve-match"), "{error}");
+                    assert!(error.contains(&format!("--max-events {cap}")), "{error}");
+                } else {
+                    assert!(error.contains("not a file"), "{error}");
+                }
+            }
+        }
+        assert!(!args.out.as_ref().unwrap().exists());
     }
 
     #[cfg(unix)]

@@ -822,7 +822,7 @@ much later than the video. Ordinary compressed audio retains its original decode
 | `--clock-tol <S>` | `120` | Finite, nonnegative clock tolerance (s) around `--start` or the file's `creation_time`. The [curve match](#the-curve-match) can judge only a clock window of 300 s or less: with `--start`, 150 s or less. Before 2026-11-07 the default was 180 s, at which a run with `--start` never could |
 | `--ignore-metadata-time` | off | Ignore the container's `creation_time` |
 | `--no-history` | off | Skip the run ledger for this attempt, including on error |
-| `--max-events <N>` | `12` | Maximum events that drive the pair join; the others can still confirm |
+| `--max-events <N>` | `12` | Maximum events that drive the pair join. Other events can still confirm. Values 0 and 1 disable trace pairing and require the curve match to be enabled |
 | `--no-curve-match` | off | Skip the [curve match](#the-curve-match); the answer then comes from the trace search alone |
 | `--include-jets` | off | Retain known jets in both searches and their decoy clocks. Stable subsonic tones within the existing analysis band are still required; no field validation is claimed |
 | `--json` | off | Print the full result JSON on stdout instead of the summary |

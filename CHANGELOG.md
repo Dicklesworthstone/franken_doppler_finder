@@ -19,6 +19,13 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+### Catch a disabled search before probing or downloading
+
+`locate --no-curve-match` now requires `--max-events` of at least 2. A smaller cap disables the only
+remaining search and gives an input error before opening media or requesting archive data. With the curve
+match enabled, the smaller cap is allowed. If that run finds no location, its report explains that the trace
+pair search was disabled. Added a preflight regression for both modes at caps 0, 1 and 2.
+
 ### Show the evidence for the published observer
 
 Both curve-only answer paths now report the curve's own gate, flights, and clock. When a trace candidate
