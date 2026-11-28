@@ -1078,8 +1078,8 @@ The command measures the selected track's mix and each of its channels locally,
 merges overlapping cuts, and silences all retained channels during those intervals.
 It also works with an MP4 video destination. Padding that reaches a track boundary
 stops at the beginning or continues through the last native audio sample. Enter
-`0` for just the measured spans. A missing track, failed audit, or zero measured
-spans gives an error before publication. The command creates no audit directory.
+`0` for just the measured spans. The command stops before publication if the track is missing, any view fails or reaches a
+scan or candidate limit, or the completed audit measures no spans. The command creates no audit directory.
 Use a finished local recording and keep it in place during the export.
 
 Add `--check-audio` to audit the encoded output before it can appear at the destination.

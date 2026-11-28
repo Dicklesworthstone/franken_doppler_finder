@@ -19,6 +19,12 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+### Withhold automatic cuts after an incomplete flyover audit
+
+`mute --silence-detected` now identifies the incomplete mix or channel and stops before exporting,
+even when another view measured a flyover. The regression covers an incomplete channel with and
+without its own measurements, alongside a completed mix. Manual cuts remain available.
+
 ### Preserve direct curve matching through digital silence
 
 - Keep wholly zero PCM windows out of the curve image's running background floor and

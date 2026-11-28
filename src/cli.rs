@@ -805,6 +805,19 @@ fn audited_silence_ranges(
     let info = inventory.streams.get(stream)
         .ok_or_else(|| format!("audio stream {stream} is absent ({} audio streams)", inventory.streams.len()))?;
     let views = measure_track_views(&probe, info, None, &Log::new(false))?;
+    detected_silence_ranges(&views, stream, padding_s)
+}
+
+fn detected_silence_ranges(
+    views: &[(String, AudioAuditSummary)],
+    stream: usize,
+    padding_s: f64,
+) -> Result<Vec<crate::mute::SilenceRange>, String> {
+    if let Some((name, _)) = views.iter().find(|(_, view)| view.audit_limited) {
+        return Err(format!(
+            "incomplete flyover audit of {name}; cannot select automatic silence ranges; see measurement warnings"
+        ));
+    }
     let ranges = measured_ranges(views.iter().map(|(_, view)| view), padding_s)?;
     if ranges.is_empty() {
         return Err(format!("no measured aircraft spans on audio stream {stream}; cannot select any intervals to mute"));
@@ -1549,6 +1562,22 @@ mod tests {
         limited.audit_limited = true;
         assert!(require_clear_audio_view("stream-0-mix", &limited).unwrap_err()
             .contains("incomplete flyover check"));
+        // A completed mix with a known pass does not cover an incomplete
+        // channel. The channel may also contain measurements of its own.
+        for partial in [vec![], vec![(4.0, 5.0)]] {
+            let mut channel = summary(&partial);
+            channel.audit_limited = true;
+            let mut named = [
+                ("stream-0-mix".to_owned(), summary(&[(1.0, 2.0)])),
+                ("stream-0-channel-0".to_owned(), channel),
+            ];
+            let error = detected_silence_ranges(&named, 0, 1.0).unwrap_err();
+            assert!(error.contains("incomplete") && error.contains("stream-0-channel-0"));
+            // The standalone audit may still report its partial observations.
+            assert!(!measured_ranges(named.iter().map(|(_, v)| v), 0.0).unwrap().is_empty());
+            named[1].1.audit_limited = false;
+            assert!(!detected_silence_ranges(&named, 0, 1.0).unwrap().is_empty());
+        }
         let ranges = measured_ranges(views.iter(), 1.0).unwrap();
         assert_eq!(ranges, [
             MeasuredRange { start_s: 0.0, end_s: 3.0 + 1.0 / 4000.0 + 1.0 },
