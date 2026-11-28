@@ -1323,6 +1323,11 @@ widen the displayed circle around a trace answer while its trace extent remains 
 `radius_m` is preserved. Earlier reports without the status are read as `unspecified`. The run history
 stores the reported number; open the run's report for its basis.
 
+A retained candidate for the same event–flight assignments can cast doubt on an otherwise resolved trace
+radius. Within the existing 5 km local comparison, a site outside the measured contour with equal or better
+evidence at a comparable scoring stage prevents a high trace grade. `radius_basis` gives the separation and
+the scoring stage. An unrefined alternative might still converge to the winner.
+
 UTC timestamps are rounded to the nearest millisecond, carrying into the next minute or date when
 needed. Whole seconds omit the fractional part; rounding never leaves a `:60` seconds field or moves
 the reported recording clock back a minute.

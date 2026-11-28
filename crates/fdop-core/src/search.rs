@@ -2259,6 +2259,9 @@ pub struct Candidate {
     /// The score at its fine-grid cell, once refinement has replaced the candidate.
     #[serde(skip)]
     pub fine_score: Option<f64>,
+    /// A fine-grid score with different assignments cannot establish a same-assignment spatial tie.
+    #[serde(skip)]
+    pub(crate) fine_assignment_changed: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -2335,6 +2338,35 @@ impl SearchResult {
             margin: &self.margin,
             warnings: &self.warnings,
         }
+    }
+
+    /// Farthest retained local candidate outside the winner's measured contour that explains
+    /// exactly the same events with the same flights at equal or better comparable evidence.
+    /// Its position is diagnostic: an unrefined start might still converge to the winner.
+    pub fn competing_trace_position(&self) -> Option<(f64, &'static str)> {
+        let contour = self.refine.as_ref()?;
+        let (top, others) = self.candidates.split_first()?;
+        // Both scores and their stages must be known. A real refined winner always keeps this.
+        top.fine_score?;
+        others
+            .iter()
+            .filter_map(|candidate| {
+                // When both were refined, compare their final scores and positions. In the
+                // mixed case the challenger still has its original assignments and fine position.
+                if candidate.fine_score.is_none() && top.fine_assignment_changed {
+                    return None;
+                }
+                let (leader, rival, stage) = compared_scores(top, candidate);
+                if !leader.is_finite() || !rival.is_finite() || rival < leader
+                    || !same_assignments(top, candidate)
+                {
+                    return None;
+                }
+                let distance = haversine_m(contour.lat, contour.lon, candidate.lat, candidate.lon);
+                // More distant places are already tested as distinct rivals by the margin gate.
+                (distance > contour.radius_m && distance <= DISTINCT_PLACE_M).then_some((distance, stage))
+            })
+            .max_by(|a, b| a.0.total_cmp(&b.0))
     }
 
     /// Test the reported gap against a confidence threshold only when no comparison-budget
@@ -3901,6 +3933,7 @@ fn fine_candidate(
         trk: vec![(j.ei, j.ti), (j.ej, j.tj)],
         lock_checked: false,
         fine_score: None,
+        fine_assignment_changed: false,
         events,
     })
 }
@@ -4299,11 +4332,13 @@ pub fn run(inp: &SearchInputs, p: &SearchParams, progress: &(dyn Fn(&str) + Sync
     }
 }
 
+const DISTINCT_PLACE_M: f64 = 5000.0;
+
 /// A different explanation: a place more than 5 km away, or one that explains the events
 /// differently (no shared event-flight match, or a shared event matched to another flight). The
-/// same flights at a nearby worse optimum are positional ambiguity, which the radius covers.
+/// same flights at a nearby optimum are checked separately against the local radius.
 fn is_different_explanation(top: &Candidate, other: &Candidate) -> bool {
-    haversine_m(other.lat, other.lon, top.lat, top.lon) > 5000.0 || !same_explanation(top, other)
+    haversine_m(other.lat, other.lon, top.lat, top.lon) > DISTINCT_PLACE_M || !same_explanation(top, other)
 }
 
 /// The two scores a margin compares, at the same level of polish: refined against refined or, when
@@ -4402,8 +4437,10 @@ fn refine_candidates(
             *attempted = true;
             if let Some((updated, refined)) = update(cand) {
                 let fine_score = cand.score;
+                let assignments_changed = !same_assignments(cand, &updated);
                 *cand = updated;
                 cand.fine_score = Some(fine_score);
+                cand.fine_assignment_changed = assignments_changed;
                 *radius = Some(refined);
             }
         }
@@ -4563,6 +4600,14 @@ fn dedupe(sorted: Vec<Candidate>) -> Vec<Candidate> {
         }
     }
     out
+}
+
+/// One assignment per event in a candidate. Confirmation can change their order or prune
+/// one, so exact agreement requires the full event-flight set in both candidates.
+fn same_assignments(a: &Candidate, b: &Candidate) -> bool {
+    a.events.len() == b.events.len() && a.events.iter().all(|m| {
+        b.events.iter().any(|o| o.event == m.event && o.flight == m.flight)
+    })
 }
 
 /// Do two candidates tell the same story: at least one shared event-flight match and no shared
@@ -5075,6 +5120,7 @@ pub fn explain_at(
         trk: assign.iter().map(|a| (a.0, a.1)).collect(),
         lock_checked: false,
         fine_score: None,
+        fine_assignment_changed: false,
         events,
     };
     let dts = free_clocks(&cand, &o, evs, inp.tracks, &pp, inp.atmo);
@@ -6974,6 +7020,60 @@ mod tests {
             radius_lower_bound: false,
             region_cells: 1,
         }
+    }
+
+    #[test]
+    fn competing_position_compares_complete_assignments_and_current_locations() {
+        let top = Candidate {
+            lat: 0.0,
+            lon: 0.0,
+            score: 24.0,
+            fine_score: Some(18.0),
+            events: [("e1", "A"), ("e2", "B")].into_iter()
+                .map(|(event, flight)| EventMatch {
+                    event: event.into(), flight: flight.into(), ..Default::default()
+                }).collect(),
+            ..Default::default()
+        };
+        let mut peer = top.clone();
+        peer.lat = 0.025;
+        peer.events.reverse();
+        let mut r = SearchResult {
+            funnel: Funnel::default(),
+            nulls: vec![],
+            candidates: vec![top.clone(), peer.clone()],
+            refine: Some(refinement_at(0.0, 0.0, 0.0)),
+            margin: serde_json::Value::Null,
+            warnings: vec![],
+        };
+        let (d, stage) = r.competing_trace_position().unwrap();
+        assert!(d > 2700.0 && d < 2900.0);
+        assert_eq!(stage, "refined");
+
+        // A refined candidate's old fine-grid score cannot keep a discarded tie alive.
+        r.candidates[1].score = 23.0;
+        assert!(r.competing_trace_position().is_none());
+        r.candidates[1].score = 24.0;
+        r.candidates[1].lat = 0.0;
+        assert!(r.competing_trace_position().is_none());
+
+        // Inspect all surviving candidates, even behind the 25 shown in the report.
+        r.candidates.resize(31, top.clone());
+        peer.fine_score = None;
+        peer.score = 18.0;
+        r.candidates.push(peer.clone());
+        assert_eq!(r.competing_trace_position().unwrap().1, "fine_grid");
+        r.candidates[0].fine_assignment_changed = true;
+        assert!(r.competing_trace_position().is_none());
+        r.candidates[0].fine_assignment_changed = false;
+        r.candidates.last_mut().unwrap().score = 17.9;
+        assert!(r.competing_trace_position().is_none());
+        *r.candidates.last_mut().unwrap() = peer;
+        r.candidates.last_mut().unwrap().events.pop();
+        assert!(r.competing_trace_position().is_none());
+        r.candidates.last_mut().unwrap().events = top.events.clone();
+        r.candidates.last_mut().unwrap().lat = 0.06;
+        assert!(r.competing_trace_position().is_none(), "the distinct-rival margin covers this place");
     }
 
     #[test]

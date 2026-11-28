@@ -19,6 +19,14 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+### Check other supported positions before reporting a resolved trace radius
+
+The trace assessment compares retained candidates explaining the same events with the same flights.
+A local competitor outside a closed contour, with equal or better evidence at the same scoring stage,
+makes the overall extent unresolved. The reported point and local contour measurement remain available.
+Regression cases cover changed assignments during refinement, coincident refined positions, candidates
+below the display cutoff, and the grade for a second site outside the local contour.
+
 ### Audit GPS captions even on a silent video
 
 Whole-file publication checks scan alternate text subtitle streams through the final cue using bounded line

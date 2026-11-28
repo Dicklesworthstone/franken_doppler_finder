@@ -971,6 +971,12 @@ impl AnswerAssessment {
                     RadiusStatus::Unresolved
                 } else if r.radius_lower_bound {
                     RadiusStatus::LowerBound
+                } else if let Some((distance, stage)) = res.competing_trace_position() {
+                    answer.radius_basis.push_str(&format!(
+                        "; a same-assignment candidate {:.0} m from the answer has equal or better evidence at the {stage} stage, outside this local contour. The overall extent is unresolved and the displayed radius describes the local fit",
+                        distance
+                    ));
+                    RadiusStatus::Unresolved
                 } else {
                     RadiusStatus::Estimated
                 };
@@ -6177,6 +6183,31 @@ mod tests {
             margin: json!({"margin_nats": 8.0, "margin_top_score": 24.0}),
             warnings: Vec::new(),
         }
+    }
+
+    #[test]
+    fn equal_evidence_at_another_local_site_cannot_certify_a_small_high_radius() {
+        let mut result = assessment_result();
+        result.candidates[0].fine_score = Some(20.0);
+        for (k, matched) in result.candidates[0].events.iter_mut().enumerate() {
+            matched.flight = format!("aircraft-{k}");
+        }
+        let grade = |r: &search::SearchResult| {
+            AnswerAssessment::new(r, &[], None, None, false, &Default::default())
+        };
+        assert_eq!(grade(&result).confidence, "high");
+        let mut alternate = result.candidates[0].clone();
+        alternate.lat += 0.025;
+        result.candidates.push(alternate);
+        let answer = grade(&result);
+        assert_eq!(answer.confidence, "medium");
+        assert_eq!(answer.radius_status, RadiusStatus::Unresolved);
+        assert_eq!(answer.radius, 500.0);
+        assert_eq!(answer.lat, result.candidates[0].lat);
+        assert!(answer.radius_basis.contains("same-assignment candidate"));
+        assert!(answer.radius_basis.contains("refined"));
+        result.candidates[1].score -= 1.0;
+        assert_eq!(grade(&result).confidence, "high");
     }
 
     fn checked_at_trace(
