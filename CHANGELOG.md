@@ -19,6 +19,14 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+### Show the evidence for the published observer
+
+Both curve-only answer paths now report the curve's own gate, flights, and clock. When a trace candidate
+was displaced, its gates and position remain in `extra.discarded_trace`. Markdown and HTML label its
+matches, candidates, funnel and margin. The static answer map omits its markers and the interactive map
+puts them on an optional trace layer. Regression cases cover both the new fields and rendering older
+reports that stored trace gates alongside the curve gate.
+
 ### Preserve the geographic area specified by the operator
 
 An explicit Census place or town descriptor now participates in the lookup. `New York, NY` reports a missing

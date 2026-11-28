@@ -1086,6 +1086,31 @@ fn curve_flights(r: &curvematch::MatchResult) -> String {
     })
 }
 
+/// The adopted curve has its own observer, clock, aircraft and gate in both adoption paths.
+fn curve_only_answer(
+    v: &curvematch::CurveVerdict,
+    confidence: &str,
+    flights: &str,
+    trace_summary: &str,
+) -> Answer {
+    Answer {
+        lat: v.lat,
+        lon: v.lon,
+        radius_m: v.radius_m,
+        radius_status: RadiusStatus::Estimated,
+        radius_basis: format!(
+            "curve match: places within {:.0} nats of the best span {:.0} m (1 km floor, its modes are 1 km apart)",
+            curvematch::TIED_NATS, v.radius_m
+        ),
+        confidence: confidence.into(),
+        verdict: format!(
+            "from the curve match; {trace_summary}. Logged Doppler curves of {flights} at one place and one recording clock (start {}): {}. {CURVE_ALONE_LOW}",
+            iso_utc(v.clock_unix), v.why
+        ),
+        gates: vec![("curve match".into(), v.stands, v.why.clone())],
+    }
+}
+
 /// The catalogue includes the same decoy clocks for ADS-B and weather, including the
 /// extra clocks placed on one side near UTC midnight or the published archive's end.
 fn curve_catalog_span(
@@ -2759,6 +2784,7 @@ fn locate_with_clock(
         .collect();
     let mut found = !res.candidates.is_empty();
     let mut curve_used = CurveCall::Silent;
+    let mut discarded_trace = None;
     let draw_map = |report: &mut ReportInput,
                     warnings: &mut Vec<String>,
                     headline: String,
@@ -2921,7 +2947,7 @@ fn locate_with_clock(
             .as_ref()
             .filter(|v| v.stands && curve_clock == archive.clock);
         let mut gates = gates;
-        if let Some(v) = standing {
+        if let Some(v) = standing.filter(|_| on_trace) {
             let apart = fdop_types::geo::haversine_m(lat, lon, v.lat, v.lon);
             gates.push((
                 "curve match".to_string(),
@@ -2977,26 +3003,33 @@ fn locate_with_clock(
                 ),
             ));
         }
-        let (lat, lon, radius, basis, radius_status) = match (call, standing) {
-            (CurveCall::Adopts, Some(v)) => (
-                v.lat,
-                v.lon,
-                v.radius_m,
-                format!(
-                    "curve match: places within {:.0} nats of the best span {:.0} m (1 km floor, its modes are 1 km apart)",
-                    curvematch::TIED_NATS,
-                    v.radius_m
-                ),
-                RadiusStatus::Estimated,
-            ),
-            (CurveCall::Confirms, Some(v)) => {
+        if let Some((passes, why)) = &assessment.decoy_gate {
+            gates.push(("decoy clocks".to_string(), *passes, why.clone()));
+        }
+        let confidence = assessment.confidence;
+        let (answer, matched_count) = if let (CurveCall::Adopts, Some(v), Some(r)) =
+            (call, standing, curve.as_ref())
+        {
+            discarded_trace = Some(json!({
+                "lat": lat, "lon": lon, "recording_start_utc": iso_utc(trace_clock),
+                "confidence": trace_confidence, "gates": gates,
+            }));
+            let trace_note = format!(
+                "the trace search graded its own candidate {trace_confidence} {:.1} km away",
+                fdop_types::geo::haversine_m(lat, lon, v.lat, v.lon) / 1000.0
+            );
+            (
+                curve_only_answer(v, confidence, &curve_flights(r), &trace_note),
+                v.n_heard,
+            )
+        } else {
+            let (radius, basis, radius_status) = if let (CurveCall::Confirms, Some(v)) = (call, standing)
+            {
                 // The curve radius is measured from the curve's own best place. Kept at the trace
                 // answer, the circle must still reach every place the curve could not rule out.
                 let apart = fdop_types::geo::haversine_m(lat, lon, v.lat, v.lon);
                 let r = confirmed_radius(radius, (lat, lon), v);
                 (
-                    lat,
-                    lon,
                     r,
                     format!(
                         "trace answer confirmed by the curve match {apart:.0} m away; radius {r:.0} m covers every place within {:.0} nats of the curve match's best ({:.0} m from it). Trace radius basis: {basis}",
@@ -3009,18 +3042,47 @@ fn locate_with_clock(
                         RadiusStatus::Estimated
                     },
                 )
-            }
-            _ => (lat, lon, radius, basis, assessment.radius_status),
+            } else {
+                (radius, basis, assessment.radius_status)
+            };
+            let verdict = verdict_text(
+                confidence,
+                &gates,
+                &format!(
+                    "{} flyovers matched to {} at one location and one recording clock (start {})",
+                    top.n_explained,
+                    top.events
+                        .iter()
+                        .map(|m| format!(
+                            "{} {}",
+                            if m.reg.is_empty() { &m.icao } else { &m.reg },
+                            m.typ
+                        ))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    iso_utc(trace_clock)
+                ),
+            );
+            (
+                Answer {
+                    lat,
+                    lon,
+                    radius_m: radius,
+                    radius_basis: basis,
+                    radius_status,
+                    confidence: confidence.into(),
+                    verdict,
+                    gates,
+                },
+                top.n_explained,
+            )
         };
-        if let Some((passes, why)) = &assessment.decoy_gate {
-            gates.push(("decoy clocks".to_string(), *passes, why.clone()));
-        }
-        let confidence = assessment.confidence;
+        let (lat, lon, radius) = (answer.lat, answer.lon, answer.radius_m);
         log.say(&format!(
-            "winner {lat:.6},{lon:.6} {}, {} events, confidence {confidence}",
-            radius_status.label(radius),
-            top.n_explained
+            "winner {lat:.6},{lon:.6} {}, {matched_count} events, confidence {confidence}",
+            answer.radius_status.label(radius)
         ));
+        report.answer = answer;
         let place =
             fdop_geo::geocode::describe_location(net.as_ref().filter(|_| extras), &gaz, lat, lon);
         log.say(&format!("place: {}", place.headline));
@@ -3029,43 +3091,6 @@ fn locate_with_clock(
         {
             warnings.push(w);
         }
-        report.answer = Answer {
-            lat,
-            lon,
-            radius_m: radius,
-            radius_basis: basis,
-            radius_status,
-            confidence: confidence.into(),
-            verdict: if let (false, Some(v), Some(r)) = (on_trace, standing, curve.as_ref()) {
-                format!(
-                    "from the curve match, not the trace search, which graded its own answer {trace_confidence} {:.1} km away. Logged Doppler curves of {} at one place and one recording clock (start {}): {}. {CURVE_ALONE_LOW}",
-                    fdop_types::geo::haversine_m(top.lat, top.lon, v.lat, v.lon) / 1000.0,
-                    curve_flights(r),
-                    iso_utc(v.clock_unix),
-                    v.why
-                )
-            } else {
-                verdict_text(
-                    confidence,
-                    &gates,
-                    &format!(
-                        "{} flyovers matched to {} at one location and one recording clock (start {})",
-                        top.n_explained,
-                        top.events
-                            .iter()
-                            .map(|m| format!(
-                                "{} {}",
-                                if m.reg.is_empty() { &m.icao } else { &m.reg },
-                                m.typ
-                            ))
-                            .collect::<Vec<_>>()
-                            .join(", "),
-                        iso_utc(trace_clock)
-                    ),
-                )
-            },
-            gates,
-        };
         if !on_trace {
             // the events and candidates below are the trace search's, not this answer's
             for e in &mut report.events {
@@ -3140,12 +3165,11 @@ fn locate_with_clock(
             &mut warnings,
             place.headline.clone(),
             (lat, lon, radius),
-            res.candidates
-                .iter()
-                .skip(usize::from(on_trace))
-                .take(5)
-                .map(|c| (c.lat, c.lon))
-                .collect(),
+            if on_trace {
+                res.candidates.iter().skip(1).take(5).map(|c| (c.lat, c.lon)).collect()
+            } else {
+                Vec::new()
+            },
         );
         // event figures with the winning flights' predicted curves
         let drawn: &[search::EventMatch] = if on_trace && extras { &top.events } else { &[] };
@@ -3217,26 +3241,12 @@ fn locate_with_clock(
         {
             warnings.push(w);
         }
-        report.answer = Answer {
-            lat: v.lat,
-            lon: v.lon,
-            radius_m: v.radius_m,
-            radius_status: RadiusStatus::Estimated,
-            radius_basis: format!(
-                "curve match: places within {:.0} nats of the best span {:.0} m (1 km floor, its modes are 1 km apart)",
-                curvematch::TIED_NATS,
-                v.radius_m
-            ),
-            confidence: assessment.confidence.into(),
-            verdict: format!(
-                "from the curve match; the trace search found no candidate ({} usable flyover events). Logged Doppler curves of {} at one place and one recording clock (start {}): {}. {CURVE_ALONE_LOW}",
-                sevs.len(),
-                curve_flights(r),
-                iso_utc(v.clock_unix),
-                v.why
-            ),
-            gates: vec![("curve match".to_string(), true, v.why.clone())],
-        };
+        report.answer = curve_only_answer(
+            v,
+            assessment.confidence,
+            &curve_flights(r),
+            &format!("the trace search found no candidate ({} usable flyover events)", sevs.len()),
+        );
         report.place = Some(place.clone());
         draw_map(
             &mut report,
@@ -3336,6 +3346,9 @@ fn locate_with_clock(
         })),
         "log": log.lines(),
     });
+    if let Some(diagnostic) = discarded_trace {
+        report.extra["discarded_trace"] = diagnostic;
+    }
     if a.auto_channel || a.auto_audio {
         let selection_key = if a.auto_audio {
             "audio_source_selection"
@@ -6086,6 +6099,17 @@ mod tests {
             n_heard: 3,
             why: String::new(),
         }
+    }
+
+    #[test]
+    fn adopted_curve_answer_uses_its_own_gate_location_and_aircraft() {
+        let mut v = stands_at(0.0, 0.0, true);
+        v.why = "synthetic standing curve".into();
+        let a = curve_only_answer(&v, "low", "curve-flight", "trace candidate 5 km away");
+        assert_eq!((a.lat, a.lon, a.radius_m), (v.lat, v.lon, v.radius_m));
+        assert_eq!(a.gates, vec![("curve match".into(), true, v.why)]);
+        assert_eq!(a.confidence, "low");
+        assert!(a.verdict.contains("curve-flight"));
     }
 
     fn assessment_result() -> search::SearchResult {

@@ -1284,6 +1284,11 @@ Use an official descriptor to select a specific Census record. For example, `Oys
 
 ### Outputs
 
+When the curve match supplies the reported location on its own, `answer.gates` contains its curve gate.
+If it displaced a trace candidate, `extra.discarded_trace` preserves that candidate's coordinates, clock,
+grade and gates. The reports label its flights and ranked alternatives as trace-search results. The interactive
+map lets you turn on the trace layer to compare them with the published point.
+
 Each `locate` run claims its own output directory. With `-o`, supply a new or empty
 directory. A second run targeting an occupied directory exits with an error so the
 earlier answer and its figures stay together. With the default directory, simultaneous

@@ -218,6 +218,53 @@ pub struct ReportInput {
     pub extra: serde_json::Value,
 }
 
+impl ReportInput {
+    fn adopted_curve(&self) -> bool {
+        self.extra.pointer("/curve_match/call").and_then(serde_json::Value::as_str) == Some("Adopts")
+    }
+
+    fn candidate_headings(&self) -> (&'static str, &'static str) {
+        if self.adopted_curve() {
+            ("Matches at the leading trace candidate", "Ranked trace candidates")
+        } else {
+            ("Winning matches", "Ranked candidates")
+        }
+    }
+
+    // Older reports also stored the discarded trace candidate's gates under answer.gates.
+    fn answer_gates(&self) -> impl Iterator<Item = &(String, bool, String)> {
+        let adopted = self.adopted_curve();
+        self.answer.gates.iter().filter(move |(gate, _, _)| !adopted || gate == "curve match")
+    }
+
+    fn discarded_trace(&self) -> std::borrow::Cow<'_, serde_json::Value> {
+        let saved = &self.extra["discarded_trace"];
+        if self.adopted_curve() && saved.is_null() {
+            let old: Vec<_> = self.answer.gates.iter()
+                .filter(|(gate, _, _)| gate != "curve match")
+                .collect();
+            if !old.is_empty() {
+                return std::borrow::Cow::Owned(serde_json::json!({"gates": old}));
+            }
+        }
+        std::borrow::Cow::Borrowed(saved)
+    }
+
+    fn diagnostics<'a>(&'a self, discarded: &'a serde_json::Value) -> [(&'static str, &'a serde_json::Value); 4] {
+        let (funnel, margin) = if self.adopted_curve() {
+            ("Trace search funnel", "Trace search margin")
+        } else {
+            ("Funnel", "Margin")
+        };
+        [
+            ("Discarded trace candidate", discarded),
+            (funnel, &self.funnel),
+            (margin, &self.margin),
+            ("Timings", &self.timings),
+        ]
+    }
+}
+
 fn f(v: f64, prec: usize) -> String {
     if v.is_finite() {
         format!("{v:.prec$}")
@@ -530,9 +577,10 @@ pub fn render_markdown(inp: &ReportInput) -> String {
         }
         o.push('\n');
     }
-    if !a.gates.is_empty() {
+    let mut answer_gates = inp.answer_gates().peekable();
+    if answer_gates.peek().is_some() {
         o.push_str("## Gates\n\n| gate | result | detail |\n|---|---|---|\n");
-        for (g, ok, d) in &a.gates {
+        for (g, ok, d) in answer_gates {
             o.push_str(&format!(
                 "| {g} | {} | {} |\n",
                 if *ok { "pass" } else { "FAIL" },
@@ -559,15 +607,16 @@ pub fn render_markdown(inp: &ReportInput) -> String {
             Err(e) => o.push_str(&format!("_table unavailable: {e}_\n\n")),
         }
     };
+    let (matches_heading, candidates_heading) = inp.candidate_headings();
     let no_matches = inp.candidates.first().is_none_or(|c| c.matches.is_empty());
     section(
-        "Winning matches",
+        matches_heading,
         MATCHES_NOTE,
         no_matches,
         matches_display_frame(inp),
     );
     section(
-        "Ranked candidates",
+        candidates_heading,
         "",
         inp.candidates.is_empty(),
         candidates_display_frame(inp),
@@ -587,11 +636,8 @@ pub fn render_markdown(inp: &ReportInput) -> String {
     if !inp.atmosphere.is_empty() {
         o.push_str(&format!("## Atmosphere\n\n{}\n\n", inp.atmosphere));
     }
-    for (label, v) in [
-        ("Funnel", &inp.funnel),
-        ("Margin", &inp.margin),
-        ("Timings", &inp.timings),
-    ] {
+    let discarded = inp.discarded_trace();
+    for (label, v) in inp.diagnostics(&discarded) {
         if !v.is_null() {
             o.push_str(&format!(
                 "## {label}\n\n```json\n{}\n```\n\n",
@@ -690,12 +736,13 @@ pub fn render_html(inp: &ReportInput, out_dir: &Path) -> Result<PathBuf, GeoErro
     let heat = inp.heatmap.as_ref().map(heat_cells).unwrap_or_default();
     let data = serde_json::json!({
         "lat": a.lat, "lon": a.lon, "radius": a.radius_m, "radius_label": a.radius_status.label(a.radius_m), "title": title,
-        "candidates": cands, "heat": heat,
+        "candidates": cands, "heat": heat, "curve_answer": inp.adopted_curve(),
     });
     let mut gates = String::new();
-    if !a.gates.is_empty() {
+    let mut answer_gates = inp.answer_gates().peekable();
+    if answer_gates.peek().is_some() {
         gates.push_str("<h2>Gates</h2><table><thead><tr><th>gate</th><th>result</th><th>detail</th></tr></thead><tbody>");
-        for (g, ok, d) in &a.gates {
+        for (g, ok, d) in answer_gates {
             gates.push_str(&format!(
                 "<tr><td>{}</td><td class=\"{}\">{}</td><td>{}</td></tr>",
                 esc(g),
@@ -779,11 +826,8 @@ pub fn render_html(inp: &ReportInput, out_dir: &Path) -> Result<PathBuf, GeoErro
         warn.push_str("</ul>");
     }
     let mut jsonblocks = String::new();
-    for (label, v) in [
-        ("Funnel", &inp.funnel),
-        ("Margin", &inp.margin),
-        ("Timings", &inp.timings),
-    ] {
+    let discarded = inp.discarded_trace();
+    for (label, v) in inp.diagnostics(&discarded) {
         if !v.is_null() {
             jsonblocks.push_str(&format!(
                 "<details><summary>{label}</summary><pre>{}</pre></details>",
@@ -864,11 +908,12 @@ if (D.heat && D.heat.length) {{
 const cg = L.layerGroup();
 for (const c of D.candidates) {{
   const label = document.createElement('span');
-  label.textContent = '#' + c.rank + ' ' + c.flights + ' (evidence ' + c.evidence.toFixed(1) + ' nats)';
+  label.textContent = (D.curve_answer ? 'Trace candidate #' : '#') + c.rank + ' ' + c.flights + ' (evidence ' + c.evidence.toFixed(1) + ' nats)';
   L.circleMarker([c.lat, c.lon], {{radius: c.rank === 1 ? 6 : 4, color: '#1f4e9e', weight: 1, fillOpacity: 0.8}})
     .bindTooltip(label).addTo(cg);
 }}
-cg.addTo(map); overlays['Candidates'] = cg;
+if (!D.curve_answer) cg.addTo(map);
+overlays[D.curve_answer ? 'Trace candidates (separate search)' : 'Candidates'] = cg;
 const circle = L.circle([D.lat, D.lon], {{radius: D.radius, color: '#d7191c', weight: 3, fill: false}}).addTo(map);
 const popup = document.createElement('span');
 popup.textContent = D.title + ' · ' + D.lat.toFixed(6) + ', ' + D.lon.toFixed(6) + ' · ' + D.radius_label;
@@ -906,6 +951,7 @@ loadMap.addEventListener('click', () => {{
     } else {
         String::new()
     };
+    let (matches_heading, candidates_heading) = inp.candidate_headings();
     let html = format!(
         r##"<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
@@ -938,8 +984,8 @@ loadMap.addEventListener('click', () => {{
 <div class="kv"><p><b>Recording</b> {file}<br><b>Dates</b> {dates}<br><b>Region</b> {region}<br><b>Radius basis</b> {basis}<br><b>Generated</b> {created} by {tool} {version}</p></div>
 {gates}
 {place}
-<h2>Winning matches</h2><div class="scroll">{match_html}</div>
-<h2>Ranked candidates</h2><div class="scroll">{cand_html}</div>
+<h2>{matches_heading}</h2><div class="scroll">{match_html}</div>
+<h2>{candidates_heading}</h2><div class="scroll">{cand_html}</div>
 <h2>Events</h2><div class="scroll">{ev_html}</div>
 {calib_html}
 {atmo_html}
@@ -1197,6 +1243,46 @@ pub(crate) mod tests {
         assert!(md.contains("| e1 |"));
         assert!(md.contains("ratio 0.85 \\| > 0.8"));
         assert!(md.contains("![event 1](e1.png)"));
+    }
+
+    #[test]
+    fn adopted_curve_keeps_trace_evidence_separate_in_both_reports() {
+        let dir = std::env::temp_dir().join(format!("fdop-geo-curve-answer-{}", std::process::id()));
+        let mut input = sample();
+        input.place = None;
+        input.heatmap = None;
+        input.answer.lat = 0.0;
+        input.answer.lon = 0.0;
+        input.answer.confidence = "low".into();
+        input.answer.verdict = "curve-flight at the curve location".into();
+        input.answer.gates = vec![("curve match".into(), true, "curve gate at the answer".into())];
+        input.extra = serde_json::json!({
+            "curve_match": {"call": "Adopts"},
+            "discarded_trace": {"gates": [["margin", false, "trace-only failure"]]}
+        });
+        let md = render_markdown(&input);
+        let html = std::fs::read_to_string(render_html(&input, &dir).unwrap()).unwrap();
+        for report in [&md, &html] {
+            assert!(report.contains("0.000000, 0.000000"));
+            assert!(report.contains("curve gate at the answer"));
+            assert!(report.contains("Discarded trace candidate"));
+            assert!(report.contains("trace-only failure"));
+            assert!(report.contains("Matches at the leading trace candidate"));
+            assert!(report.contains("Ranked trace candidates"));
+            assert!(report.contains("N22NY"));
+            assert!(!report.contains("Winning matches"));
+        }
+        assert!(html.contains(r#""curve_answer":true"#));
+        assert!(html.contains("if (!D.curve_answer) cg.addTo(map)"));
+        assert!(html.contains("Trace candidates (separate search)"));
+
+        // Preserve the attribution when rendering an older result.json with mixed gates.
+        input.answer.gates.push(("margin".into(), false, "old trace margin".into()));
+        input.extra.as_object_mut().unwrap().remove("discarded_trace");
+        let legacy = render_markdown(&input);
+        let (answer, diagnostics) = legacy.split_once("## Discarded trace candidate").unwrap();
+        assert!(!answer.contains("old trace margin"));
+        assert!(diagnostics.contains("old trace margin"));
     }
 
     #[test]
