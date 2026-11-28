@@ -19,6 +19,10 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+- Add `mute --keep-audio` to export a whole selected audio track to M4A or MP4
+  while removing cover art, alternate tracks, subtitles, chapters and copied metadata.
+  Combine it with `--check-audio` to check the finished soundtrack before publishing.
+
 - Inspect JPEG cover art for embedded GPS tags during whole-file publication audits.
   Report a status for each attached image and require review when the image cannot be
   inspected. This covers geotags that the stream and container tag inventories miss.

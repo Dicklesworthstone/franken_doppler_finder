@@ -1082,6 +1082,19 @@ fdop mute clip.mov --soundtrack narration.wav --out narrated.mp4
 fdop detect narrated.mp4 --all-audio
 ```
 
+If an audit finds GPS in cover art, subtitles or copied metadata and you want to keep the
+original sound, use `--keep-audio`. For example, this exports the second audio track of
+a recording and checks the finished audio for measured flyovers before publishing it.
+
+```bash
+fdop mute interviews.mkv --keep-audio --audio-stream 1 --check-audio --out interview.m4a
+```
+
+This mode encodes the whole selected track as ALAC on the recording clock, including
+its original channel count, sample rate and leading delay. It works with both M4A
+and MP4. In MP4 the first non-cover video track is also retained. The sound itself
+can still disclose the site. Omit `--audio-stream` to keep the first audio track.
+
 To keep part of the original sound, give one or more intervals in seconds from the start of the recording.
 Use the measured spans from `detect --all-audio` to find passages worth reviewing, then choose edit boundaries after listening.
 
@@ -1108,7 +1121,7 @@ scan or candidate limit, or the completed audit measures no spans. The command c
 Use a finished local recording and keep it in place during the export.
 
 Add `--check-audio` to audit the encoded output before it can appear at the destination.
-It works with manual cuts, detected cuts and replacement soundtracks. For example:
+It works with a whole retained track, manual cuts, detected cuts and replacement soundtracks. For example:
 
 ```bash
 fdop mute clip.mp4 --soundtrack narration.wav --check-audio --out narrated.mp4
@@ -1158,7 +1171,8 @@ a long one ends with the video. FFprobe verifies the completed file has one non-
 track, the requested number of audio tracks (zero or one), zero chapters, no other streams
 and no recognized location tags. An occupied output path is an error.
 The destination directory must already exist. MP4 output requires a video stream that
-FFmpeg can copy into the container. M4A output requires an audio track and either manual or detected intervals.
+FFmpeg can copy into the container. M4A output requires an audio track and one of
+`--keep-audio`, `--silence-range` or `--silence-detected`.
 
 Camera video can carry captions or private user data inside the encoded picture stream
 even after its other tracks and container tags have been removed. For H.264 or HEVC

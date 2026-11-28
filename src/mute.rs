@@ -184,11 +184,11 @@ impl SourceRevision {
     }
 }
 
-pub(crate) fn validate_destination(out: &Path, has_ranges: bool) -> Result<bool, String> {
+pub(crate) fn validate_destination(out: &Path, retain_original_audio: bool) -> Result<bool, String> {
     let extension = out.extension().unwrap_or_default();
     let audio_only = extension.eq_ignore_ascii_case("m4a");
-    if audio_only && !has_ranges {
-        return Err("an .m4a export needs --silence-range or --silence-detected".into());
+    if audio_only && !retain_original_audio {
+        return Err("an .m4a export needs --keep-audio, --silence-range or --silence-detected".into());
     }
     if !audio_only && !extension.eq_ignore_ascii_case("mp4") {
         return Err("mute output must be a new .mp4 or .m4a file".into());
@@ -205,6 +205,7 @@ type AudioAudit = fn(&audio::AudioProbe<'_>, &[audio::MediaInfo]) -> Result<(), 
 pub(crate) struct ExportChecks {
     pub strip_video_sei: bool,
     pub audio_audit: Option<AudioAudit>,
+    pub keep_audio: bool,
 }
 
 pub(crate) fn export(
@@ -219,10 +220,14 @@ pub(crate) fn export(
     if soundtrack.is_some() && !silence_ranges.is_empty() {
         return Err("choose a replacement soundtrack or silence ranges".into());
     }
-    if audio_stream.is_some() && silence_ranges.is_empty() {
-        return Err("--audio-stream requires at least one --silence-range".into());
+    if checks.keep_audio && (soundtrack.is_some() || !silence_ranges.is_empty()) {
+        return Err("--keep-audio conflicts with a replacement soundtrack or silence ranges".into());
     }
-    let audio_only = validate_destination(out, !silence_ranges.is_empty())?;
+    let retain_original_audio = checks.keep_audio || !silence_ranges.is_empty();
+    if audio_stream.is_some() && !retain_original_audio {
+        return Err("--audio-stream requires --keep-audio or silence ranges".into());
+    }
+    let audio_only = validate_destination(out, retain_original_audio)?;
     if checks.strip_video_sei && audio_only {
         return Err("--strip-video-sei requires an MP4 video destination".into());
     }
@@ -255,12 +260,12 @@ pub(crate) fn export(
         .unwrap_or(Path::new("."));
     let staged = tempfile::NamedTempFile::new_in(parent)
         .map_err(|e| format!("cannot stage export for {}: {e}", out.display()))?;
-    let mut redaction = None;
+    let mut original_audio = None;
     // The audit produces chronologically ordered, merged ranges. Only its
     // final range can designate the actual end of the retained stream.
     let through_end = silence_ranges.last().is_some_and(|r| r.through_end);
     let mut cmd = Command::new("ffmpeg");
-    if !silence_ranges.is_empty() {
+    if retain_original_audio {
         let probe = audio::AudioProbe::open_offline(&media)?;
         let stream = audio_stream.unwrap_or(0);
         let info = probe.selected_info(audio::AudioSelection {
@@ -276,7 +281,7 @@ pub(crate) fn export(
         cmd.args(["-copyts", "-itsoffset", &format!("{:.6}", -info.start_time_s),
             &format!("-reinit_filter:a:{stream}"), "0"]);
         probe.configure_input_seek(&mut cmd, &info, 0.0);
-        redaction = Some((info, clock, intervals));
+        original_audio = Some((info, clock, intervals));
     }
     cmd.args([
         "-nostdin",
@@ -316,18 +321,20 @@ pub(crate) fn export(
             "asetpts=PTS-STARTPTS,apad",
             "-shortest",
         ]);
-    } else if let Some((info, clock, intervals)) = &redaction {
-        let ranges = intervals.iter().enumerate().map(|(i, (start, end))| {
-            if through_end && i + 1 == intervals.len() {
-                format!("gte(n,{start})")
-            } else {
-                format!("gte(n,{start})*lt(n,{end})")
-            }
-        })
-            .collect::<Vec<_>>().join("+");
+    } else if let Some((info, clock, intervals)) = &original_audio {
+        let mut filter = clock.clone();
+        if !intervals.is_empty() {
+            let ranges = intervals.iter().enumerate().map(|(i, (start, end))| {
+                if through_end && i + 1 == intervals.len() {
+                    format!("gte(n,{start})")
+                } else {
+                    format!("gte(n,{start})*lt(n,{end})")
+                }
+            }).collect::<Vec<_>>().join("+");
+            filter.push_str(&format!(",aeval='if({ranges},0,val(ch))':c=same"));
+        }
         // ALAC keeps silence exact at a cut, without ringing or encoder delay.
-        let silence = format!("{clock},aeval='if({ranges},0,val(ch))':c=same");
-        cmd.args(["-map", &format!("0:a:{}", info.audio_stream), "-af", &silence, "-c:a", "alac"]);
+        cmd.args(["-map", &format!("0:a:{}", info.audio_stream), "-af", &filter, "-c:a", "alac"]);
     } else {
         cmd.arg("-an");
     }
@@ -365,7 +372,7 @@ pub(crate) fn export(
     let (staged_probe, audit) = audio::AudioProbe::for_offline_audit(staged.path())?;
     let expected_layout = if audio_only {
         audit.single_audio_without_chapters
-    } else if soundtrack.is_some() || redaction.is_some() {
+    } else if soundtrack.is_some() || original_audio.is_some() {
         audit.video_with_soundtrack_without_chapters
     } else {
         audit.single_video_without_chapters
@@ -376,12 +383,14 @@ pub(crate) fn export(
     if let Some(codec) = video_codec {
         codec.verify(staged.path())?;
     }
-    if let Some((info, _, intervals)) = redaction {
+    if let Some((info, _, intervals)) = original_audio {
         let audio = &audit.streams[0];
         if audio.audio_codec != "alac" || audio.channels != info.channels || audio.sample_rate != info.sample_rate {
             return Err("export verification found a changed audio format".into());
         }
-        verify_silence(staged.path(), &intervals, through_end, &staged_probe, audio)?;
+        if !intervals.is_empty() {
+            verify_silence(staged.path(), &intervals, through_end, &staged_probe, audio)?;
+        }
     }
     if let Some(check) = checks.audio_audit {
         check(&staged_probe, &audit.streams)?;
@@ -615,7 +624,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires ffmpeg and ffprobe"]
-    fn mutes_only_the_selected_delayed_microphone_on_the_recording_clock() {
+    fn exports_the_selected_delayed_microphone_with_and_without_cuts() {
         let dir = tempfile::tempdir().unwrap();
         let media = dir.path().join("microphones.mkv");
         let made = ffmpeg()
@@ -629,15 +638,21 @@ mod tests {
             .arg(&media).output().unwrap();
         assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
         let cut = ["0.750125..0.875375".parse().unwrap()];
-        for extension in ["mp4", "m4a"] {
-            let out = media.with_extension(extension);
-            export(&media, &out, None, &cut, Some(1), None, ExportChecks::default()).unwrap();
+        for (filename, keep_audio) in [
+            ("cut.mp4", false), ("cut.m4a", false), ("whole.mp4", true), ("whole.m4a", true),
+        ] {
+            let out = dir.path().join(filename);
+            let ranges = if keep_audio { &[][..] } else { &cut[..] };
+            export(&media, &out, None, ranges, Some(1), None, ExportChecks {
+                keep_audio, ..Default::default()
+            }).unwrap();
             let audit = audio::probe_audio_inventory(&out).unwrap();
             assert!(!audit.location_tag_detected);
             assert_eq!(audit.streams.len(), 1);
             assert_eq!(audit.streams[0].sample_rate, 8000);
             assert_eq!(audit.streams[0].channels, 2);
-            if extension == "mp4" {
+            assert_eq!(audit.streams[0].audio_codec, "alac");
+            if filename.ends_with(".mp4") {
                 assert!(audit.video_with_soundtrack_without_chapters);
                 assert_eq!(decoded_video_hash(&out), decoded_video_hash(&media));
             } else {
@@ -649,7 +664,9 @@ mod tests {
                 assert_eq!(expected.len(), 12_000);
                 assert!(expected[..4000].iter().all(|&s| s == 0.0));
                 assert!(expected[6001..7003].iter().any(|s| s.abs() > 0.1));
-                expected[6001..7003].fill(0.0);
+                if !keep_audio {
+                    expected[6001..7003].fill(0.0);
+                }
                 let actual = audio::decode_with_selection(&out, 0.0, None, 8000,
                     audio::AudioSelection { stream: 0, channel }).unwrap();
                 assert_eq!(actual, expected);
@@ -658,6 +675,10 @@ mod tests {
         let refused = dir.path().join("refused.mp4");
         assert!(export(&media, &refused, None, &cut, Some(2), None, ExportChecks::default()).is_err());
         assert!(export(&media, &refused, None, &[], Some(0), None, ExportChecks::default()).is_err());
+        let keep = || ExportChecks { keep_audio: true, ..Default::default() };
+        assert!(export(&media, &refused, None, &[], Some(2), None, keep()).is_err());
+        assert!(export(&media, &refused, None, &cut, None, None, keep()).is_err());
+        assert!(export(&media, &refused, Some(&media), &[], None, None, keep()).is_err());
         assert!(!refused.exists());
     }
 

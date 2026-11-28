@@ -31,21 +31,24 @@ pub enum Cmd {
     Locate(LocateCli),
     /// Detect and measure flyovers only (no ADS-B); writes events.json, traces and figures.
     Detect(DetectCli),
-    /// Export a verified MP4 or mute selected intervals in an audio-only M4A.
+    /// Export a verified MP4 or a cleaned audio-only M4A.
     Mute {
         /// Local audio or video recording.
         media: PathBuf,
         /// Use the first audio track of this separate local file as the only soundtrack.
         #[arg(long)]
         soundtrack: Option<PathBuf>,
+        /// Keep the selected original audio track in full, dropping alternate audio and copied metadata.
+        #[arg(long, group = "original_audio_mode", conflicts_with = "soundtrack")]
+        keep_audio: bool,
         /// Mute the selected audio track between START and END seconds on the recording clock (repeatable).
-        #[arg(long, group = "cut_mode", value_name = "START..END", conflicts_with = "soundtrack")]
+        #[arg(long, group = "original_audio_mode", value_name = "START..END", conflicts_with = "soundtrack")]
         silence_range: Vec<crate::mute::SilenceRange>,
         /// Detect flyovers on the retained track and mute each measured span with this much padding on both sides.
-        #[arg(long, group = "cut_mode", value_name = "PADDING_SECONDS", conflicts_with = "soundtrack", value_parser = parse_padding)]
+        #[arg(long, group = "original_audio_mode", value_name = "PADDING_SECONDS", conflicts_with = "soundtrack", value_parser = parse_padding)]
         silence_detected: Option<f64>,
-        /// Original audio track to retain in range mode (zero-based, default 0).
-        #[arg(long, value_name = "N", requires = "cut_mode")]
+        /// Original audio track to keep in full or with cuts (zero-based, default 0).
+        #[arg(long, value_name = "N", requires = "original_audio_mode")]
         audio_stream: Option<usize>,
         /// Strip H.264/HEVC SEI (including in-band captions and display metadata) from the copied MP4 video.
         #[arg(long)]
@@ -53,7 +56,7 @@ pub enum Cmd {
         /// Re-audit the finished audio and publish only if every view completes with no measured flyovers.
         #[arg(long)]
         check_audio: bool,
-        /// New .mp4 file, or an audio-only .m4a file when muting intervals.
+        /// New .mp4 file, or an audio-only .m4a when keeping an original track.
         #[arg(short, long)]
         out: PathBuf,
     },
@@ -398,6 +401,7 @@ fn run(cli: Cli) -> Result<i32, String> {
         Cmd::Mute {
             media,
             soundtrack,
+            keep_audio,
             silence_range,
             silence_detected,
             check_audio,
@@ -417,6 +421,7 @@ fn run(cli: Cli) -> Result<i32, String> {
             }
             crate::mute::export(&media, &out, soundtrack.as_deref(), &ranges, audio_stream, revision.as_ref(),
                 crate::mute::ExportChecks {
+                    keep_audio,
                     strip_video_sei,
                     audio_audit: check_audio.then_some(check_exported_audio),
                 })?;
@@ -427,6 +432,8 @@ fn run(cli: Cli) -> Result<i32, String> {
                 println!("Wrote {} with {} measured interval(s) muted on audio stream {selected}. Aircraft sound can extend beyond these cuts. Listen to the export before sharing.", out.display(), ranges.len());
             } else if !ranges.is_empty() {
                 println!("Wrote {} with the requested intervals muted on audio stream {}. Review the final recording before sharing.", out.display(), audio_stream.unwrap_or(0));
+            } else if keep_audio {
+                println!("Wrote {} with audio stream {selected} retained in full. The original sound can still disclose the recording site.", out.display());
             } else if soundtrack.is_some() {
                 println!("Wrote {} with one replacement soundtrack and no recognized location tags. Review the video and audit the replacement audio before sharing.", out.display());
             } else {
@@ -1933,6 +1940,17 @@ mod tests {
         ]).is_err());
         args.extend(["--soundtrack", "voice.wav"]);
         assert!(Cli::try_parse_from(args).is_err());
+    }
+
+    #[test]
+    fn whole_track_export_selects_one_track_and_excludes_other_audio_modes() {
+        let base = ["fdop", "mute", "source.mov", "-o", "out.m4a", "--keep-audio"];
+        let parse = |tail: &[&str]| Cli::try_parse_from(base.iter().chain(tail));
+        assert!(matches!(parse(&["--audio-stream", "1", "--check-audio"]).unwrap().cmd,
+            Cmd::Mute { keep_audio: true, audio_stream: Some(1), check_audio: true, .. }));
+        for mode in [["--silence-range", "0..1"], ["--silence-detected", "1"], ["--soundtrack", "voice.wav"]] {
+            assert!(parse(&mode).is_err(), "{mode:?}");
+        }
     }
 
     #[test]
