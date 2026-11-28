@@ -19,6 +19,19 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+### Complete strict recording-clock validation before archive selection
+
+- Reject missing clocks and nondecimal clock fields instead of silently treating them as
+  midnight or accepting scientific notation in seconds. Retain the existing complete-offset,
+  finite Unix timestamp and exact-midnight checks. Invalid container clocks cannot hide
+  a usable selected-stream clock.
+- Preserve valid offset forms, fractional seconds, UTC defaults, the existing leap-second
+  convention and exact `24:00` rollover across archive days.
+- All eight native time-module tests pass with the pinned compiler after preserving
+  concurrent upstream clock fixes. The new rejection regression still fails on that
+  parent because `2026-09-08T` is silently accepted as midnight. Focused formatting and
+  `git diff --check` pass; full-workspace checks and real-recording replays remain unrun.
+
 ### Catch a disabled search before probing or downloading
 
 `locate --no-curve-match` now requires `--max-events` of at least 2. A smaller cap disables the only
