@@ -19,6 +19,10 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+- Inspect JPEG cover art for embedded GPS tags during whole-file publication audits.
+  Report a status for each attached image and require review when the image cannot be
+  inspected. This covers geotags that the stream and container tag inventories miss.
+
 - Recognize camera GPS tuples and NMEA positions in subtitle tracks during the
   publication audit. A position with an unverified fix or checksum requires review.
 

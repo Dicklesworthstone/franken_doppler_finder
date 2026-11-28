@@ -182,7 +182,7 @@ pub struct DetectCli {
     /// Audit every audio stream, its mono mix and each channel of multichannel audio.
     #[arg(long, conflicts_with_all = ["audio_stream", "audio_channel"])]
     pub all_audio: bool,
-    /// Audit the whole file and exit 1 on measured flyovers, location metadata, GPS tracks or captions, route attachments, or incomplete checks.
+    /// Audit the whole file and exit 1 on measured flyovers, location metadata, GPS tracks, captions or cover art, route attachments, or incomplete checks.
     #[arg(long, conflicts_with_all = ["audio_stream", "audio_channel"])]
     pub fail_on_findings: bool,
     /// Restrict media probing and decoding to local files and embedded data.
@@ -914,8 +914,10 @@ fn run_all_audio(d: DetectCli, mut stdout: impl std::io::Write) -> Result<i32, S
         }));
     }
     let subtitle_tracks = probe.audit_subtitles()?;
+    let cover_art = probe.audit_cover_art()?;
     let review_required = location_tag_detected
         || subtitle_tracks.iter().any(audio::SubtitleAudit::requires_review)
+        || cover_art.iter().any(audio::CoverArtAudit::requires_review)
         || !inventory.possible_location_telemetry.is_empty()
         || !inventory.possible_location_attachments.is_empty()
         || tracks.iter().any(|track| !track.measured_ranges.is_empty())
@@ -929,6 +931,7 @@ fn run_all_audio(d: DetectCli, mut stdout: impl std::io::Write) -> Result<i32, S
             possible_location_telemetry: Vec<audio::TelemetryTrack>,
             possible_location_attachments: Vec<audio::LocationAttachment>,
             subtitle_tracks: Vec<audio::SubtitleAudit>,
+            cover_art: Vec<audio::CoverArtAudit>,
             tracks: Vec<TrackRanges>,
             sources: Vec<SourceAudit>,
         }
@@ -939,6 +942,7 @@ fn run_all_audio(d: DetectCli, mut stdout: impl std::io::Write) -> Result<i32, S
             possible_location_telemetry: inventory.possible_location_telemetry,
             possible_location_attachments: inventory.possible_location_attachments,
             subtitle_tracks,
+            cover_art,
             tracks,
             sources,
         };
@@ -963,6 +967,15 @@ fn run_all_audio(d: DetectCli, mut stdout: impl std::io::Write) -> Result<i32, S
                 audio::SubtitleStatus::Uninspected => "subtitle content could not be fully checked; review required",
             };
             writeln!(stdout, "subtitle stream {} ({}): {finding}", subtitle.stream_index, subtitle.codec)
+                .map_err(|e| e.to_string())?;
+        }
+        for cover in cover_art {
+            let finding = match cover.status {
+                audio::CoverArtStatus::GpsTagDetected => "embedded GPS tag detected",
+                audio::CoverArtStatus::NoRecognizedGpsTag => "no recognized embedded GPS tag",
+                audio::CoverArtStatus::Uninspected => "image metadata could not be fully checked; review required",
+            };
+            writeln!(stdout, "cover art stream {} ({}): {finding}", cover.stream_index, cover.codec)
                 .map_err(|e| e.to_string())?;
         }
         for attachment in inventory.possible_location_attachments {
@@ -1613,6 +1626,57 @@ mod tests {
                     assert!(!text.contains(private));
                 }
             }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires ffmpeg and ffprobe"]
+    fn publication_audit_checks_gps_inside_attached_cover_art() {
+        use std::process::Command;
+        let root = tempfile::tempdir().unwrap();
+        for (name, codec, expected) in [
+            ("plain", "mjpeg", "no_recognized_gps_tag"),
+            ("tagged", "mjpeg", "gps_tag_detected"),
+            ("unsupported", "png", "uninspected"),
+        ] {
+            let image = Command::new("ffmpeg").args(["-v", "error", "-f", "lavfi", "-i",
+                "color=s=32x32:r=1", "-frames:v", "1", "-threads:v", "1", "-c:v", codec,
+                "-f", "image2pipe", "pipe:1"]).output().unwrap();
+            assert!(image.status.success(), "{}", String::from_utf8_lossy(&image.stderr));
+            let mut bytes = image.stdout;
+            if name == "tagged" {
+                assert_eq!(&bytes[..2], &[0xff, 0xd8]);
+                // Big-endian TIFF IFD0 -> GPS IFD -> GPSLatitude = 42°17′9″.
+                let exif = b"Exif\0\0MM\0\x2a\0\0\0\x08\0\x01\x88\x25\0\x04\0\0\0\x01\0\0\0\x1a\0\0\0\0\
+                             \0\x01\0\x02\0\x05\0\0\0\x03\0\0\0\x2c\0\0\0\0\
+                             \0\0\0\x2a\0\0\0\x01\0\0\0\x11\0\0\0\x01\0\0\0\x09\0\0\0\x01";
+                let mut app1 = vec![0xff, 0xe1];
+                app1.extend(((exif.len() + 2) as u16).to_be_bytes());
+                app1.extend(exif);
+                bytes.splice(2..2, app1);
+            }
+            let art = root.path().join(format!("{name}.{}", if codec == "mjpeg" { "jpg" } else { "png" }));
+            std::fs::write(&art, bytes).unwrap();
+            let media = root.path().join(format!("{name}.mp4"));
+            let made = Command::new("ffmpeg").args(["-nostdin", "-v", "error", "-f", "lavfi",
+                "-i", "color=s=32x32:r=1:d=1", "-i"]).arg(&art)
+                .args(["-map", "0:v", "-map", "1:v", "-c:v:0", "mpeg4", "-c:v:1", "copy",
+                    "-disposition:v:1", "attached_pic"]).arg(&media).output().unwrap();
+            assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+            let out = root.path().join(name);
+            let args = ["fdop", "detect", media.to_str().unwrap(), "--fail-on-findings",
+                "--offline", "--quiet", "--json", "-o", out.to_str().unwrap()];
+            let Cmd::Detect(opts) = Cli::try_parse_from(args).unwrap().cmd else { unreachable!() };
+            let mut stdout = Vec::new();
+            assert_eq!(run_detect(opts, &mut stdout).unwrap(), i32::from(name != "plain"));
+            let report: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+            assert_eq!(report["location_tag_detected"], false);
+            assert_eq!(report["audio_stream_count"], 0);
+            assert_eq!(report["review_required"], name != "plain");
+            assert_eq!(report["cover_art"], serde_json::json!([
+                {"stream_index": 1, "codec": codec, "status": expected}
+            ]));
+            assert!(!String::from_utf8(stdout).unwrap().contains("42:1"));
         }
     }
 

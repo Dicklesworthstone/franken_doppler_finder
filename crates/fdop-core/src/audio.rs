@@ -1,6 +1,8 @@
 //! Media probing (ffprobe) and decoding to mono f32 PCM (ffmpeg).
 
+mod cover_art;
 mod subtitles;
+pub use cover_art::{CoverArtAudit, CoverArtStatus};
 pub use subtitles::{SubtitleAudit, SubtitleStatus};
 
 use serde::Serialize;
