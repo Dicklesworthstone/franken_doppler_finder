@@ -993,6 +993,13 @@ An explicit `-o` directory must be new or empty.
 `fdop detect clip.mov --audio-stream 1 --audio-channel 0` measures the first channel of the second audio track.
 
 For a prepublication check of the whole file, run `fdop detect clip.mov --all-audio --json`. Add `--offline` to restrict every media probe and decode to local inputs.
+
+To use the audit in a publication script, run `fdop detect clip.mov --fail-on-findings --offline --json`.
+This checks every audio track and channel and still writes the whole report. Exit 1 means at least one measured
+flyover interval, a recognized location tag, a possible GPS telemetry track, or limited flyover coverage.
+Exit 2 means the audit failed. Exit 0 means none of these checks flagged the file. Visual landmarks, other
+metadata, and sounds outside the detector’s coverage can still disclose a recording site. The same decision
+is available as `review_required` in whole-file audit JSON, including with ordinary `--all-audio`.
 It measures each audio track's mono mix and each individual channel on multichannel tracks, one at a time.
 This can reveal a pass on a secondary track or on channels that cancel in the mix. The JSON gives
 `audio_stream_count`, the file-wide `location_tag_detected` flag, and one entry in `sources` for each view. A muted video still receives a metadata check. With zero audio tracks the source list is empty. The tag check covers recognized location tags that FFprobe exposes on the container, streams, chapters and programs, including separate GPS latitude and longitude fields. An incomplete stream inventory fails the audit. Each entry has its own pass count,
@@ -1249,7 +1256,7 @@ resolved contour, a refined clock error under 2 s, and exactly the two audible a
 | Code | Meaning |
 |---|---|
 | 0 | Success |
-| 1 | `locate` found no location; `selftest` FAIL (a wrong answer or no candidate); `doctor` had a failed check |
+| 1 | `locate` found no location, `selftest` failed, `doctor` had a failed check, or `detect --fail-on-findings` flagged the recording for review |
 | 2 | Error (bad input, region not found, fetch failure, ...), printed as `fdop: error: ...`; also clap usage errors |
 
 ### Region syntax

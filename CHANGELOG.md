@@ -19,6 +19,13 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+### Use a whole-file publication audit in scripts
+
+`detect --fail-on-findings` checks every mix and channel and returns status 1 for measured flyovers,
+recognized location metadata, possible GPS tracks, or detector coverage limits. A completed audit still
+emits its report. Whole-file JSON adds `review_required`. Extended the tagged and untagged silent-video
+and multichannel media regressions to check the command's exit status.
+
 ### Apply the requested tolerance at the boundaries of the recording dates
 
 A creation-time hint just outside the date window can still identify a valid start inside it. The search now

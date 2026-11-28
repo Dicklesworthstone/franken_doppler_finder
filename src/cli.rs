@@ -177,6 +177,9 @@ pub struct DetectCli {
     /// Audit every audio stream, its mono mix and each channel of multichannel audio.
     #[arg(long, conflicts_with_all = ["audio_stream", "audio_channel"])]
     pub all_audio: bool,
+    /// Audit the whole file and exit 1 on measured flyovers, location metadata, possible GPS tracks, or limited coverage.
+    #[arg(long, conflicts_with_all = ["audio_stream", "audio_channel"])]
+    pub fail_on_findings: bool,
     /// Restrict media probing and decoding to local files and embedded data.
     #[arg(long)]
     pub offline: bool,
@@ -886,9 +889,14 @@ fn run_all_audio(d: DetectCli, mut stdout: impl std::io::Write) -> Result<i32, S
             events_file: out.join(name).join("events.json"),
         }));
     }
+    let review_required = location_tag_detected
+        || !inventory.possible_location_telemetry.is_empty()
+        || tracks.iter().any(|track| !track.measured_ranges.is_empty())
+        || sources.iter().any(|source| source.summary.audit_limited);
     if d.json {
         #[derive(serde::Serialize)]
         struct WholeFileAudit {
+            review_required: bool,
             audio_stream_count: usize,
             location_tag_detected: bool,
             possible_location_telemetry: Vec<audio::TelemetryTrack>,
@@ -896,6 +904,7 @@ fn run_all_audio(d: DetectCli, mut stdout: impl std::io::Write) -> Result<i32, S
             sources: Vec<SourceAudit>,
         }
         let report = WholeFileAudit {
+            review_required,
             audio_stream_count: streams.len(),
             location_tag_detected,
             possible_location_telemetry: inventory.possible_location_telemetry,
@@ -912,6 +921,9 @@ fn run_all_audio(d: DetectCli, mut stdout: impl std::io::Write) -> Result<i32, S
                 "no recognized location tag detected"
             };
             writeln!(stdout, "no audio streams; {metadata}").map_err(|e| e.to_string())?;
+        }
+        if location_tag_detected && !streams.is_empty() {
+            writeln!(stdout, "recognized location tag detected").map_err(|e| e.to_string())?;
         }
         for track in inventory.possible_location_telemetry {
             writeln!(
@@ -941,6 +953,10 @@ fn run_all_audio(d: DetectCli, mut stdout: impl std::io::Write) -> Result<i32, S
                 source.events_file.display()
             )
             .map_err(|e| e.to_string())?;
+            if s.audit_limited {
+                writeln!(stdout, "  incomplete flyover coverage for this view")
+                    .map_err(|e| e.to_string())?;
+            }
             for pass in s.measured_pass_spans {
                 writeln!(
                     stdout,
@@ -951,11 +967,11 @@ fn run_all_audio(d: DetectCli, mut stdout: impl std::io::Write) -> Result<i32, S
             }
         }
     }
-    Ok(0)
+    Ok(i32::from(d.fail_on_findings && review_required))
 }
 
 fn run_detect(d: DetectCli, mut stdout: impl std::io::Write) -> Result<i32, String> {
-    if d.all_audio {
+    if d.all_audio || d.fail_on_findings {
         return run_all_audio(d, stdout);
     }
     let log = Log::new(d.quiet);
@@ -1303,7 +1319,7 @@ mod tests {
             "detect",
             multi.to_str().unwrap(),
             "--offline",
-            "--all-audio",
+            "--fail-on-findings",
             "--json",
             "--quiet",
             "-o",
@@ -1314,8 +1330,9 @@ mod tests {
             unreachable!()
         };
         let mut stdout = Vec::new();
-        assert_eq!(run_detect(opts, &mut stdout).unwrap(), 0);
+        assert_eq!(run_detect(opts, &mut stdout).unwrap(), 1);
         let report: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(report["review_required"], true);
         assert_eq!(report["audio_stream_count"], 2);
         assert!(report.get("independent_pass_count").is_none());
         let views = report["sources"].as_array().unwrap();
@@ -1467,8 +1484,9 @@ mod tests {
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
         ));
         std::fs::create_dir_all(&root).unwrap();
-        let run = |media: &std::path::Path, json: bool, out: &std::path::Path| {
-            let mut args = vec!["fdop", "detect", media.to_str().unwrap(), "--all-audio", "--quiet",
+        let run = |media: &std::path::Path, json: bool, strict: bool, out: &std::path::Path| {
+            let flag = if strict { "--fail-on-findings" } else { "--all-audio" };
+            let mut args = vec!["fdop", "detect", media.to_str().unwrap(), flag, "--quiet",
                 "-o", out.to_str().unwrap()];
             if json { args.push("--json"); }
             let Cmd::Detect(opts) = Cli::try_parse_from(args).unwrap().cmd else { unreachable!() };
@@ -1482,16 +1500,17 @@ mod tests {
             cmd.args(["-nostdin", "-v", "error", "-f", "lavfi", "-i", "color=s=16x16:d=0.2", "-an", "-c:v", "ffv1"]);
             if tagged { cmd.args(["-metadata:s:v:0", "location=private-place-marker"]); }
             assert!(cmd.arg(&media).status().unwrap().success());
-            let (status, stdout) = run(&media, true, &root.join(format!("json-{tagged}")));
-            assert_eq!(status.unwrap(), 0);
+            let (status, stdout) = run(&media, true, true, &root.join(format!("json-{tagged}")));
+            assert_eq!(status.unwrap(), i32::from(tagged));
             let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+            assert_eq!(report["review_required"], tagged);
             assert_eq!(report["audio_stream_count"], 0);
             assert_eq!(report["possible_location_telemetry"], serde_json::json!([]));
             assert_eq!(report["sources"], serde_json::json!([]));
             assert_eq!(report["tracks"], serde_json::json!([]));
             assert_eq!(report["location_tag_detected"], tagged);
             assert!(!stdout.contains("private-place-marker"));
-            let (status, stdout) = run(&media, false, &root.join(format!("text-{tagged}")));
+            let (status, stdout) = run(&media, false, false, &root.join(format!("text-{tagged}")));
             assert_eq!(status.unwrap(), 0);
             let expected = if tagged { "recognized location tag detected" } else { "no recognized location tag detected" };
             assert_eq!(stdout.trim(), format!("no audio streams; {expected}"));
@@ -1499,7 +1518,7 @@ mod tests {
         }
         let bad = root.join("broken.mkv");
         std::fs::write(&bad, b"not a media container").unwrap();
-        let (status, stdout) = run(&bad, true, &root.join("failed"));
+        let (status, stdout) = run(&bad, true, true, &root.join("failed"));
         assert!(status.is_err());
         assert!(stdout.is_empty());
     }
@@ -1679,10 +1698,9 @@ mod tests {
     fn whole_file_audit_cannot_select_only_one_audio_source() {
         assert!(Cli::try_parse_from(["fdop", "detect", "clip.mkv", "--all-audio"]).is_ok());
         for flag in ["--audio-channel", "--audio-stream"] {
-            assert!(
-                Cli::try_parse_from(["fdop", "detect", "clip.mkv", "--all-audio", flag, "0"])
-                    .is_err()
-            );
+            for mode in ["--all-audio", "--fail-on-findings"] {
+                assert!(Cli::try_parse_from(["fdop", "detect", "clip.mkv", mode, flag, "0"]).is_err());
+            }
         }
     }
 
