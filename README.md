@@ -1225,6 +1225,14 @@ cache hits are reused, with progress explaining that their local archives were
 not read; this flag does not force replacement of existing complete catalogues.
 The same `--pad-km` and `--include-jets` considerations above apply.
 
+### Read a saved search result
+
+`fdop report RUN_DIR` reads `RUN_DIR/result.json` and prints the Markdown report. You can also
+pass the JSON file directly. The command uses the stored answer, gates, candidates and warnings,
+so you can review a run offline after moving the recording or its archive cache. Relative figure
+links still point to the original run’s images. To save a refreshed copy alongside them, run
+`fdop report RUN_DIR > RUN_DIR/review.md`.
+
 ### `fdop runs`: the run ledger
 
 ```bash

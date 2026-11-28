@@ -40,11 +40,11 @@ impl RadiusStatus {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Answer {
-    #[serde(deserialize_with = "answer_number")]
+    #[serde(deserialize_with = "report_number")]
     pub lat: f64,
-    #[serde(deserialize_with = "answer_number")]
+    #[serde(deserialize_with = "report_number")]
     pub lon: f64,
-    #[serde(deserialize_with = "answer_number")]
+    #[serde(deserialize_with = "report_number")]
     pub radius_m: f64,
     #[serde(default)]
     pub radius_status: RadiusStatus,
@@ -62,8 +62,9 @@ pub struct Answer {
     pub gates: Vec<(String, bool, String)>,
 }
 
-// A refusal has always serialized its absent coordinates and radius as JSON null.
-fn answer_number<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+// Results use JSON null for unavailable measurements and refused answers. Retain the
+// in-memory NaN sentinel consumed by the renderers while rejecting other JSON types.
+fn report_number<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
     Ok(Option::<f64>::deserialize(d)?.unwrap_or(f64::NAN))
 }
 
@@ -152,7 +153,9 @@ pub struct CalibRow {
     /// (flight, place, clock) hypotheses passing the event's gates over the region.
     pub hypotheses: usize,
     pub gate_nats: f64,
+    #[serde(deserialize_with = "report_number")]
     pub chi_null_p05: f64,
+    #[serde(deserialize_with = "report_number")]
     pub chi_null_median: f64,
     pub n_null: usize,
 }
@@ -165,6 +168,7 @@ pub struct EventRow {
     pub f0: f64,
     pub v: f64,
     pub d: f64,
+    #[serde(deserialize_with = "report_number")]
     pub rmse: f64,
     #[serde(default)]
     pub quality: String,
@@ -180,7 +184,15 @@ pub struct Heatmap {
     pub lats: Vec<f64>,
     pub lons: Vec<f64>,
     /// scores[i][j] at (lats[i], lons[j]); NaN / null = not scored.
+    #[serde(deserialize_with = "heatmap_scores")]
     pub scores: Vec<Vec<f64>>,
+}
+
+fn heatmap_scores<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Vec<f64>>, D::Error> {
+    Ok(Vec::<Vec<Option<f64>>>::deserialize(d)?
+        .into_iter()
+        .map(|row| row.into_iter().map(|cell| cell.unwrap_or(f64::NAN)).collect())
+        .collect())
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -1300,6 +1312,41 @@ pub(crate) mod tests {
         let (answer, diagnostics) = legacy.split_once("## Discarded trace candidate").unwrap();
         assert!(!answer.contains("old trace margin"));
         assert!(diagnostics.contains("old trace margin"));
+    }
+
+    #[test]
+    fn saved_report_round_trips_unmeasured_values_without_accepting_bad_data() {
+        let mut input = sample(); // Includes an unscored cell amid finite heatmap values.
+        input.events[0].rmse = f64::NAN;
+        input.calibration[0].n_null = 0;
+        input.calibration[0].chi_null_p05 = f64::NAN;
+        input.calibration[0].chi_null_median = f64::NAN;
+        let saved = serde_json::to_value(&input).unwrap();
+        let restored: ReportInput = serde_json::from_value(saved.clone()).unwrap();
+        let grid = restored.heatmap.as_ref().unwrap();
+        assert!(grid.scores[1][2].is_nan());
+        assert_eq!(grid.scores[1][1], 5.0);
+        assert!(restored.events[0].rmse.is_nan());
+        assert!(restored.calibration[0].chi_null_p05.is_nan());
+        assert!(restored.calibration[0].chi_null_median.is_nan());
+        assert_eq!(serde_json::to_value(&restored).unwrap(), saved);
+        assert_eq!(render_markdown(&restored), render_markdown(&input));
+
+        for (pointer, bad) in [
+            ("/heatmap/scores/1/2", serde_json::json!("unavailable")),
+            ("/heatmap/scores/1", serde_json::Value::Null),
+            ("/heatmap/lats/1", serde_json::Value::Null),
+            ("/events/0/rmse", serde_json::json!(false)),
+            ("/calibration/0/chi_null_p05", serde_json::json!("NaN")),
+            ("/calibration/0/chi_null_median", serde_json::json!({})),
+        ] {
+            let mut broken = saved.clone();
+            *broken.pointer_mut(pointer).unwrap() = bad;
+            assert!(serde_json::from_value::<ReportInput>(broken).is_err(), "{pointer}");
+        }
+        let mut missing = saved;
+        missing["events"][0].as_object_mut().unwrap().remove("rmse");
+        assert!(serde_json::from_value::<ReportInput>(missing).is_err());
     }
 
     #[test]

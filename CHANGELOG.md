@@ -19,6 +19,8 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+- Add `fdop report` to render Markdown from a saved `result.json` or run directory without decoding media, contacting services or running a new search. Preserve unscored heatmap cells, missing fit errors and absent calibration quantiles on report readback.
+
 - Recheck the active recording clock against the physically required catalogue area when weather or measurements widen it. Handle metadata fallback, curve matching and decoys after clipping the enlarged request. Reject malformed geographic cache keys.
 
 - Include recognized route and geospatial attachments in whole-file publication audits and strict exit status. Exercise a real silent Matroska with embedded GPX and verify late subtitle timestamps in both MP4 and Matroska fixtures.

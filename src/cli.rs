@@ -1,4 +1,4 @@
-//! Command line: `fdop locate | detect | mute | fetch | runs | doctor | selftest`.
+//! Command line: `fdop locate | detect | mute | fetch | report | runs | doctor | selftest`.
 
 use crate::pipeline::{self, LocateArgs, Log};
 use clap::{Args, Parser, Subcommand};
@@ -59,6 +59,11 @@ pub enum Cmd {
     },
     /// Download or import and cache ADS-B tracks for dates + region.
     Fetch(FetchCli),
+    /// Render a saved locate result as Markdown on stdout, using only the saved JSON.
+    Report {
+        /// Run directory or path to its result.json.
+        result: PathBuf,
+    },
     /// List past `locate` runs from the run ledger.
     Runs {
         #[arg(long, default_value_t = 20)]
@@ -250,6 +255,20 @@ pub fn main() -> i32 {
             2
         }
     }
+}
+
+fn write_saved_report(path: &std::path::Path, mut output: impl std::io::Write) -> Result<(), String> {
+    let path = if path.is_dir() {
+        path.join("result.json")
+    } else {
+        path.to_path_buf()
+    };
+    let file = std::fs::File::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let report = serde_json::from_reader(std::io::BufReader::new(file))
+        .map_err(|e| format!("invalid locate result {}: {e}", path.display()))?;
+    output
+        .write_all(fdop_geo::report::render_markdown(&report).as_bytes())
+        .map_err(|e| format!("writing Markdown report: {e}"))
 }
 
 fn parse_padding(value: &str) -> Result<f64, String> {
@@ -496,6 +515,10 @@ fn run(cli: Cli) -> Result<i32, String> {
                 st.n_points(),
                 cache.display()
             );
+            Ok(0)
+        }
+        Cmd::Report { result } => {
+            write_saved_report(&result, std::io::stdout().lock())?;
             Ok(0)
         }
         Cmd::Runs { limit, json, cache } => {
@@ -1054,6 +1077,36 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn report_reads_saved_results_without_the_original_media() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("result.json");
+        let result = serde_json::json!({
+            "tool": "fdop", "version": "historical", "created_utc": "2026-01-02T00:00:00Z",
+            "input_file": "absent-recording.m4a", "dates": "2026-01-01", "region": "NY",
+            "answer": {"lat": null, "lon": null, "radius_m": null, "confidence": "none"},
+            "heatmap": {"lats": [40.0], "lons": [-74.0], "scores": [[null]]},
+            "warnings": ["No usable flyovers"]
+        });
+        std::fs::write(&path, result.to_string()).unwrap();
+        let mut by_file = Vec::new();
+        let mut by_dir = Vec::new();
+        write_saved_report(&path, &mut by_file).unwrap();
+        let cmd = Cli::try_parse_from(["fdop", "report", dir.path().to_str().unwrap()]).unwrap();
+        let Cmd::Report { result } = cmd.cmd else { panic!("expected report") };
+        write_saved_report(&result, &mut by_dir).unwrap();
+        assert_eq!(by_file, by_dir);
+        let markdown = std::str::from_utf8(&by_file).unwrap();
+        assert!(markdown.contains("No location found"));
+        assert!(markdown.contains("No usable flyovers"));
+        assert!(markdown.contains("absent-recording.m4a"));
+
+        std::fs::write(&path, r#"{"tool":"fdop"}"#).unwrap();
+        let mut output = Vec::new();
+        assert!(write_saved_report(&path, &mut output).unwrap_err().contains("invalid locate result"));
+        assert!(output.is_empty());
+    }
 
     #[test]
     fn locate_no_history_leaves_new_and_existing_ledgers_untouched() {
