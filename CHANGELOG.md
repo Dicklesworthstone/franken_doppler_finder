@@ -19,6 +19,12 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+### Grade the synthetic fixture against its known answer
+
+An inflated radius can no longer excuse a position error over 100 m in `fdop selftest`. A pass also requires
+a resolved refinement, the correct clock, and both audible flights with no silent decoy. Two native regression
+tests exercise the verdict for inaccurate positions, decoys, clock errors, and missing or invalid refinements.
+
 ### Keep sensitive run records under the operator's control
 
 Use `locate --no-history` to skip the ledger for a successful search, a search with no location, or a failed attempt.

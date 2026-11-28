@@ -1241,8 +1241,8 @@ check failed.
 This needs `ffmpeg` but no network. It synthesises a 1,300 s recording at a known place and clock: two audible
 turboprops with harmonics, three silent decoy tracks, a 61 Hz ground hum, noise, and a 26 °C atmosphere with
 wind. It writes `selftest.wav` and runs the real decode → detect → measure → search path on a flat DEM.
-**PASS** requires a position error within max(radius, 100 m), both audible flights among the winners, and a
-clock error under 2 s. It writes to `fdop_runs/selftest` by default.
+**PASS** requires a refined position within 100 m of the known observer, a finite positive radius from a
+resolved contour, a refined clock error under 2 s, and exactly the two audible aircraft among the matches. It writes to `fdop_runs/selftest` by default.
 
 ### Exit codes
 

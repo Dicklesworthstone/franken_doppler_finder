@@ -40,7 +40,7 @@ pub struct SelftestResult {
     pub n_events: usize,
     pub flights: Vec<String>,
     pub ok: bool,
-    /// Why there is no answer to grade (the search returned no candidate).
+    /// Why the selftest could not grade a resolved location.
     pub no_answer: Option<String>,
 }
 
@@ -240,10 +240,10 @@ pub fn run(dir: &Path, say: &(dyn Fn(&str) + Sync)) -> Result<SelftestResult, St
             no_answer: Some(format!("no candidate (funnel {:?})", res.funnel)),
         });
     };
-    let (lat, lon, radius) = res
+    let (lat, lon) = res
         .refine
         .as_ref()
-        .map_or((top.lat, top.lon, f64::NAN), |r| (r.lat, r.lon, r.radius_m));
+        .map_or((top.lat, top.lon), |r| (r.lat, r.lon));
     let pairs: Vec<(String, String)> = top
         .events
         .iter()
@@ -265,19 +265,132 @@ pub fn run(dir: &Path, say: &(dyn Fn(&str) + Sync)) -> Result<SelftestResult, St
             ));
         }
     }
-    let err = haversine_m(lat, lon, lat0, lon0);
-    let flights: Vec<String> = top.events.iter().map(|m| m.flight.clone()).collect();
-    let ok = err <= radius.max(100.0)
-        && flights.contains(&"A1DFEB".to_string())
-        && flights.contains(&"ACE391".to_string())
-        && (top.t_start_utc - t_s).abs() < 2.0;
-    Ok(SelftestResult {
-        err_m: err,
-        radius_m: radius,
-        clock_err_s: top.t_start_utc - t_s,
-        n_events: sevs.len(),
+    let flights = top.events.iter().map(|m| m.flight.clone()).collect();
+    Ok(grade_answer(
+        res.refine.as_ref(),
+        (lat0, lon0),
+        t_s,
         flights,
-        ok,
-        no_answer: None,
-    })
+        sevs.len(),
+    ))
+}
+
+/// The deterministic fixture has two audible flights, independently known coordinates
+/// and a known UTC start. Its estimated radius must not set its own spatial tolerance.
+fn grade_answer(
+    refined: Option<&fdop_core::search::RefineResult>,
+    observer: (f64, f64),
+    start: f64,
+    flights: Vec<String>,
+    n_events: usize,
+) -> SelftestResult {
+    let Some(r) = refined else {
+        return SelftestResult {
+            err_m: f64::NAN,
+            radius_m: f64::NAN,
+            clock_err_s: f64::NAN,
+            n_events,
+            flights,
+            ok: false,
+            no_answer: Some("candidate found but position refinement unavailable".into()),
+        };
+    };
+    let err_m = if (-90.0..=90.0).contains(&r.lat) && (-180.0..=180.0).contains(&r.lon) {
+        haversine_m(r.lat, r.lon, observer.0, observer.1)
+    } else {
+        f64::NAN
+    };
+    let clock_err_s = r.t_start_utc - start;
+    let resolved = r.region_cells > 0
+        && !r.radius_lower_bound
+        && r.radius_m.is_finite()
+        && r.radius_m > 0.0;
+    let expected_flights = flights.len() == 2
+        && flights.iter().any(|id| id == "A1DFEB")
+        && flights.iter().any(|id| id == "ACE391");
+    SelftestResult {
+        err_m,
+        radius_m: r.radius_m,
+        clock_err_s,
+        n_events,
+        ok: resolved && err_m <= 100.0 && clock_err_s.abs() < 2.0 && expected_flights,
+        flights,
+        no_answer: (!resolved).then(|| "refinement did not resolve a finite positive radius".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fdop_core::search::RefineResult;
+
+    fn refinement() -> RefineResult {
+        RefineResult {
+            lat: 0.0,
+            lon: 0.0,
+            t_start_utc: 1234.5,
+            radius_m: 75.0,
+            radius_basis: String::new(),
+            step_m: 25.0,
+            lats: Vec::new(),
+            lons: Vec::new(),
+            dchi2: Vec::new(),
+            radius_lower_bound: false,
+            region_cells: 1,
+        }
+    }
+
+    fn grade(refined: Option<&RefineResult>, flights: &[&str]) -> SelftestResult {
+        grade_answer(
+            refined,
+            (0.0, 0.0),
+            1234.0,
+            flights.iter().map(|s| (*s).to_string()).collect(),
+            4,
+        )
+    }
+
+    #[test]
+    fn grade_requires_a_resolved_finite_radius() {
+        let flights = ["ACE391", "A1DFEB"];
+        assert!(!grade(None, &flights).ok);
+        let mut r = refinement();
+        assert!(grade(Some(&r), &flights).ok);
+        r.radius_lower_bound = true;
+        assert!(!grade(Some(&r), &flights).ok);
+        r.radius_lower_bound = false;
+        r.region_cells = 0;
+        assert!(!grade(Some(&r), &flights).ok);
+        r.region_cells = 1;
+        for radius in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            r.radius_m = radius;
+            assert!(!grade(Some(&r), &flights).ok);
+        }
+    }
+
+    #[test]
+    fn grade_checks_fixed_distance_refined_clock_and_only_the_audible_flights() {
+        let flights = ["A1DFEB", "ACE391"];
+        let mut r = refinement();
+        let good = grade(Some(&r), &flights);
+        assert!(good.ok);
+        assert_eq!(good.clock_err_s, 0.5);
+        assert!(!grade(Some(&r), &["A1DFEB", "ACE391", "DECOY1"]).ok);
+        assert!(!grade(Some(&r), &["A1DFEB", "A1DFEB"]).ok);
+
+        r.lat += 0.002;
+        r.radius_m = 1000.0;
+        let wrong = grade(Some(&r), &flights);
+        assert!(wrong.err_m > 100.0 && wrong.err_m < r.radius_m);
+        assert!(!wrong.ok);
+        r.lat = 0.0;
+        r.t_start_utc += 1.5;
+        let late = grade(Some(&r), &flights);
+        assert_eq!(late.clock_err_s, 2.0);
+        assert!(!late.ok);
+
+        r.t_start_utc = 1234.0;
+        r.lon = 360.0;
+        assert!(!grade(Some(&r), &flights).ok);
+    }
 }
