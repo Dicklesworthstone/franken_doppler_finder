@@ -158,6 +158,9 @@ pub struct LocateCli {
     /// Skip the curve match, so the answer comes from the trace search alone.
     #[arg(long)]
     pub no_curve_match: bool,
+    /// Omit this attempt from the run history (runs.sqlite). Run reports and data caches are still written.
+    #[arg(long)]
+    pub no_history: bool,
     /// Print the result JSON on stdout.
     #[arg(long)]
     pub json: bool,
@@ -209,9 +212,9 @@ pub struct FetchCli {
 }
 
 /// Add a row to the run ledger; a failure to write it is a warning, not an error.
-fn record_run(cache: &std::path::Path, row: &crate::ledger::RunRow) {
-    let db = cache.join("runs.sqlite");
-    if let Err(e) = crate::ledger::record(&db, row) {
+fn record_run(db: Option<&std::path::Path>, row: &crate::ledger::RunRow) {
+    let Some(db) = db else { return };
+    if let Err(e) = crate::ledger::record(db, row) {
         eprintln!(
             "fdop: warning: could not record the run in {}: {e}",
             db.display()
@@ -256,6 +259,7 @@ fn run(cli: Cli) -> Result<i32, String> {
         Cmd::Locate(l) => {
             let log = Log::new(l.common.quiet);
             let cache = cache_of(&l.common);
+            let history_db = (!l.no_history).then(|| cache.join("runs.sqlite"));
             let args = LocateArgs {
                 media: l.media.clone(),
                 audio_selection: l.audio.selection(),
@@ -264,7 +268,7 @@ fn run(cli: Cli) -> Result<i32, String> {
                 dates: l.dates.clone(),
                 near: l.near.clone(),
                 out: l.out.clone(),
-                cache: cache.clone(),
+                cache,
                 offline: l.common.offline,
                 include_jets: l.common.include_jets,
                 start: l.start.clone(),
@@ -284,9 +288,8 @@ fn run(cli: Cli) -> Result<i32, String> {
                     let claimed_dir = claimed_dir
                         .as_ref()
                         .and_then(|owner| owner.partial_output());
-                    // runs that stop with an error are recorded too, so `fdop runs` lists every attempt
                     record_run(
-                        &cache,
+                        history_db.as_deref(),
                         &crate::ledger::RunRow {
                             created_utc: fdop_types::time::iso_utc(started),
                             input_file: l.media.display().to_string(),
@@ -322,7 +325,7 @@ fn run(cli: Cli) -> Result<i32, String> {
                 .map(|p| p.headline.clone())
                 .unwrap_or_default();
             record_run(
-                &cache,
+                history_db.as_deref(),
                 &crate::ledger::RunRow {
                     created_utc: out.report.created_utc.clone(),
                     input_file: out.report.input_file.clone(),
@@ -1014,6 +1017,38 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn locate_no_history_leaves_new_and_existing_ledgers_untouched() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = root.path().join("cache");
+        let db = cache.join("runs.sqlite");
+        let attempt = |name: &str, no_history: bool| {
+            let media = root.path().join(name);
+            let mut args = vec![
+                "fdop", "locate", media.to_str().unwrap(), "--dates", "2026-09-08",
+                "--near", "NY", "--offline", "--cache", cache.to_str().unwrap(),
+            ];
+            if no_history {
+                args.push("--no-history");
+            }
+            let err = run(Cli::try_parse_from(args).unwrap()).unwrap_err();
+            assert!(err.contains("not a file"), "{err}");
+        };
+
+        attempt("first-private.wav", true);
+        assert!(!db.exists());
+
+        attempt("recorded.wav", false);
+        let rows = crate::ledger::list(&db, 10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].confidence, "error");
+        assert!(std::path::Path::new(&rows[0].input_file).ends_with("recorded.wav"));
+
+        attempt("second-private.wav", true);
+        let after = crate::ledger::list(&db, 10).unwrap();
+        assert_eq!(serde_json::to_value(after).unwrap(), serde_json::to_value(rows).unwrap());
+    }
 
     #[test]
     fn fetch_accepts_repeatable_local_archives_without_network() {

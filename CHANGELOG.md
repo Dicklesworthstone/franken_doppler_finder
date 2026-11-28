@@ -19,6 +19,12 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+### Keep sensitive run records under the operator's control
+
+Use `locate --no-history` to skip the ledger for a successful search, a search with no location, or a failed attempt.
+New run directories are created with owner-only permissions on Unix. Added regressions for existing directories,
+concurrent reservations, and a failed CLI attempt with fresh and populated ledgers.
+
 ### Withhold automatic cuts after an incomplete flyover audit
 
 `mute --silence-detected` now identifies the incomplete mix or channel and stops before exporting,

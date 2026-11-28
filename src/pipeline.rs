@@ -168,7 +168,16 @@ pub(crate) fn reserve_output(
     let mut suffix = 2_u64;
     loop {
         let claim = || -> std::io::Result<RunDirectory> {
-            std::fs::create_dir_all(&dir)?;
+            // Restrict newly created run paths before writing any recording evidence.
+            // DirBuilder preserves the permissions of an existing user-selected directory.
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            builder.create(&dir)?;
             // Check before claiming so a completed run is left entirely untouched.
             if std::fs::read_dir(&dir)?.next().transpose()?.is_some() {
                 return Err(std::io::ErrorKind::AlreadyExists.into());
@@ -4802,6 +4811,31 @@ mod tests {
             sr: 4000,
             quiet: true,
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_run_directories_are_private_and_existing_modes_are_preserved() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let shared = offline_test_args("output-permissions").out.unwrap();
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o750)).unwrap();
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+
+        let existing = reserve_output(Some(&shared), &shared).unwrap();
+        assert_eq!(mode(&existing.path), 0o750);
+        drop(existing);
+
+        let parent = shared.join("new");
+        let base = parent.join("run");
+        let first = reserve_output(Some(&base), &base).unwrap();
+        let second = reserve_output(None, &base).unwrap();
+        assert_ne!(first.path, second.path);
+        for path in [&parent, &first.path, &second.path] {
+            assert_eq!(mode(path) & 0o077, 0, "{}", path.display());
+        }
+        assert_eq!(mode(&shared), 0o750);
     }
 
     #[test]

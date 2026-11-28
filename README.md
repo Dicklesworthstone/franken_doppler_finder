@@ -821,6 +821,7 @@ much later than the video. Ordinary compressed audio retains its original decode
 | `--start <ISO>` | — | Exact recording start if known, e.g. `2026-09-08T19:17:30-04:00`. Without a zone it is read as **UTC**. Unix seconds also work. With it, a high or medium answer from the trace search is also checked at four [decoy clocks](#the-gates), which runs the search four more times without the curve match |
 | `--clock-tol <S>` | `120` | Finite, nonnegative clock tolerance (s) around `--start` or the file's `creation_time`. The [curve match](#the-curve-match) can judge only a clock window of 300 s or less: with `--start`, 150 s or less. Before 2026-11-07 the default was 180 s, at which a run with `--start` never could |
 | `--ignore-metadata-time` | off | Ignore the container's `creation_time` |
+| `--no-history` | off | Skip the run ledger for this attempt, including on error |
 | `--max-events <N>` | `12` | Maximum events that drive the pair join; the others can still confirm |
 | `--no-curve-match` | off | Skip the [curve match](#the-curve-match); the answer then comes from the trace search alone |
 | `--include-jets` | off | Retain known jets in both searches and their decoy clocks. Stable subsonic tones within the existing analysis band are still required; no field validation is claimed |
@@ -1216,11 +1217,15 @@ fdop runs --limit 100 --json
 fdop runs --cache DIR     # the ledger of runs made with locate --cache DIR
 ```
 
-Each `locate` run is recorded in FrankenSQLite at `<cache>/runs.sqlite`: time, input, dates, region, lat/lon,
+By default, `locate` records each attempt in FrankenSQLite at `<cache>/runs.sqlite`: time, input, dates, region, lat/lon,
 radius, confidence, headline, run directory and total time. A run that stops with an error is recorded with
 confidence `error`, the error message as its headline, and the run directory if the run wrote anything there
 before failing. Without `-o`, the error message also names that directory. If the ledger cannot be written,
 `locate` warns and carries on.
+
+Use `locate --no-history` to keep the attempt out of this database. The command still writes its reports
+and uses its data cache. On Unix, `locate` and `detect` request owner-only permissions when creating run
+directories and missing parent directories. If you supply an existing empty directory, its permissions apply.
 
 ### `fdop doctor [--network] [--cache DIR]`
 
