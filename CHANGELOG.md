@@ -47,6 +47,17 @@ at that commit, not per-change commits.
 
 - Validate processed-cache release identity before selecting a day or combining regional files. Prefer verified raw, processed or online data over filename-only coverage and report legacy fallback.
 
+### Skip independent clock fits without enough observed flight support
+
+Reuse the calibration's conservative support bound when checking a matched event's independent
+recording clock. Offsets that cannot supply five predictions and 60% trace coverage no longer run
+the full fit. The clock grid, fit arithmetic, scoring, thresholds and first-wins tie order stay unchanged.
+The physical regression compares eligible fits and selected offsets bit for bit with the exhaustive
+scan across local and Unix timestamps, complete, partial, gapped and absent tracks, and constant or
+changing engine tones. Source review and changed-span formatting passed. Native project compilation,
+the new regression, release selftest and reference/field replays remain unrun: the execution environment
+became unavailable during dependency compilation. No end-to-end timing or accuracy improvement is claimed.
+
 ### Check other supported positions before reporting a resolved trace radius
 
 The trace assessment compares retained candidates explaining the same events with the same flights.

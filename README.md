@@ -6431,6 +6431,11 @@ Review the visual content separately.
   CPU-seconds on an Apple M4 with 32 GiB while another replay ran, against 584 s when the fine stage stopped at
   4,000 cells. Its margin barely moved (23.29 to 24.93 nats). Narrow the region; the county reference search needs
   under a minute.
+  The independent recording-clock check now skips offsets whose observed flight support cannot supply
+  its existing five predictions and 60% trace coverage. Eligible fits, clock order and scoring are unchanged;
+  internal gaps still require the exact scorer. The physical equivalence regression covers local and Unix
+  clocks, incomplete tracks and engine-tone changes, but has not yet run because the execution environment
+  became unavailable. No end-to-end timing improvement is claimed.
 - **Margin is not calibrated to the size of the search, and does not separate right from wrong on these runs.** On the
   current code the reference recording's right answers have 8.44–14.78 nats and its wrong dates 0.15 and 2.00, with the
   feeder's wrong answers at 0.19 and 0.99 (`*_gc`). Before measurement went past the old line they had 8.12–16.00,

@@ -1817,17 +1817,11 @@ impl RatioGrid {
 /// Minimum fraction of trace points covered by a flight prediction used for a match.
 const MIN_TRACE_COVERAGE: f64 = 0.6;
 
-/// Retain the calibration's original quarter-second clocks and their arithmetic,
-/// but avoid a full trace fit when even the grid's support hull cannot cover 60%
-/// of the observations. The same normalized index expression as `RatioGrid::at`
-/// avoids rounding a received-time boundary inward at large Unix timestamps.
-fn supported_calibration_clocks(
-    grid: &RatioGrid,
-    times: &[f64],
-    lo: f64,
-    hi: f64,
-    mut score: impl FnMut(f64),
-) {
+/// Precompute a conservative coverage test for repeated clock fits. The hull can
+/// rule out 60% coverage or five predictions, but cannot establish either through
+/// an interior gap. Preserve `RatioGrid::at`'s normalized index arithmetic so a
+/// received-time boundary is never rounded inward at large Unix timestamps.
+fn trace_coverage_possible<'a>(grid: &'a RatioGrid, times: &'a [f64]) -> impl Fn(f64) -> bool + 'a {
     let sorted = grid.t0.is_finite()
         && grid.dt.is_finite()
         && grid.dt > 0.0
@@ -1839,16 +1833,30 @@ fn supported_calibration_clocks(
     let needed = (5..=times.len())
         .find(|&count| count as f64 / times.len() as f64 >= MIN_TRACE_COVERAGE)
         .unwrap_or(times.len().saturating_add(1));
-    let mut clock = lo;
-    while clock <= hi {
-        let possible = !sorted
+    move |clock| {
+        !sorted
             || support.is_some_and(|[first, end]| {
                 let index = |t: f64| (clock + t - grid.t0) / grid.dt;
                 let left = times.partition_point(|&t| index(t) < first);
                 let right = times.partition_point(|&t| index(t) < end);
                 right.saturating_sub(left) >= needed
-            });
-        if possible {
+            })
+    }
+}
+
+/// Retain the calibration's original quarter-second clocks and their arithmetic,
+/// but avoid a full trace fit when even the support hull cannot cover its observations.
+fn supported_calibration_clocks(
+    grid: &RatioGrid,
+    times: &[f64],
+    lo: f64,
+    hi: f64,
+    mut score: impl FnMut(f64),
+) {
+    let possible = trace_coverage_possible(grid, times);
+    let mut clock = lo;
+    while clock <= hi {
+        if possible(clock) {
             score(clock);
         }
         clock += 0.25;
@@ -4750,8 +4758,12 @@ fn free_clock(
     let mut best_offset = None;
     let mut best_chi = f64::INFINITY;
     let mut scratch = TraceScratch::default();
+    let possible = trace_coverage_possible(&g, &ev.tr_t);
     for quarter_seconds in -120..=120 {
         let ts = t_start + f64::from(quarter_seconds) * 0.25;
+        if !possible(ts) {
+            continue;
+        }
         let r = trace_chi(
             &ev.tr_t,
             &ev.tr_f,
@@ -17782,6 +17794,143 @@ mod tests {
         invalid.tr_t.clear();
         invalid.tr_f.clear();
         assert!(check(&invalid, 0.0).is_none());
+    }
+
+    #[test]
+    fn free_clock_support_filter_preserves_physical_fits_and_offsets() {
+        let atmo = fdop_types::atmo::UniformAtmosphere(fdop_types::atmo::Medium::still(343.0));
+        let mut exhaustive_calls = 0;
+        let mut retained_calls = 0;
+        for epoch in [0.137, 1_788_895_000.137] {
+            let mut case = compact_fine_grid_case(epoch, false);
+            case.p.max_gap_s = 8.0;
+            let o = observer(case.obs.0, case.obs.1, &FlatElevation(0.0));
+            for (k, observed) in case.events.iter().enumerate() {
+                let te = epoch + [120.0, 360.0][k];
+                for mode in ["complete", "partial", "gap", "absent"] {
+                    let mut track = case.tracks[k].clone();
+                    if mode == "partial" || mode == "gap" {
+                        let keep: Vec<_> = (0..track.t.len())
+                            .filter(|&i| {
+                                let offset = (track.t[i] - te).abs();
+                                if mode == "partial" {
+                                    offset <= 10.0
+                                } else {
+                                    offset > 5.0
+                                }
+                            })
+                            .collect();
+                        track.t = keep.iter().map(|&i| track.t[i]).collect();
+                        track.pos = keep.iter().map(|&i| track.pos[i]).collect();
+                        track.vel = keep.iter().map(|&i| track.vel[i]).collect();
+                    }
+                    for misfit in [false, true] {
+                        let mut event = observed.clone();
+                        event.misfit = misfit;
+                        if misfit {
+                            // The exact scorer also profiles a real engine-tone change.
+                            let middle = event.tr_f.len() / 2;
+                            for f in &mut event.tr_f[middle..] {
+                                *f *= 1.04;
+                            }
+                        }
+                        if mode == "absent" {
+                            for t in &mut event.tr_t {
+                                *t += 2000.0;
+                            }
+                        }
+                        for shift in [0.0, 2.125, -9.375] {
+                            let start = epoch + shift;
+                            let cpa = track.cpa_nearest_time(o.x, te, 30.0).unwrap();
+                            let prop = prop_for(&atmo, &o, &track, cpa.t_e);
+                            let grid = RatioGrid::build(
+                                &track,
+                                o.x,
+                                &prop,
+                                start - 30.0 + event.tr_t[0] - 1.0,
+                                start + 30.0 + event.tr_t.last().unwrap() + 1.0,
+                                0.2,
+                                case.p.max_gap_s,
+                            );
+                            let possible = trace_coverage_possible(&grid, &event.tr_t);
+                            let scan = |prune: bool| {
+                                let mut scratch = TraceScratch::default();
+                                let mut eligible = Vec::new();
+                                let mut calls = 0;
+                                let mut best = None;
+                                let mut best_chi = f64::INFINITY;
+                                // Replay the original independent-clock scan, including
+                                // its clock expression and strict first-wins comparison.
+                                for quarter_seconds in -120..=120 {
+                                    let clock = start + f64::from(quarter_seconds) * 0.25;
+                                    if prune && !possible(clock) {
+                                        continue;
+                                    }
+                                    calls += 1;
+                                    let fit = trace_chi(
+                                        &event.tr_t,
+                                        &event.tr_f,
+                                        &|t| grid.at(t),
+                                        clock,
+                                        &event,
+                                        prop.source_tone_scale(cpa.vel),
+                                        event.sigma_hz,
+                                        case.p.cap_sigma,
+                                        true,
+                                        &mut scratch,
+                                    );
+                                    if fit.cov >= MIN_TRACE_COVERAGE
+                                        && fit.f0.is_finite()
+                                        && fit.rms.is_finite()
+                                        && fit.chi.is_finite()
+                                    {
+                                        eligible.push((
+                                            clock.to_bits(),
+                                            fit.chi.to_bits(),
+                                            fit.f0.to_bits(),
+                                            fit.rms.to_bits(),
+                                            fit.cov.to_bits(),
+                                            fit.brk.map(|(t, f)| (t.to_bits(), f.to_bits())),
+                                        ));
+                                        if fit.chi < best_chi {
+                                            best_chi = fit.chi;
+                                            best = Some((clock - start).to_bits());
+                                        }
+                                    }
+                                }
+                                (eligible, best, calls)
+                            };
+                            let original = scan(false);
+                            let filtered = scan(true);
+                            assert_eq!(
+                                filtered.0, original.0,
+                                "{mode}, {epoch}, {misfit}, {shift}"
+                            );
+                            assert_eq!(filtered.1, original.1);
+                            assert_eq!(
+                                free_clock(&o, start, &event, &track, te, &case.p, &atmo)
+                                    .map(f64::to_bits),
+                                original.1
+                            );
+                            if mode == "complete" {
+                                assert_eq!(filtered.2, original.2);
+                            } else if mode == "partial" {
+                                assert!(!original.0.is_empty());
+                                assert!(filtered.2 * 2 < original.2);
+                                exhaustive_calls += original.2;
+                                retained_calls += filtered.2;
+                            } else if mode == "absent" {
+                                assert!(original.1.is_none());
+                                assert_eq!(filtered.2, 0);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        eprintln!(
+            "partial-track independent clocks: {retained_calls}/{exhaustive_calls} full trace evaluations retained; eligible fits and offsets identical"
+        );
     }
 
     #[test]
