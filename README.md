@@ -1583,8 +1583,13 @@ Cached day stores are tried from the smallest covering box to the largest. A sto
 can be read and its stored box and time interval cover the requested slice of that UTC day. Loading also
 verifies the gzip checksum and complete footer and rejects undeclared decompressed data. An unreadable
 or incomplete cache is identified in the progress output, and other eligible caches are tried before
-downloading again or failing in `--offline` mode. Partial feeds retain their missing-feed warnings. A larger
-region on the same day downloads that day again if no usable cache covers it.
+downloading again or failing in `--offline` mode. Partial feeds retain their missing-feed warnings.
+If no single cache covers the request, compatible completed regional `.fdtrk` stores can supply it
+together, including offline without raw checkpoints or release listings. Their recorded rectangles must
+cover the entire request, and each store must cover its whole time interval with matching release tags,
+feed/jet policy and verified boundary support. Existing merge rules reconcile observations after geoid
+adjustment; unresolved overlapping legs of one aircraft cause an error. This reuse does not rewrite the
+source files. A request without sufficient compatible cached coverage still needs archive data.
 
 Cached day stores are scanned one leg at a time to summarize each aircraft across all requested days,
 then rewound on the same open files to retain every leg of aircraft that may intersect the requested

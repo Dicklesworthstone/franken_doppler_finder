@@ -19,6 +19,24 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+### Reuse completed regional day stores for wider searches
+
+- Combine compatible processed `.fdtrk` regions when no single cache covers the requested
+  area, including ordinary offline fetching without raw checkpoints or release metadata.
+- Require complete spatial coverage, a common whole-request time interval, matching
+  releases and aircraft policy, verified retained boundaries and usable geoid references.
+  Preserve single-cache precedence and source files; refuse residual overlapping models
+  of the same aircraft.
+- Add five synthetic archive/cache regressions covering adjacent and overlapping regions,
+  duplicate observations and geoid shifts, smaller time requests, spatial/time gaps,
+  incompatible or corrupt donors, single-cache precedence, and split regional visits
+  versus real flight boundaries.
+- These five tests remain unrun. A pinned native test build stopped in `rustls` with
+  compiler SIGKILL; a metadata-only check also stopped in `rustix` with compiler SIGKILL,
+  both before `fdop-data` source compilation. Changed-span formatting, whitespace checks
+  and independent source review passed; no native type-check, workspace, release-CLI,
+  reference or field-validation result is claimed for this feature.
+
 ### Retain corrected-height flight segments when their speed reports return
 
 - Corroborate retained corrected-height position triplets and available speed/heading

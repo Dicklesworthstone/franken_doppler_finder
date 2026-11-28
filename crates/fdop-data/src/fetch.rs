@@ -338,9 +338,13 @@ fn include_leg_bounds(bounds: &mut HashMap<String, AircraftBounds>, leg: &Flight
     }
 }
 
+enum CachedDaySource {
+    File { file: File, path: PathBuf },
+    Regions(Vec<CachedDay>),
+}
+
 struct CachedDay {
-    file: File,
-    path: PathBuf,
+    source: CachedDaySource,
     meta: StoreMeta,
     leg_count: usize,
     bounds: HashMap<String, AircraftBounds>,
@@ -357,8 +361,10 @@ impl CachedDay {
         }
         let file = store.save_open(path)?;
         Ok(Self {
-            file,
-            path: path.to_path_buf(),
+            source: CachedDaySource::File {
+                file,
+                path: path.to_path_buf(),
+            },
             leg_count: store.legs.len(),
             meta: store.meta,
             bounds,
@@ -374,31 +380,116 @@ impl CachedDay {
             include_leg_bounds(&mut bounds, &leg);
         })?;
         if let (Some(files), Some(errors)) = (
-            meta.stats["files"].as_u64(), meta.stats["parse_errors"].as_u64(),
+            meta.stats["files"].as_u64(),
+            meta.stats["parse_errors"].as_u64(),
         ) {
             crate::ingest::validate_trace_counts(files, errors)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
         }
         Ok(Self {
-            file,
-            path: path.to_path_buf(),
+            source: CachedDaySource::File {
+                file,
+                path: path.to_path_buf(),
+            },
             meta,
             leg_count,
             bounds,
         })
     }
 
-    fn load_selected(mut self, selected: &HashSet<String>) -> std::io::Result<TrackStore> {
+    /// Keep a union virtual: no new cache file can overstate the rectangular
+    /// coverage or hide the original regional altitude corrections and boundaries.
+    fn regions(stores: Vec<Self>, want: &IngestSpec, context: DayContext) -> Self {
+        let mut meta = stores[0].meta.clone();
+        meta.bbox = want.bbox;
+        meta.geoid_n_m = want.geoid_n_m;
+        meta.t_start = stores
+            .iter()
+            .map(|s| s.meta.t_start)
+            .fold(f64::NEG_INFINITY, f64::max);
+        meta.t_end = stores
+            .iter()
+            .map(|s| s.meta.t_end)
+            .fold(f64::INFINITY, f64::min);
+        meta.stats = serde_json::json!({
+            "midnight_context": context,
+            "include_jets": want.include_jets,
+            "parse_errors": 0,
+            "regional_cache_files": stores.iter().filter_map(|s| match &s.source {
+                CachedDaySource::File { path, .. } => Some(path.to_string_lossy()),
+                CachedDaySource::Regions(_) => None,
+            }).collect::<Vec<_>>(),
+        });
+        let mut bounds: HashMap<String, AircraftBounds> = HashMap::new();
+        for store in &stores {
+            for (id, b) in &store.bounds {
+                bounds.entry(id.clone()).or_default().extend(b);
+            }
+        }
+        Self {
+            leg_count: stores.iter().map(|s| s.leg_count).sum(),
+            source: CachedDaySource::Regions(stores),
+            meta,
+            bounds,
+        }
+    }
+
+    fn load_selected(self, selected: &HashSet<String>) -> std::io::Result<TrackStore> {
         let needed = self.bounds.keys().any(|id| selected.contains(id));
         drop(self.bounds);
         let mut legs = Vec::new();
-        if needed {
-            self.file.rewind()?;
-            TrackStore::read_legs(&mut self.file, &self.path, |leg| {
-                if selected.contains(&leg.icao) {
-                    legs.push(leg);
+        match self.source {
+            CachedDaySource::File { mut file, path } => {
+                if needed {
+                    file.rewind()?;
+                    TrackStore::read_legs(&mut file, &path, |leg| {
+                        if selected.contains(&leg.icao) {
+                            legs.push(leg);
+                        }
+                    })?;
                 }
-            })?;
+            }
+            CachedDaySource::Regions(stores) => {
+                let stores = stores
+                    .into_iter()
+                    .map(|store| {
+                        let mut store = store.load_selected(selected)?;
+                        adjust_geoid(&mut store, self.meta.geoid_n_m);
+                        Ok(store)
+                    })
+                    .collect::<std::io::Result<Vec<_>>>()?;
+                let mut merged = merge_stores(stores, DAY_JOIN_GAP_S);
+                // The day merger deliberately keeps separate legs from the same
+                // input store. A regional visit split around an excursion can
+                // therefore survive beside another region's continuous copy.
+                // Search treats separate models as independent aircraft: refuse
+                // any overlap the existing merger could not safely reconcile.
+                let mut ends = HashMap::new();
+                for leg in &merged.legs {
+                    if let Some(end) = ends.insert(leg.icao.as_str(), leg.t1())
+                        && leg.t0() <= end
+                    {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!(
+                                "regional cache union contains overlapping flight legs for aircraft {}; refusing ambiguous aircraft models",
+                                leg.icao,
+                            ),
+                        ));
+                    }
+                }
+                // The bounding rectangle of the input regions can contain uncovered
+                // space. Only the requested rectangle and common time interval were
+                // certified. Preserve per-part statistics and reconciled boundaries.
+                merged.meta.bbox = self.meta.bbox;
+                merged.meta.t_start = self.meta.t_start;
+                merged.meta.t_end = self.meta.t_end;
+                merged.meta.geoid_n_m = self.meta.geoid_n_m;
+                for (key, value) in self.meta.stats.as_object().unwrap() {
+                    merged.meta.stats[key] = value.clone();
+                }
+                return Ok(merged);
+            }
         }
         // Keep even empty stores and their original metadata: store indices, source
         // attribution, per-day statistics and altitude references must not change.
@@ -492,7 +583,114 @@ fn find_cached(
             )),
         }
     }
-    legacy
+    find_cached_regions(dir, feedset, want, label, opts, required_context).or(legacy)
+}
+
+/// Combine complete regional catalogues only when their actual ingest rectangles
+/// cover every requested position for the whole requested time interval. A shared
+/// release identity and current retained-boundary policy are required: filenames,
+/// overlapping bounding envelopes or a patchwork of different hours are not proof.
+fn find_cached_regions(
+    dir: &Path,
+    feedset: &str,
+    want: &IngestSpec,
+    label: &str,
+    opts: &FetchOptions,
+    required_context: Option<DayContext>,
+) -> Option<(PathBuf, CachedDay)> {
+    let day = fdop_types::time::parse_date(label).ok()?;
+    let context = required_context.unwrap_or_else(|| day_context(day));
+    if context.day_start != day_context(day).day_start
+        || !want.geoid_n_m.is_finite()
+        || want.geoid_n_m.abs() > 120.0
+        || !want.t_start.is_finite()
+        || !want.t_end.is_finite()
+        || want.t_start > want.t_end
+    {
+        return None;
+    }
+    let cache_feedset = cache_feedset(feedset, want.include_jets);
+    let mut candidates = Vec::new();
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let name = entry.file_name();
+        let Some((fs, bbox)) = parse_cache_name(&name.to_string_lossy()) else {
+            continue;
+        };
+        if fs == cache_feedset
+            && bbox.south <= want.bbox.north
+            && bbox.north >= want.bbox.south
+            && bbox.west <= want.bbox.east
+            && bbox.east >= want.bbox.west
+            && crate::raw_cache::covers_union(&[bbox], bbox)
+        {
+            candidates.push((bbox, entry.path()));
+        }
+    }
+    // Check the cheap filename envelope before decompressing any regional files.
+    if !crate::raw_cache::covers_union(
+        &candidates.iter().map(|(bbox, _)| *bbox).collect::<Vec<_>>(),
+        want.bbox,
+    ) {
+        return None;
+    }
+    candidates.sort_by(|a, b| {
+        b.0.area_km2()
+            .total_cmp(&a.0.area_km2())
+            .then_with(|| a.1.cmp(&b.1))
+    });
+    let mut groups: BTreeMap<Vec<String>, Vec<CachedDay>> = BTreeMap::new();
+    for (bbox, path) in candidates {
+        let store = match CachedDay::scan(&path) {
+            Ok(store) => store,
+            Err(error) => {
+                opts.say(&format!("[adsb] {label}: unreadable regional cache {} ({error}); checking other cached stores", path.display()));
+                continue;
+            }
+        };
+        let meta = &store.meta;
+        if meta.version != 1
+            || meta.bbox != bbox
+            || !meta.t_start.is_finite()
+            || meta.t_start > want.t_start
+            || !meta.t_end.is_finite()
+            || meta.t_end < want.t_end
+            || !meta.geoid_n_m.is_finite()
+            || meta.geoid_n_m.abs() > 120.0
+            || meta.stats["include_jets"].as_bool() != Some(want.include_jets)
+            || meta.stats["parse_errors"].as_u64() != Some(0)
+            || !DayContext::from_stats(&meta.stats).is_some_and(|c| c.includes(context))
+            || feedset_of_tags(&meta.sources).as_deref() != Some(feedset)
+            || meta.sources.len() != if feedset.contains("+mlatonly") { 2 } else { 1 }
+            || !meta.sources.iter().all(|tag| {
+                [Feed::Prod, Feed::Staging, Feed::Mlatonly]
+                    .into_iter()
+                    .any(|feed| {
+                        (0..4)
+                            .any(|n| *tag == crate::adsblol::tag_for(day.0, day.1, day.2, feed, n))
+                    })
+            })
+        {
+            continue;
+        }
+        let mut sources = meta.sources.clone();
+        sources.sort();
+        let group = groups.entry(sources).or_default();
+        group.push(store);
+        if crate::raw_cache::covers_union(
+            &group.iter().map(|s| s.meta.bbox).collect::<Vec<_>>(),
+            want.bbox,
+        ) {
+            opts.say(&format!(
+                "[adsb] {label}: combining {} complete regional {feedset} caches for the requested area",
+                group.len(),
+            ));
+            return Some((
+                dir.to_path_buf(),
+                CachedDay::regions(std::mem::take(group), want, context),
+            ));
+        }
+    }
+    None
 }
 
 fn cache_context_note(
@@ -6788,6 +6986,451 @@ mod tests {
                 "{error}"
             );
         }
+    }
+
+    fn regional_cache_spec(bbox: BBox) -> IngestSpec {
+        use crate::ingest::tests::T0;
+        IngestSpec {
+            bbox,
+            t_start: T0 - DAY_CACHE_PAD_S,
+            t_end: T0 + 86_400.0 + DAY_CACHE_PAD_S,
+            geoid_n_m: -30.0,
+            keep_unknown: true,
+            include_jets: false,
+        }
+    }
+
+    fn regional_cache_store(spec: &IngestSpec, feeds: &[Feed]) -> TrackStore {
+        use crate::ingest::tests::{T0, gz, tar_of};
+        let mut traces = Vec::new();
+        for (id, t0, lat, lon, step, n, typ) in [
+            ("000001", 44_300.0, 0.05, 0.04, 0.005, 5, "PC12"),
+            ("000002", 45_100.0, 0.15, 0.32, 0.005, 5, "C208"),
+            ("000003", 44_700.0, 0.10, 0.11, 0.025, 9, "PC12"),
+            ("000004", 45_300.0, 0.15, 0.32, 0.005, 5, "B738"),
+        ] {
+            let rows: Vec<_> = (0..n)
+                .map(|i| {
+                    serde_json::json!([
+                        t0 + i as f64 * 20.0,
+                        lat,
+                        lon + step * i as f64,
+                        3000,
+                        step * 111_320.0 / 20.0 / fdop_types::KT_TO_MPS,
+                        90,
+                        0,
+                        0,
+                        null,
+                        "adsb_icao",
+                        if i == 0 { None } else { Some(3100) },
+                        0,
+                    ])
+                })
+                .collect();
+            traces.push((
+                format!("trace_full_{id}.json"),
+                gz(&serde_json::json!({
+                    "icao": id, "t": typ, "timestamp": T0, "trace": rows,
+                })
+                .to_string()),
+            ));
+        }
+        let tar = tar_of(
+            &traces
+                .iter()
+                .map(|(name, bytes)| (name.as_str(), bytes.clone()))
+                .collect::<Vec<_>>(),
+        );
+        let context = day_context((2026, 9, 8));
+        let parts = feeds
+            .iter()
+            .map(|&feed| {
+                ingest_day_reader(tar.as_slice(), feed.label(), spec, &|_| {}, context).unwrap()
+            })
+            .collect();
+        build_day_store(
+            parts,
+            spec,
+            feeds.iter().map(|&feed| synthetic_tag(feed)).collect(),
+            context,
+        )
+    }
+
+    fn save_regional_cache(cache: &Path, store: &TrackStore, feedset: &str) -> PathBuf {
+        let (_, key) = bbox_key(&store.meta.bbox);
+        let path = day_dir(cache, (2026, 9, 8)).join(format!(
+            "{}_{key}.fdtrk",
+            cache_feedset(feedset, store.meta.stats["include_jets"] == true),
+        ));
+        store.save(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn regional_cache_union_recovers_adjacent_and_overlapping_offline_catalogues() {
+        use crate::ingest::tests::T0;
+        for (left_east, right_west) in [(0.2, 0.2), (0.3, 0.1)] {
+            for (include_jets, include_mlat) in [(false, false), (false, true), (true, true)] {
+                let cache = local_archive_fixture_dir("regional-union");
+                let feeds = if include_mlat {
+                    vec![Feed::Prod, Feed::Mlatonly]
+                } else {
+                    vec![Feed::Prod]
+                };
+                let feedset = feedset_name(Feed::Prod, include_mlat);
+                let left_spec = IngestSpec {
+                    include_jets,
+                    ..regional_cache_spec(BBox::new(0.0, 0.0, 0.2, left_east))
+                };
+                let right_spec = IngestSpec {
+                    geoid_n_m: -32.0,
+                    bbox: BBox::new(0.0, right_west, 0.2, 0.4),
+                    ..left_spec
+                };
+                let left = regional_cache_store(&left_spec, &feeds);
+                let right = regional_cache_store(&right_spec, &feeds);
+                // No report lands exactly on the adjacent 0.2-degree boundary.
+                // Ingest's retained neighbours still supply observed overlap;
+                // no UTC-seam exception may bridge an invented midday segment.
+                let crossing_left = left.legs.iter().find(|l| l.icao == "000003").unwrap();
+                let crossing_right = right.legs.iter().find(|l| l.icao == "000003").unwrap();
+                assert!(crossing_left.t1() > crossing_right.t0());
+                assert!(crossing_left.points.iter().all(|p| p.lon != 0.2));
+                let paths = [
+                    save_regional_cache(&cache, &left, &feedset),
+                    save_regional_cache(&cache, &right, &feedset),
+                ];
+                let before: Vec<_> = paths.iter().map(|p| std::fs::read(p).unwrap()).collect();
+                let want = IngestSpec {
+                    bbox: BBox::new(0.0, 0.0, 0.2, 0.4),
+                    t_start: T0 + 44_200.0,
+                    t_end: T0 + 45_400.0,
+                    geoid_n_m: -31.0,
+                    ..left_spec
+                };
+                let opts = FetchOptions {
+                    offline: true,
+                    include_mlat,
+                    ..Default::default()
+                };
+                let got = fetch_window(&want, &cache, &opts).unwrap();
+                assert_eq!(got.legs.len(), if include_jets { 4 } else { 3 });
+                assert_eq!(got.n_points(), if include_jets { 24 } else { 19 });
+                assert_eq!(got.meta.stats["cache_hits"], 1);
+                assert_eq!(got.meta.stats["notes"], serde_json::json!([]));
+                assert_eq!(
+                    got.meta.stats["day_stores"][0]["stats"]["regional_cache_files"]
+                        .as_array()
+                        .unwrap()
+                        .len(),
+                    2
+                );
+                let crossing = got.legs.iter().find(|l| l.icao == "000003").unwrap();
+                assert_eq!(
+                    crossing.points.len(),
+                    9,
+                    "overlap must not duplicate an aircraft's reports"
+                );
+                for (i, point) in crossing.points.iter().enumerate() {
+                    assert_eq!(point.t, T0 + 44_700.0 + i as f64 * 20.0);
+                    assert_eq!(point.lon, 0.11 + 0.025 * i as f64);
+                }
+                for point in got.legs.iter().flat_map(|l| &l.points) {
+                    assert!(
+                        (f64::from(point.alt_m) - (3100.0 * fdop_types::FT_TO_M + 31.0)).abs()
+                            < 0.001
+                    );
+                }
+                let narrow = IngestSpec {
+                    t_start: T0 + 44_700.0,
+                    t_end: T0 + 44_740.0,
+                    ..want
+                };
+                let short = fetch_window(&narrow, &cache, &opts).unwrap();
+                assert_eq!(short.legs.len(), 1);
+                assert!(short.n_points() < got.n_points());
+                assert!(!day_dir(&cache, (2026, 9, 8)).join("raw").exists());
+                assert!(!day_dir(&cache, (2026, 9, 8)).join("releases.json").exists());
+                for (path, original) in paths.iter().zip(before) {
+                    assert_eq!(
+                        std::fs::read(path).unwrap(),
+                        original,
+                        "virtual reuse must not rewrite donors"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn regional_cache_union_refuses_overlapping_visits_but_keeps_distinct_flights() {
+        use crate::ingest::tests::{T0, gz, tar_of};
+        for new_flight in [false, true] {
+            let cache = local_archive_fixture_dir("regional-visits");
+            let rows: Vec<_> = [
+                0.15, 0.17, 0.19, 0.21, 0.23, 0.25, 0.27, 0.29, 0.27, 0.25, 0.23, 0.21, 0.19, 0.17,
+                0.15,
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(i, lon)| {
+                serde_json::json!([
+                    43_200.0 + i as f64 * 20.0 + if new_flight && i >= 7 { 120.0 } else { 0.0 },
+                    0.10,
+                    lon,
+                    3000,
+                    0.02 * 111_320.0 / 20.0 / fdop_types::KT_TO_MPS,
+                    if i < 7 { 90 } else { 270 },
+                    if new_flight && i == 7 { 2 } else { 0 },
+                    0,
+                    null,
+                    "adsb_icao",
+                    3100,
+                    0,
+                ])
+            })
+            .collect();
+            let tar = tar_of(&[(
+                "trace_full_000005.json",
+                gz(&serde_json::json!({
+                    "icao": "000005", "t": "PC12", "timestamp": T0, "trace": rows,
+                })
+                .to_string()),
+            )]);
+            let context = day_context((2026, 9, 8));
+            let build = |bbox| {
+                let spec = regional_cache_spec(bbox);
+                let part =
+                    ingest_day_reader(tar.as_slice(), "prod", &spec, &|_| {}, context).unwrap();
+                build_day_store(vec![part], &spec, vec![synthetic_tag(Feed::Prod)], context)
+            };
+            let left = build(BBox::new(0.0, 0.0, 0.2, 0.2));
+            let right = build(BBox::new(0.0, 0.1, 0.2, 0.4));
+            assert_eq!(left.legs.len(), 2, "the first region retains two visits");
+            assert_eq!(right.legs.len(), if new_flight { 2 } else { 1 });
+            if !new_flight {
+                let unchecked = merge_stores(vec![left.clone(), right.clone()], DAY_JOIN_GAP_S);
+                assert_eq!(unchecked.legs.len(), 2);
+                assert!(unchecked.legs[1].t0() <= unchecked.legs[0].t1());
+            }
+            save_regional_cache(&cache, &left, "prod");
+            save_regional_cache(&cache, &right, "prod");
+            let want = IngestSpec {
+                t_start: T0 + 43_200.0,
+                t_end: T0 + 43_700.0,
+                ..regional_cache_spec(BBox::new(0.0, 0.0, 0.2, 0.4))
+            };
+            let result = fetch_window(
+                &want,
+                &cache,
+                &FetchOptions {
+                    include_mlat: false,
+                    offline: true,
+                    ..Default::default()
+                },
+            );
+            if new_flight {
+                let got = result.unwrap();
+                assert_eq!(got.legs.len(), 2);
+                assert_eq!(got.n_points(), 15);
+                assert!(got.legs[0].t1() < got.legs[1].t0());
+            } else {
+                let error = result.unwrap_err().to_string();
+                assert!(
+                    error.contains("regional cache union")
+                        && error.contains("overlapping flight legs for aircraft 000005"),
+                    "{error}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn regional_cache_union_requires_exact_space_and_whole_window_coverage() {
+        use crate::ingest::tests::T0;
+        for failure in ["longitude_gap", "latitude_gap", "start", "end"] {
+            let cache = local_archive_fixture_dir(failure);
+            let want = IngestSpec {
+                t_start: T0 + 44_200.0,
+                t_end: T0 + 45_400.0,
+                ..regional_cache_spec(BBox::new(0.0, 0.0, 0.2, 0.4))
+            };
+            let mut left = IngestSpec {
+                bbox: BBox::new(0.0, 0.0, 0.2, 0.2),
+                ..want
+            };
+            let mut right = IngestSpec {
+                bbox: BBox::new(0.0, 0.2, 0.2, 0.4),
+                ..want
+            };
+            match failure {
+                "longitude_gap" => right.bbox.west = 0.3,
+                "latitude_gap" => {
+                    left.bbox.north = 0.1;
+                    right.bbox.south = 0.1;
+                }
+                "start" => right.t_start += 1.0,
+                "end" => right.t_end -= 1.0,
+                _ => unreachable!(),
+            }
+            save_regional_cache(&cache, &regional_cache_store(&left, &[Feed::Prod]), "prod");
+            save_regional_cache(&cache, &regional_cache_store(&right, &[Feed::Prod]), "prod");
+            let opts = FetchOptions {
+                include_mlat: false,
+                offline: true,
+                ..Default::default()
+            };
+            let error = fetch_window(&want, &cache, &opts).unwrap_err().to_string();
+            assert!(
+                error.contains("2026-09-08 (offline, not cached)"),
+                "{failure}: {error}"
+            );
+            if failure == "start" || failure == "end" {
+                // A smaller request inside the common interval remains usable.
+                let covered = IngestSpec {
+                    t_start: T0 + 44_201.0,
+                    t_end: T0 + 45_399.0,
+                    ..want
+                };
+                assert_eq!(fetch_window(&covered, &cache, &opts).unwrap().legs.len(), 3);
+            }
+        }
+    }
+
+    #[test]
+    fn regional_cache_union_rejects_corrupt_or_incompatible_donors() {
+        use crate::ingest::tests::T0;
+        for failure in [
+            "corrupt",
+            "bbox",
+            "version",
+            "geoid",
+            "jet_policy",
+            "midnight_missing",
+            "midnight_day",
+            "midnight_version",
+            "source_day",
+            "source_feed",
+            "source_revision",
+            "parse_errors",
+        ] {
+            let cache = local_archive_fixture_dir(failure);
+            let want = IngestSpec {
+                t_start: T0 + 44_200.0,
+                t_end: T0 + 45_400.0,
+                ..regional_cache_spec(BBox::new(0.0, 0.0, 0.2, 0.4))
+            };
+            let left = regional_cache_store(
+                &IngestSpec {
+                    bbox: BBox::new(0.0, 0.0, 0.2, 0.2),
+                    ..want
+                },
+                &[Feed::Prod],
+            );
+            let mut right = regional_cache_store(
+                &IngestSpec {
+                    bbox: BBox::new(0.0, 0.2, 0.2, 0.4),
+                    ..want
+                },
+                &[Feed::Prod],
+            );
+            save_regional_cache(&cache, &left, "prod");
+            let (_, key) = bbox_key(&right.meta.bbox);
+            let path = day_dir(&cache, (2026, 9, 8)).join(format!("prod_{key}.fdtrk"));
+            match failure {
+                "bbox" => right.meta.bbox.west += 0.01,
+                "version" => right.meta.version += 1,
+                "geoid" => right.meta.geoid_n_m = 121.0,
+                "jet_policy" => right.meta.stats["include_jets"] = serde_json::json!(true),
+                "midnight_missing" => {
+                    right
+                        .meta
+                        .stats
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("midnight_context");
+                }
+                "midnight_day" => {
+                    right.meta.stats["midnight_context"]["day_start"] =
+                        serde_json::json!(T0 + 86_400.0)
+                }
+                "midnight_version" => {
+                    right.meta.stats["midnight_context"]["version"] = serde_json::json!(255)
+                }
+                "source_day" => {
+                    right.meta.sources[0] = crate::adsblol::tag_for(2026, 9, 9, Feed::Prod, 0)
+                }
+                "source_feed" => right.meta.sources[0] = synthetic_tag(Feed::Mlatonly),
+                "source_revision" => {
+                    right.meta.sources[0] = crate::adsblol::tag_for(2026, 9, 8, Feed::Prod, 1)
+                }
+                "parse_errors" => {
+                    right.meta.stats["files"] = serde_json::json!(1000);
+                    right.meta.stats["parse_errors"] = serde_json::json!(1);
+                }
+                "corrupt" => {}
+                _ => unreachable!(),
+            }
+            if failure == "corrupt" {
+                std::fs::write(&path, b"incomplete gzip archive").unwrap();
+            } else {
+                right.save(&path).unwrap();
+            }
+            let opts = FetchOptions {
+                include_mlat: false,
+                offline: true,
+                ..Default::default()
+            };
+            let error = fetch_window(&want, &cache, &opts).unwrap_err().to_string();
+            assert!(
+                error.contains("2026-09-08 (offline, not cached)"),
+                "{failure}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn regional_cache_union_keeps_single_covering_cache_precedence() {
+        use crate::ingest::tests::T0;
+        let cache = local_archive_fixture_dir("single-region-priority");
+        let want = IngestSpec {
+            t_start: T0 + 44_200.0,
+            t_end: T0 + 45_400.0,
+            ..regional_cache_spec(BBox::new(0.0, 0.0, 0.2, 0.4))
+        };
+        let full = regional_cache_store(&want, &[Feed::Prod]);
+        let full_path = save_regional_cache(&cache, &full, "prod");
+        for bbox in [BBox::new(0.0, 0.0, 0.2, 0.2), BBox::new(0.0, 0.2, 0.2, 0.4)] {
+            save_regional_cache(
+                &cache,
+                &regional_cache_store(&IngestSpec { bbox, ..want }, &[Feed::Prod]),
+                "prod",
+            );
+        }
+        let opts = FetchOptions {
+            include_mlat: false,
+            offline: true,
+            ..Default::default()
+        };
+        let (path, cached) = find_cached(
+            &day_dir(&cache, (2026, 9, 8)),
+            "prod",
+            &want,
+            "2026-09-08",
+            &opts,
+            None,
+        )
+        .unwrap();
+        assert_eq!(path, full_path);
+        assert!(matches!(cached.source, CachedDaySource::File { .. }));
+        let got = fetch_window(&want, &cache, &opts).unwrap();
+        let expected = merge_stores(vec![full], DAY_JOIN_GAP_S).into_filtered(
+            &want.bbox,
+            want.t_start,
+            want.t_end,
+        );
+        assert_same_legs(&got.legs, &expected.legs);
+        assert!(got.meta.stats["day_stores"][0]["stats"]["regional_cache_files"].is_null());
     }
 
     fn cached_subset_fixture() -> (IngestSpec, Vec<TrackStore>) {

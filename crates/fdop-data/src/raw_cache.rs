@@ -386,7 +386,7 @@ fn overlaps_bbox(a: BBox, b: BBox) -> bool {
 
 /// Sweep every latitude strip where the set of covering rectangles can change.
 /// Each strip must cover the complete longitude interval with no tolerance for gaps.
-fn covers_union(boxes: &[BBox], want: BBox) -> bool {
+pub(crate) fn covers_union(boxes: &[BBox], want: BBox) -> bool {
     if !covers_bbox(want, want) {
         return false;
     }
