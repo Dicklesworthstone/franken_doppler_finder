@@ -169,6 +169,7 @@ pub fn import_archives(
             ..*spec
         };
         if let Some((_, cached)) = find_cached(&dir, desired, &sp, &label, opts, Some(context))
+            && matches_day_releases(&cached.meta.sources, day, desired)
             && DayContext::from_stats(&cached.meta.stats)
                 .is_some_and(|coverage| coverage.includes(context))
         {
@@ -523,6 +524,26 @@ fn load_selected_stores(
         .collect()
 }
 
+/// Current day stores list one canonical release tag per ingested feed. Older or
+/// externally prepared stores may have only descriptive labels. Never promote a
+/// contradictory tag, duplicate revision, or mixed manifest to an unlabelled legacy hit.
+fn has_release_tags(sources: &[String]) -> bool {
+    sources.iter().any(|tag| tag.contains("-planes-readsb-"))
+}
+
+fn matches_day_releases(sources: &[String], day: (i64, u32, u32), feedset: &str) -> bool {
+    feedset.split('+').count() == sources.len()
+        && feedset.split('+').all(|word| {
+            let feed = match word {
+                "prod" => Feed::Prod,
+                "staging" => Feed::Staging,
+                "mlatonly" => Feed::Mlatonly,
+                _ => return false,
+            };
+            (0..4).any(|n| sources.contains(&crate::adsblol::tag_for(day.0, day.1, day.2, feed, n)))
+        })
+}
+
 /// Smallest readable cached day store for `feedset` covering the requested day slice.
 fn find_cached(
     dir: &Path,
@@ -532,6 +553,7 @@ fn find_cached(
     opts: &FetchOptions,
     required_context: Option<DayContext>,
 ) -> Option<(PathBuf, CachedDay)> {
+    let day = fdop_types::time::parse_date(label).ok()?;
     let rd = std::fs::read_dir(dir).ok()?;
     let mut candidates = Vec::new();
     let cache_feedset = cache_feedset(feedset, want.include_jets);
@@ -546,6 +568,8 @@ fn find_cached(
     }
     candidates.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     let mut legacy = None;
+    let mut unlabelled = None;
+    let mut unlabelled_legacy = None;
     for (_, p) in candidates {
         match CachedDay::scan(&p) {
             Ok(s)
@@ -553,25 +577,38 @@ fn find_cached(
                     && s.meta.t_start <= want.t_start
                     && s.meta.t_end >= want.t_end =>
             {
-                if want.include_jets
-                    && s.meta.stats.get("include_jets").and_then(|v| v.as_bool()) != Some(true)
+                let policy = s.meta.stats.get("include_jets");
+                if policy.is_some_and(|v| v.as_bool() != Some(want.include_jets))
+                    || (policy.is_none() && want.include_jets)
                 {
-                    opts.say(&format!("[adsb] {label}: cache {} lacks verified jet coverage; checking other cached stores", p.display()));
+                    opts.say(&format!("[adsb] {label}: cache {} lacks compatible jet coverage; checking other cached stores", p.display()));
+                    continue;
+                }
+                let identified = has_release_tags(&s.meta.sources);
+                if identified && !matches_day_releases(&s.meta.sources, day, feedset) {
+                    opts.say(&format!(
+                        "[adsb] {label}: release tags in {} disagree with its day or {feedset} feedset; checking other cached stores",
+                        p.display()
+                    ));
                     continue;
                 }
                 if required_context.is_some_and(|required|
                     !DayContext::from_stats(&s.meta.stats).is_some_and(|context| context.includes(required)))
                 {
                     if opts.offline {
-                        if legacy.is_none() {
-                            legacy = Some((p, s));
-                        }
+                        let fallback = if identified { &mut legacy } else { &mut unlabelled_legacy };
+                        fallback.get_or_insert((p, s));
                     } else {
                         opts.say(&format!("[adsb] {label}: cache {} lacks verified midnight coverage; rebuilding for this multi-day window", p.display()));
                     }
                     continue;
                 }
-                return Some((p, s));
+                if identified {
+                    return Some((p, s));
+                }
+                if unlabelled.is_none() {
+                    unlabelled = Some((p, s));
+                }
             }
             Ok(_) => opts.say(&format!(
                 "[adsb] {label}: cache {} does not cover the requested region and time window; checking other cached stores",
@@ -583,7 +620,10 @@ fn find_cached(
             )),
         }
     }
-    find_cached_regions(dir, feedset, want, label, opts, required_context).or(legacy)
+    find_cached_regions(dir, feedset, want, label, opts, required_context)
+        .or(legacy)
+        .or(unlabelled)
+        .or(unlabelled_legacy)
 }
 
 /// Combine complete regional catalogues only when their actual ingest rectangles
@@ -617,6 +657,8 @@ fn find_cached_regions(
             continue;
         };
         if fs == cache_feedset
+            // A single covering store has already been checked above.
+            && !covers(&bbox, &want.bbox)
             && bbox.south <= want.bbox.north
             && bbox.north >= want.bbox.south
             && bbox.west <= want.bbox.east
@@ -659,16 +701,7 @@ fn find_cached_regions(
             || meta.stats["include_jets"].as_bool() != Some(want.include_jets)
             || meta.stats["parse_errors"].as_u64() != Some(0)
             || !DayContext::from_stats(&meta.stats).is_some_and(|c| c.includes(context))
-            || feedset_of_tags(&meta.sources).as_deref() != Some(feedset)
-            || meta.sources.len() != if feedset.contains("+mlatonly") { 2 } else { 1 }
-            || !meta.sources.iter().all(|tag| {
-                [Feed::Prod, Feed::Staging, Feed::Mlatonly]
-                    .into_iter()
-                    .any(|feed| {
-                        (0..4)
-                            .any(|n| *tag == crate::adsblol::tag_for(day.0, day.1, day.2, feed, n))
-                    })
-            })
+            || !matches_day_releases(&meta.sources, day, feedset)
         {
             continue;
         }
@@ -1153,6 +1186,9 @@ fn fetch_window_with_sources(
     };
     let days = utc_days(spec.t_start, spec.t_end);
     let mut day_stores: Vec<Option<CachedDay>> = (0..days.len()).map(|_| None).collect();
+    // Preserve an open, checked legacy file as a last resort for its UTC day.
+    // Its filename cannot reserve a main feed or establish that MLAT is present.
+    let mut unverified: Vec<_> = (0..days.len()).map(|_| None).collect();
     let mut day_releases = vec![Vec::new(); days.len()];
     let mut prod_lookup_failures = vec![None; days.len()];
     let mut mlat_discovery_outages = vec![false; days.len()];
@@ -1177,7 +1213,9 @@ fn fetch_window_with_sources(
         let required_context = (days.len() > 1).then(|| day_context(day));
         let mut partial = None;
         if let Some((p, s)) = find_cached(&dir, feedset, &want, &label, opts, required_context) {
-            if cache_context_note(&label, &s, required_context).is_none() {
+            if cache_context_note(&label, &s, required_context).is_none()
+                && has_release_tags(&s.meta.sources)
+            {
                 opts.say(&format!(
                     "[adsb] {label}: cached {} ({} legs)",
                     p.display(),
@@ -1187,10 +1225,13 @@ fn fetch_window_with_sources(
                 cache_hits += 1;
                 continue;
             }
-            // Offline legacy stores can omit an aircraft whose two day fragments
-            // only cross the region after joining. Completed raw feeds may already
-            // contain the missing boundary support; keep this store as a fallback.
-            partial = Some((feedset, p, s));
+            // Completed raw feeds can establish a legacy store's source identity
+            // or supply missing midnight boundary support. Keep the store as a fallback.
+            if has_release_tags(&s.meta.sources) {
+                partial = Some((feedset, p, s));
+            } else {
+                unverified[i] = Some((feedset, p, s));
+            }
         }
         // a store built while a release was missing: use it when nothing better exists
         let mut discovery_error = None;
@@ -1244,8 +1285,11 @@ fn fetch_window_with_sources(
                     }))
                 && let Some((p, s)) = find_cached(&dir, fs, &want, &label, opts, required_context)
             {
-                partial = Some((*fs, p, s));
-                break;
+                if has_release_tags(&s.meta.sources) {
+                    partial = Some((*fs, p, s));
+                    break;
+                }
+                unverified[i].get_or_insert((*fs, p, s));
             }
         }
         let local_recovery = opts.offline || discovery_error.is_some();
@@ -1268,7 +1312,7 @@ fn fetch_window_with_sources(
         } else {
             None
         };
-        if (local_recovery || mlat_discovery_failed)
+        if (local_recovery || mlat_discovery_failed || (unverified[i].is_some() && available.is_none()))
             && (partial.is_none() || upgrade_main.is_some() || context_recovery)
         {
             // A completed raw pair can upgrade a main-only processed fallback after
@@ -1285,9 +1329,9 @@ fn fetch_window_with_sources(
             } else {
                 match discover(None, day.0, day.1, day.2, &dir, true, opts.include_mlat) {
                     Ok(found) => found.releases,
-                    Err(error) if partial.is_some() => {
+                    Err(error) if partial.is_some() || unverified[i].is_some() => {
                         let note = format!(
-                            "{label}: cached release metadata unreadable ({error}); using the processed main-feed catalogue"
+                            "{label}: cached release metadata unreadable ({error}); checking completed raw feeds before using the processed catalogue"
                         );
                         opts.say(&format!("[adsb] WARNING {note}"));
                         notes.push(note);
@@ -1359,13 +1403,20 @@ fn fetch_window_with_sources(
                 continue;
             }
         }
+        if available.is_none() && partial.is_none() {
+            partial = unverified[i].take();
+        }
         if let Some((fs, path, store)) = partial {
+            let identified = has_release_tags(&store.meta.sources);
+            let source = if identified { fs } else { "unverified legacy feeds" };
             opts.say(&format!(
-                "[adsb] {label}: cached {} ({} legs; {fs} only)",
+                "[adsb] {label}: cached {} ({} legs; {source})",
                 path.display(),
                 store.leg_count
             ));
-            notes.extend(feedset_gaps(&label, fs, opts.include_mlat));
+            if identified {
+                notes.extend(feedset_gaps(&label, fs, opts.include_mlat));
+            }
             notes.extend(cache_context_note(&label, &store, required_context));
             day_stores[i] = Some(store);
             cache_hits += 1;
@@ -1597,6 +1648,10 @@ fn fetch_window_with_sources(
                 else {
                     continue;
                 };
+                if !has_release_tags(&store.meta.sources) {
+                    unverified[di].get_or_insert((fs, path, store));
+                    continue;
+                }
                 let note = format!(
                     "{label}: archive fetch failed; using the cached {fs} main-feed catalogue {}; rerun online to retry the failed upgrade: {errors}",
                     path.display()
@@ -1770,12 +1825,43 @@ fn fetch_window_with_sources(
         }
     }
 
+    // A final archive or staging failure can leave only an old, unattributed
+    // catalogue. Preserve the failure reason and expose its provenance warning
+    // in the result. A failed cache publication remains fatal.
+    if failed.caches.is_empty() {
+        for (di, fallback) in unverified.into_iter().enumerate() {
+            let Some((_, path, store)) = fallback else { continue };
+            if day_stores[di].is_some() || !failed.feeds.iter().any(|(i, _)| *i == di) {
+                continue;
+            }
+            let day = days[di];
+            let label = format!("{:04}-{:02}-{:02}", day.0, day.1, day.2);
+            for (_, error) in failed.feeds.iter().filter(|(i, _)| *i == di) {
+                notes.push(format!(
+                    "{label}: archive fetch failed; using unverified legacy cache {}: {error}",
+                    path.display()
+                ));
+            }
+            day_stores[di] = Some(store);
+            cache_hits += 1;
+            failed.feeds.retain(|(i, _)| *i != di);
+        }
+    }
+
     failed.report(opts, &mut notes)?;
 
     // ---- combine ----
     for (day, store) in days.iter().zip(&day_stores) {
-        if let Some(store) = store
-            && let Some(errors) = store.meta.stats["parse_errors"].as_u64().filter(|n| *n > 0)
+        let Some(store) = store else { continue };
+        if !has_release_tags(&store.meta.sources) {
+            let note = format!(
+                "{:04}-{:02}-{:02}: legacy day cache has no release tags; its source day and feed coverage could not be verified",
+                day.0, day.1, day.2
+            );
+            opts.say(&format!("[adsb] WARNING {note}"));
+            notes.push(note);
+        }
+        if let Some(errors) = store.meta.stats["parse_errors"].as_u64().filter(|n| *n > 0)
         {
             let note = format!(
                 "{:04}-{:02}-{:02}: {errors} ADS-B trace members could not be parsed; aircraft from those traces may be missing",
@@ -2034,7 +2120,7 @@ mod tests {
         build_store(
             vec![synthetic_part(sp, "prod")],
             sp,
-            vec!["synthetic".into()],
+            vec![synthetic_tag(Feed::Prod)],
         )
     }
 
@@ -2211,7 +2297,7 @@ mod tests {
         let archive = tar_of(&[("trace_full_a1b2c3.json", gz(&pc12_json()))]);
         let part =
             ingest_day_reader(archive.as_slice(), "prod", &large_spec, &|_| {}, context).unwrap();
-        let marked = build_day_store(vec![part], &large_spec, vec!["synthetic".into()], context);
+        let marked = build_day_store(vec![part], &large_spec, vec![synthetic_tag(Feed::Prod)], context);
         let marked_path = dir.join(format!("prod_{large_key}.fdtrk"));
         marked.save(&marked_path).unwrap();
         for opts in [&online, &offline] {
@@ -6878,7 +6964,11 @@ mod tests {
             };
             let (_, large_key) = bbox_key(&larger.bbox);
             let good_path = day.join(format!("{good_feed}_{large_key}.fdtrk"));
-            synthetic_store(&larger).save(&good_path).unwrap();
+            let mut good = synthetic_store(&larger);
+            if good_feed == "staging+mlatonly" {
+                good.meta.sources = vec![synthetic_tag(Feed::Staging), synthetic_tag(Feed::Mlatonly)];
+            }
+            good.save(&good_path).unwrap();
             let messages = Arc::new(Mutex::new(Vec::<String>::new()));
             let captured = messages.clone();
             let opts = FetchOptions {
@@ -7390,6 +7480,113 @@ mod tests {
     }
 
     #[test]
+    fn single_cache_checks_release_day_feed_and_policy_before_accepting_a_hit() {
+        use crate::ingest::tests::T0;
+        let want = IngestSpec {
+            t_start: T0 + 44_200.0,
+            t_end: T0 + 45_400.0,
+            ..regional_cache_spec(BBox::new(0.0, 0.0, 0.2, 0.4))
+        };
+        let cache = local_archive_fixture_dir("single-cache-release-identity");
+        let options = FetchOptions { offline: true, ..Default::default() };
+        let mut store = regional_cache_store(&want, &[Feed::Prod]);
+        let day = (2026, 9, 8);
+        let dir = day_dir(&cache, day);
+        for tags in [
+            vec![synthetic_tag(Feed::Prod)],
+            vec![synthetic_tag(Feed::Staging), synthetic_tag(Feed::Mlatonly)],
+            vec![crate::adsblol::tag_for(2026, 9, 7, Feed::Prod, 0), synthetic_tag(Feed::Mlatonly)],
+            vec![synthetic_tag(Feed::Prod), crate::adsblol::tag_for(2026, 9, 8, Feed::Prod, 1)],
+            vec![synthetic_tag(Feed::Prod), "descriptive source".into()],
+        ] {
+            store.meta.sources = tags;
+            save_regional_cache(&cache, &store, "prod+mlatonly");
+            assert!(fetch_window(&want, &cache, &options).is_err(), "{:?}", store.meta.sources);
+        }
+
+        // A misplaced combined feed or expanded jet store is not a main-only catalogue.
+        store.meta.sources = vec![synthetic_tag(Feed::Prod), synthetic_tag(Feed::Mlatonly)];
+        let main_path = save_regional_cache(&cache, &store, "prod");
+        assert!(find_cached(&dir, "prod", &want, "2026-09-08", &options, None).is_none());
+        store.meta.sources = vec![synthetic_tag(Feed::Prod)];
+        store.meta.stats["include_jets"] = serde_json::json!(true);
+        store.save(&main_path).unwrap();
+        assert!(find_cached(&dir, "prod", &want, "2026-09-08", &options, None).is_none());
+
+        // A genuine main-only fallback still returns tracks with the MLAT limitation.
+        store.meta.stats["include_jets"] = serde_json::json!(false);
+        save_regional_cache(&cache, &store, "prod");
+        let got = fetch_window(&want, &cache, &options).unwrap();
+        assert_eq!(got.meta.sources, [synthetic_tag(Feed::Prod)]);
+        assert!(got.meta.stats["notes"].as_array().unwrap().iter().any(|note|
+            note.as_str().is_some_and(|text| text.contains(NO_MLATONLY))));
+
+        // A labelled legacy copy can still be read. Its external name does not
+        // establish release coverage, and a larger certified cache takes priority.
+        store.meta.sources = vec!["legacy external import".into()];
+        save_regional_cache(&cache, &store, "prod+mlatonly");
+        let main_only = fetch_window(&want, &cache, &options).unwrap();
+        assert_eq!(main_only.meta.sources, [synthetic_tag(Feed::Prod)]);
+        assert!(main_only.meta.stats["notes"].as_array().unwrap().iter().any(|note|
+            note.as_str().is_some_and(|text| text.contains(NO_MLATONLY))));
+        let legacy_cache = local_archive_fixture_dir("unverified-only");
+        save_regional_cache(&legacy_cache, &store, "prod+mlatonly");
+        let got = fetch_window(&want, &legacy_cache, &options).unwrap();
+        assert!(got.meta.stats["notes"].as_array().unwrap().iter().any(|note|
+            note.as_str().is_some_and(|text| text.contains("source day and feed coverage could not be verified"))));
+        let wider = IngestSpec { bbox: BBox::new(-0.1, -0.1, 0.3, 0.5), ..want };
+        let verified = regional_cache_store(&wider, &[Feed::Prod, Feed::Mlatonly]);
+        save_regional_cache(&cache, &verified, "prod+mlatonly");
+        let got = fetch_window(&want, &cache, &options).unwrap();
+        assert_eq!(got.meta.sources, verified.meta.sources);
+        assert!(got.meta.stats["notes"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn unverified_combined_label_cannot_block_raw_or_live_main_feeds() {
+        for mode in ["offline raw", "online archive", "online failure"] {
+            let f = offline_raw_fixture(Feed::Prod, false);
+            let want = IngestSpec { keep_unknown: true, ..f.want };
+            let mut legacy = synthetic_store(&f.spec);
+            legacy.meta.sources = vec!["legacy external import".into()];
+            save_regional_cache(&f.cache, &legacy, "prod+mlatonly");
+            let result = if mode == "offline raw" {
+                f.checkpoint(0);
+                fetch_window(
+                    &want, &f.cache, &FetchOptions { offline: true, ..Default::default() },
+                )
+            } else {
+                fetch_window_with_sources(
+                    &want, &f.cache, &FetchOptions::default(),
+                    |_, _, _, _, _, _, _| Ok(crate::adsblol::ReleaseDiscovery {
+                        releases: vec![f.releases[0].clone()], prod_error: None, mlat_error: None,
+                    }),
+                    |rel, spec, context, progress| {
+                        assert_eq!(rel.tag, f.releases[0].tag);
+                        if mode == "online failure" {
+                            return Err(DataError("synthetic archive unavailable".into()));
+                        }
+                        ingest_day_reader(f.archives[0].as_slice(), rel.feed.label(), spec, progress, context)
+                    },
+                    |_, _, _, _, _| Ok(None),
+                )
+            }.unwrap();
+            assert!(result.n_points() > 0);
+            let notes = result.meta.stats["notes"].as_array().unwrap();
+            if mode == "online failure" {
+                assert_eq!(result.meta.sources, legacy.meta.sources);
+                assert!(notes.iter().any(|n| n.as_str().unwrap().contains("synthetic archive unavailable")));
+                assert!(notes.iter().any(|n| n.as_str().unwrap().contains("source day and feed coverage could not be verified")));
+            } else {
+                assert_eq!(result.meta.sources, [synthetic_tag(Feed::Prod)], "{mode}");
+                assert_eq!(result.meta.stats["cache_hits"], 0, "{mode}");
+                assert!(notes.iter().any(|n| n.as_str().unwrap().contains(NO_MLATONLY)), "{mode}");
+                assert!(notes.iter().all(|n| !n.as_str().unwrap().contains("unverified")), "{mode}");
+            }
+        }
+    }
+
+    #[test]
     fn regional_cache_union_keeps_single_covering_cache_precedence() {
         use crate::ingest::tests::T0;
         let cache = local_archive_fixture_dir("single-region-priority");
@@ -7550,7 +7747,11 @@ mod tests {
                     t_start: day - 3600.0,
                     t_end: day + 86_400.0 + 3600.0,
                     geoid_n_m: if i == 0 { -32.0 } else { -20.0 },
-                    sources: vec![format!("synthetic-day-{i}")],
+                    sources: if i == 0 {
+                        vec![synthetic_tag(Feed::Prod), synthetic_tag(Feed::Mlatonly)]
+                    } else {
+                        vec![crate::adsblol::tag_for(2026, 9, 9, Feed::Prod, 0)]
+                    },
                     stats: serde_json::json!({"fixture_day": i, "legs": legs.len()}),
                     created_unix: day,
                 },

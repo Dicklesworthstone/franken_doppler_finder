@@ -19,6 +19,8 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+- Validate processed-cache release identity before selecting a day or combining regional files. Prefer verified raw, processed or online data over filename-only coverage and report legacy fallback.
+
 ### Check other supported positions before reporting a resolved trace radius
 
 The trace assessment compares retained candidates explaining the same events with the same flights.

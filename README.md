@@ -1386,6 +1386,12 @@ Expanded jet-inclusive stores append `+jets` to the feedset, for example
 store cannot restore jets discarded during its ingestion. This coverage requirement
 also applies to offline legacy caches and to partial-feed fallback.
 
+Processed catalogues with release tags must identify the requested UTC day and feed set, including
+recognized archive revisions. A conflicting tag disqualifies a catalogue even when its filename
+claims full coverage. Verified processed or raw data and available online releases take precedence
+over older catalogues that cannot establish their source. When only a usable legacy catalogue is
+available, the fetch reports that its feed provenance could not be verified.
+
 Availability checks look up only the main feed (prod, or validated staging when prod is
 absent or its release lookup fails).
 Fetches with MLAT disabled also skip its release lookup. With MLAT enabled, an optional
