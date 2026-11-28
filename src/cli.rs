@@ -958,8 +958,8 @@ fn run_all_audio(d: DetectCli, mut stdout: impl std::io::Write) -> Result<i32, S
         }
         for subtitle in subtitle_tracks {
             let finding = match subtitle.status {
-                audio::SubtitleStatus::CoordinatesDetected => "labelled GPS coordinates detected",
-                audio::SubtitleStatus::NoRecognizedCoordinates => "no recognized labelled GPS coordinates",
+                audio::SubtitleStatus::CoordinatesDetected => "GPS coordinates detected",
+                audio::SubtitleStatus::NoRecognizedCoordinates => "no recognized GPS coordinates",
                 audio::SubtitleStatus::Uninspected => "subtitle content could not be fully checked; review required",
             };
             writeln!(stdout, "subtitle stream {} ({}): {finding}", subtitle.stream_index, subtitle.codec)

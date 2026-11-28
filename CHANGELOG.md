@@ -19,6 +19,9 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+- Recognize camera GPS tuples and NMEA positions in subtitle tracks during the
+  publication audit. A position with an unverified fix or checksum requires review.
+
 - Clean HEVC decoder-configuration SEI during `mute --strip-video-sei`, including
   metadata retained by FFmpeg's packet filter. Check the staged header and packets
   before publication. The HEVC export regression compares decoded pictures and packet
