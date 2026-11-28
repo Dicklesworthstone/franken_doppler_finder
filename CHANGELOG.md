@@ -19,6 +19,21 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+### Retain corrected-height flight segments when their speed reports return
+
+- Corroborate retained corrected-height position triplets and available speed/heading
+  reports before using the preferred segment's already supported motion envelope.
+  One accurate returned report no longer removes the separate approach and departure.
+- Reuse the builder's finite-position, sort and duplicate rules for support lookup.
+  Preserve preferred models, isolated corrected models, physical gap/vertical limits,
+  and refusal for contradictory, stale or invalid retained reports.
+- The native baseline regression fails with one model instead of three. The fixed source
+  passes eleven corrected-height tests, including physical 215/245/270 m/s passes,
+  local/Unix clocks, report positions and analytic arrival/frequency checks. These use
+  the actual track/physics modules and `fdop-types`; full-core/workspace, release-CLI
+  selftest and reference/field replays remain unrun. Core Cargo compilation was killed
+  in the `nalgebra` dependency before reaching project code.
+
 ### Complete strict recording-clock validation before archive selection
 
 - Reject missing clocks and nondecimal clock fields instead of silently treating them as

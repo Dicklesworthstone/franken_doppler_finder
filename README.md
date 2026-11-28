@@ -1992,7 +1992,10 @@ Design notes:
   subsonic motion envelope for this reachability test. A preferred model with reported speeds
   must corroborate every consecutive position triplet and every available horizontal report;
   an accurate report cannot erase otherwise supported coverage. Rejected positions cannot set
-  that limit. Contradictory, stale or invalid telemetry, unidentified support and reported speeds
+  that limit. Accurate telemetry returning on a corrected-height segment also keeps this
+  recovery available, after all of that segment's retained triplets and reports agree.
+  Its reports cannot enlarge the preferred model's motion envelope. Contradictory, stale
+  or invalid telemetry, unidentified support and reported speeds
   on a two-point model retain the previous envelope. Preferred samples, velocities, order and
   keys stay intact; added parts use deterministic `#correctedN` suffixes.
   No spline crosses these gaps, and raw pressure altitudes cannot enter this recovery.
@@ -2747,6 +2750,15 @@ two-point support, invalid speeds and unreachable segments. No threshold, interp
 confidence rule or corrected-source eligibility changes. These are synthetic native track
 results; the shared production-module selftest above also passes. Release-CLI selftest and
 reference/field validation have not been rerun for this change.
+
+The follow-up `accurate_corrected_speed_preserves_supported_flight_segments` exercises
+accurate telemetry returning on either corrected-height flank. It fails on its parent
+with one model instead of three, then passes at 215/245/270 m/s, local and Unix clocks,
+and the first, middle and last report positions. The new retained-report/order controls
+and nine existing corrected-height tests also pass. These eleven tests compile the actual
+track and physics modules against the actual `fdop-types` library with the pinned compiler;
+they do not constitute a full-core, workspace or release-CLI selftest run. No reference or
+field replay is claimed for the follow-up.
 
 ### Keep aircraft evidence when a recording contains digital silence
 

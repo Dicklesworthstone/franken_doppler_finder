@@ -1132,10 +1132,22 @@ fn corrected_recovery_speed_limit(
     bp: &BuildParams,
 ) -> f64 {
     let reported = reported_speed_limit(pts);
-    let mut limit = reported;
-    for model in preferred {
-        // The builder supplies its sorted, bridge-filtered points. Each model time
-        // names exactly one of them; no chord crosses into a rejected report.
+    retained_position_speed_limit(pts, preferred, bp)
+        .map_or(reported, |inferred| reported.max(inferred))
+}
+
+/// Check motion only at samples retained by the supplied models. Input points use
+/// the builder's finite-position, ordering and duplicate rules. Accurate telemetry
+/// can corroborate missing speeds, but contradictory or stale retained reports cannot.
+fn retained_position_speed_limit(
+    pts: &[fdop_types::store::TrackPoint],
+    models: &[TrackModel],
+    bp: &BuildParams,
+) -> Option<f64> {
+    let mut limit = 0.0_f64;
+    for model in models {
+        // Each model time names exactly one prepared point; no chord crosses
+        // into a rejected position or borrows a discarded duplicate's telemetry.
         let support: Vec<_> = model
             .t
             .iter()
@@ -1147,13 +1159,13 @@ fn corrected_recovery_speed_limit(
             .collect();
         if support.len() != model.t.len() {
             // Unknown retained samples cannot establish missing-speed eligibility.
-            return reported;
+            return None;
         }
         let has_report = support.iter().any(|p| !p.gs_mps.is_nan());
         if support.len() < 3 {
             // A finite report without two independent chords retains the old guard.
             if has_report {
-                return reported;
+                return None;
             }
             continue;
         }
@@ -1176,13 +1188,13 @@ fn corrected_recovery_speed_limit(
         {
             // One accurate report must not erase already supported coverage, but
             // neither it nor an unverified neighbouring report can widen the bridge.
-            return reported;
+            return None;
         }
         if let Some(inferred) = position_speed_limit(&support, &xy, bp) {
             limit = limit.max(inferred);
         }
     }
-    limit
+    Some(limit)
 }
 
 /// Separate models may describe the same aircraft only if their endpoints remain reachable
@@ -1215,11 +1227,8 @@ fn normalize_negative_groundspeeds(points: &mut [fdop_types::store::TrackPoint])
     }
 }
 
-/// Build track models from one stored leg (possibly several, split at gaps). Corrected-height
-/// recovery keeps preferred models intact and restores only separately supported, reachable parts.
-pub fn build(leg: &FlightLeg, bp: &BuildParams) -> Vec<TrackModel> {
-    let mut pts: Vec<_> = leg
-        .points
+fn prepared_points(points: &[fdop_types::store::TrackPoint]) -> Vec<fdop_types::store::TrackPoint> {
+    let mut pts: Vec<_> = points
         .iter()
         .filter(|p| {
             p.t.is_finite() && p.lat.is_finite() && p.lon.is_finite() && p.alt_m.is_finite()
@@ -1229,6 +1238,13 @@ pub fn build(leg: &FlightLeg, bp: &BuildParams) -> Vec<TrackModel> {
     normalize_negative_groundspeeds(&mut pts);
     pts.sort_by(|a, b| a.t.total_cmp(&b.t));
     pts.dedup_by(|b, a| (b.t - a.t).abs() < 1e-3);
+    pts
+}
+
+/// Build track models from one stored leg (possibly several, split at gaps). Corrected-height
+/// recovery keeps preferred models intact and restores only separately supported, reachable parts.
+pub fn build(leg: &FlightLeg, bp: &BuildParams) -> Vec<TrackModel> {
+    let mut pts = prepared_points(&leg.points);
     let original_len = pts.len();
     drop_bracketed_non_gnss(&mut pts, bp.gnss_bridge_s);
     let bridge_dropped = pts.len() < original_len;
@@ -1348,7 +1364,13 @@ pub fn build(leg: &FlightLeg, bp: &BuildParams) -> Vec<TrackModel> {
                 // Preserve the established all-preferred-failed fallback, including its keys.
                 out = recovered;
             } else {
-                let speed_limit = if corrected.points.iter().all(|p| p.gs_mps.is_nan()) {
+                let speed_limit = if corrected.points.iter().all(|p| p.gs_mps.is_nan()) || {
+                    // A returning corrected-source report must not disable an already
+                    // supported preferred speed. Validate only its retained positions;
+                    // never use this report to enlarge the preferred motion envelope.
+                    let support = prepared_points(&corrected.points);
+                    retained_position_speed_limit(&support, &recovered, bp).is_some()
+                } {
                     corrected_recovery_speed_limit(&pts, &out, bp)
                 } else {
                     reported_speed_limit(&pts)
@@ -7395,6 +7417,173 @@ mod tests {
                 let observer = enu.to_ecef([0.5 * speed * (span.0 + span.1), 1500.0, 0.0]);
                 let rms = doppler_rms_hz(actual, observer, span, state);
                 assert!(rms < 1e-4, "{speed} m/s recovered Doppler RMS {rms} Hz");
+            }
+        }
+    }
+
+    #[test]
+    fn accurate_corrected_speed_preserves_supported_flight_segments() {
+        let bp = BuildParams::default();
+        for speed in [215.0, 245.0, 270.0] {
+            for epoch in [0.0, 1_700_000_000.0] {
+                let (mut missing, enu) = partial_gnss_missing_speed_leg(speed);
+                for p in &mut missing.points {
+                    p.t += epoch;
+                }
+                let expected = build(&missing, &bp);
+                assert_eq!(expected.len(), 3);
+                for flank in [1, 2] {
+                    let supported = &expected[flank];
+                    for report_index in [0, supported.t.len() / 2, supported.t.len() - 1] {
+                        let reported_at = supported.t[report_index];
+                        let mut reported = missing.clone();
+                        let p = reported
+                            .points
+                            .iter_mut()
+                            .find(|p| p.t == reported_at)
+                            .unwrap();
+                        let local = Enu::new(p.lat, p.lon, 0.0)
+                            .vec_from_ecef(enu.vec_to_ecef([speed, 0.0, 0.0]));
+                        p.gs_mps = local[0].hypot(local[1]) as f32;
+                        let mut corrected = reported.clone();
+                        corrected
+                            .points
+                            .retain(|p| p.alt_src == alt_src::BARO_CORRECTED);
+                        let isolated = build(&corrected, &NO_BRIDGE);
+                        assert_eq!(isolated.len(), 2);
+                        assert!(isolated[flank - 1].reported_vel_frac > 0.0);
+
+                        let actual = build(&reported, &bp);
+                        assert_eq!(
+                            actual.len(),
+                            3,
+                            "accurate corrected speed erased physical coverage: speed={speed}, epoch={epoch}, flank={flank}, report_index={report_index}"
+                        );
+                        assert_same_gap_model(&actual[0], &expected[0]);
+                        for (k, (actual, isolated)) in actual[1..].iter().zip(&isolated).enumerate()
+                        {
+                            let mut isolated = isolated.clone();
+                            isolated.key = format!("{}#corrected{k}", reported.key);
+                            assert_same_gap_model(actual, &isolated);
+                            // Received sound follows the independently known straight path,
+                            // including when the returned speed is at a model endpoint.
+                            let centre = 0.5 * (actual.t0() + actual.t1()) - epoch - 1000.0;
+                            let observer = enu.to_ecef([speed * centre, 1500.0, 0.0]);
+                            let velocity = enu.vec_to_ecef([speed, 0.0, 0.0]);
+                            for fraction in [0.2, 0.5, 0.8] {
+                                let te = actual.t0() + fraction * (actual.t1() - actual.t0());
+                                let q = te - epoch - 1000.0;
+                                let position = enu.to_ecef([speed * q, 0.0, 1200.0]);
+                                let rv = sub(position, observer);
+                                let range = norm(rv);
+                                let ratio = 1.0 / (1.0 + dot(rv, velocity) / (C_MPS * range));
+                                let (actual_te, _, actual_ratio) = actual
+                                    .solve_emission_p(
+                                        te + range / C_MPS,
+                                        observer,
+                                        &Prop::still(C_MPS),
+                                        None,
+                                    )
+                                    .expect("a restored flank predicts its received sound");
+                                assert!((actual_te - te).abs() < 1e-3);
+                                assert!((F0_HZ * (actual_ratio - ratio)).abs() < 1e-4);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn corrected_speed_recovery_checks_retained_reports_and_source_order() {
+        let bp = BuildParams::default();
+        let speed = 245.0;
+        for epoch in [0.0, 1_700_000_000.0] {
+            let (mut missing, enu) = partial_gnss_missing_speed_leg(speed);
+            for p in &mut missing.points {
+                p.t += epoch;
+            }
+            let expected = build(&missing, &bp);
+            assert_eq!(expected.len(), 3);
+            for flank in [1, 2] {
+                let model = &expected[flank];
+                let reported_at = model.t[model.t.len() / 2];
+                let mut reported = missing.clone();
+                let p = reported
+                    .points
+                    .iter_mut()
+                    .find(|p| p.t == reported_at)
+                    .unwrap();
+                let local =
+                    Enu::new(p.lat, p.lon, 0.0).vec_from_ecef(enu.vec_to_ecef([speed, 0.0, 0.0]));
+                p.gs_mps = local[0].hypot(local[1]) as f32;
+                let accurate = *p;
+
+                // Keep each contradicted report's position in the isolated model:
+                // neighbouring accurate telemetry supplies the ordinary chain envelope.
+                // A point that cleaning discards cannot govern retained-model recovery.
+                let mut corroborated = reported.clone();
+                for p in &mut corroborated.points {
+                    if p.alt_src == alt_src::BARO_CORRECTED {
+                        let local = Enu::new(p.lat, p.lon, 0.0)
+                            .vec_from_ecef(enu.vec_to_ecef([speed, 0.0, 0.0]));
+                        p.gs_mps = local[0].hypot(local[1]) as f32;
+                    }
+                }
+                for failure in [
+                    "zero",
+                    "speed",
+                    "infinity",
+                    "heading",
+                    "stale",
+                    "invalid heading",
+                ] {
+                    let mut contradicted = corroborated.clone();
+                    let p = contradicted
+                        .points
+                        .iter_mut()
+                        .find(|p| p.t == reported_at)
+                        .unwrap();
+                    match failure {
+                        "zero" => p.gs_mps = 0.0,
+                        "speed" => p.gs_mps -= 60.0,
+                        "infinity" => p.gs_mps = f32::INFINITY,
+                        "heading" => p.track_deg = (p.track_deg + 90.0) % 360.0,
+                        "stale" => p.flags |= pt_flags::STALE,
+                        _ => p.track_deg += 360.0,
+                    }
+                    let mut corrected = contradicted.clone();
+                    corrected
+                        .points
+                        .retain(|p| p.alt_src == alt_src::BARO_CORRECTED);
+                    let isolated = build(&corrected, &NO_BRIDGE);
+                    assert_eq!(isolated.len(), 2);
+                    assert!(isolated[flank - 1].t.contains(&reported_at));
+                    let actual = build(&contradicted, &bp);
+                    assert_eq!(
+                        actual.len(),
+                        1,
+                        "{failure} report supplied unsupported reachability: epoch={epoch}, flank={flank}"
+                    );
+                    assert_same_gap_model(&actual[0], &expected[0]);
+                }
+
+                // Input ordering and discarded duplicates cannot change which report
+                // vouches for a retained model. Invalid positions never enter that model.
+                let supported = build(&reported, &bp);
+                assert_eq!(supported.len(), 3);
+                reported.points.reverse();
+                let mut duplicate = accurate;
+                duplicate.gs_mps = 0.0;
+                reported.points.push(duplicate);
+                duplicate.lat = f64::NAN;
+                reported.points.insert(0, duplicate);
+                let actual = build(&reported, &bp);
+                assert_eq!(actual.len(), supported.len());
+                for (actual, original) in actual.iter().zip(&supported) {
+                    assert_same_gap_model(actual, original);
+                }
             }
         }
     }
