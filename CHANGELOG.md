@@ -19,6 +19,10 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+- Flag standard and extended Adobe XMP in JPEG covers that expose no GPS frame tags.
+  The publication audit withholds a clear result when it cannot inspect the cover
+  within its size limit.
+
 ### Recover supported acceleration at the ends of flight tracks
 
 Missing speed or heading reports formerly left first-order endpoint secants in the

@@ -1042,7 +1042,10 @@ index and recognized format. An embedded route file triggers `--fail-on-findings
 on silent video. Attachment names, contents and coordinates stay out of the audit report.
 The `cover_art` list checks JPEG cover images for EXIF location fields exposed by FFprobe.
 It reports only the stream index, codec and status. A recognized GPS tag, an unreadable
-image, or an unsupported cover format such as PNG triggers review. A JPEG reported as
+image, or an unsupported cover format such as PNG triggers review. JPEGs with standard
+or extended Adobe XMP also require review because the frame tag check can miss location
+fields in those packets. The original JPEG inspection is limited to 16 MiB per cover;
+larger covers require review. A JPEG reported as
 `no_recognized_gps_tag` can still show a place in the picture itself.
 The complete summary appears on stdout after every view succeeds. A decode or measurement failure exits
 with an error and identifies the failed view and partial output directory. Each view has its own artifact
