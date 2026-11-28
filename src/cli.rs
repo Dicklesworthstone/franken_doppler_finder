@@ -458,9 +458,10 @@ fn run(cli: Cli) -> Result<i32, String> {
                     .map_err(|e| format!("ADS-B archive import: {e}"))?;
             }
             // as in `locate`: fetch the published part, name the UTC days still pending
-            let (until, pending) = fdop_data::published_until(
-                spec.t_start,
-                spec.t_end,
+            let (until, pending) = fdop_data::fetch::published_until_for_region(
+                (spec.t_start, spec.t_end),
+                spec.bbox,
+                spec.include_jets,
                 &cache,
                 f.common.offline,
                 pipeline::unix_now(),

@@ -414,14 +414,16 @@ impl PublishedWindow {
 /// require the full date range's archive before either search has tried that hint.
 fn published_start_window(
     a: &LocateArgs,
+    bbox: BBox,
     clock: (f64, f64),
     duration: f64,
     now: f64,
     warnings: &mut Vec<String>,
 ) -> Result<PublishedWindow, String> {
-    let (end, pending) = fdop_data::published_until(
-        clock.0 - 1200.0,
-        clock.1 + duration + 1200.0,
+    let (end, pending) = fdop_data::fetch::published_until_for_region(
+        (clock.0 - 1200.0, clock.1 + duration + 1200.0),
+        bbox,
+        a.include_jets,
         &a.cache,
         a.offline,
         now,
@@ -464,19 +466,20 @@ fn published_start_window(
 /// An explicit clock arrives here without a metadata window and remains binding.
 fn first_published_window(
     a: &LocateArgs,
+    bbox: BBox,
     full: (f64, f64),
     metadata: Option<(f64, f64)>,
     duration: f64,
     now: f64,
     warnings: &mut Vec<String>,
 ) -> Result<(PublishedWindow, bool), String> {
-    match published_start_window(a, metadata.unwrap_or(full), duration, now, warnings) {
+    match published_start_window(a, bbox, metadata.unwrap_or(full), duration, now, warnings) {
         Ok(w) => Ok((w, metadata.is_some())),
         Err(e) if metadata.is_some() => {
             warnings.push(format!(
                 "creation_time window could not be searched ({e}); trying the full date window"
             ));
-            published_start_window(a, full, duration, now, warnings).map(|w| (w, false))
+            published_start_window(a, bbox, full, duration, now, warnings).map(|w| (w, false))
         }
         Err(e) => Err(e),
     }
@@ -2123,8 +2126,11 @@ fn locate_with_clock(
     } else {
         None
     };
+    // Measurement and weather can widen this footprint. Even the smallest search
+    // needs the normal catalogue padding around the requested observer region.
+    let minimum_box = search_data_bounds(region.bbox, &[], None).1;
     let (mut archive, mut meta_window) =
-        first_published_window(a, full_window, metadata_window, dur, now(), &mut warnings)?;
+        first_published_window(a, minimum_box, full_window, metadata_window, dur, now(), &mut warnings)?;
     if decoy {
         require_decoy_window(full_window, archive.clock)?;
     }
@@ -2365,7 +2371,7 @@ fn locate_with_clock(
                 warnings.push(why);
                 meta_window = false;
                 metadata_fallback = true;
-                archive = published_start_window(a, full_window, dur, now(), &mut warnings)?;
+                archive = published_start_window(a, fetch_box, full_window, dur, now(), &mut warnings)?;
                 weather_rx =
                     start_weather(a, region.bbox, &archive, dur, &curve_params, &base_events);
                 log.say(&describe_window(&archive, false, true));
@@ -2598,7 +2604,7 @@ fn locate_with_clock(
             ));
             let mut fallback_warnings = Vec::new();
             let fallback =
-                published_start_window(a, full_window, dur, now(), &mut fallback_warnings)?;
+                published_start_window(a, fetch_box, full_window, dur, now(), &mut fallback_warnings)?;
             if assessment.retries_metadata(meta_window, archive.clock, fallback.clock) {
                 let why = format!(
                     "creation_time window gave {} confidence{}; the full date window was searched. A curve match in the metadata window does not judge the wider search",
@@ -5615,7 +5621,7 @@ mod tests {
             let clock = (fixture.start - a.clock_tol_s, fixture.start + a.clock_tol_s);
             // At this fixed clock the cached day has finished, but the next UTC day has
             // not. The former container-duration request really would reject the input.
-            let error = published_start_window(&a, clock, info.duration_s, now, &mut Vec::new())
+            let error = published_start_window(&a, bbox, clock, info.duration_s, now, &mut Vec::new())
                 .err()
                 .expect("the longer container reaches an unpublished day");
             assert!(error.contains("no published day covers"), "{error}");
@@ -5814,6 +5820,7 @@ mod tests {
         let mut warnings = Vec::new();
         let (w, metadata) = first_published_window(
             &a,
+            bbox,
             (lo, hint + 60.0),
             Some((hint - 60.0, hint + 60.0)),
             600.0,
@@ -5841,6 +5848,7 @@ mod tests {
         assert!(
             first_published_window(
                 &a,
+                bbox,
                 (hint - 60.0, hint + 60.0),
                 None,
                 600.0,

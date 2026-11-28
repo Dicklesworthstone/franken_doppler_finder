@@ -819,6 +819,74 @@ pub fn published_until(
     offline: bool,
     now: f64,
 ) -> Result<(f64, Vec<String>), DataError> {
+    published_until_scoped(t0, t1, cache_dir, offline, now, None)
+}
+
+/// Check recent archive availability for this search footprint and catalogue policy.
+/// Filenames can rule out an unrelated cache without opening a large day store.
+/// The fetch still checks the selected stores' contents and raw release identities.
+pub fn published_until_for_region(
+    window: (f64, f64),
+    bbox: BBox,
+    include_jets: bool,
+    cache_dir: &Path,
+    offline: bool,
+    now: f64,
+) -> Result<(f64, Vec<String>), DataError> {
+    published_until_scoped(window.0, window.1, cache_dir, offline, now, Some((bbox, include_jets)))
+}
+
+// Regional stores can cover a request together. Only combine files that the
+// loader can use together: processed catalogues with the same feedset, or raw
+// pieces of one main feed. Ordinary recovery can filter raw jet checkpoints.
+fn cached_main_footprint(
+    directory: &Path,
+    raw_releases: Option<&[DayRelease]>,
+    scope: Option<(BBox, bool)>,
+) -> bool {
+    let Ok(entries) = std::fs::read_dir(directory) else { return false };
+    let raw = raw_releases.is_some();
+    let mut groups: BTreeMap<String, Vec<BBox>> = BTreeMap::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let parsed = if raw {
+            name.strip_suffix(".fdopraw.gz")
+                .and_then(|stem| parse_cache_name(&format!("{stem}.fdtrk")))
+        } else {
+            parse_cache_name(&name)
+        };
+        let Some((label, area)) = parsed else { continue };
+        let feed = label.strip_suffix("+jets").unwrap_or(&label);
+        if !matches!(feed, "prod" | "staging" | "prod+mlatonly" | "staging+mlatonly")
+            || raw_releases.is_some_and(|rels| !rels.iter().any(|r| r.feed.tag_word() == feed))
+            || !entry.path().is_file()
+        {
+            continue;
+        }
+        let Some((want, jets)) = scope else { return true };
+        let has_jets = label.ends_with("+jets");
+        if jets != has_jets && (!raw || jets) {
+            continue;
+        }
+        if covers(&area, &want) {
+            return true;
+        }
+        groups.entry(feed.to_string()).or_default().push(area);
+    }
+    scope.is_some_and(|(want, _)| {
+        groups.values().any(|areas| crate::raw_cache::covers_union(areas, want))
+    })
+}
+
+fn published_until_scoped(
+    t0: f64,
+    t1: f64,
+    cache_dir: &Path,
+    offline: bool,
+    now: f64,
+    scope: Option<(BBox, bool)>,
+) -> Result<(f64, Vec<String>), DataError> {
     let mut until = t1;
     let mut pending = Vec::new();
     let mut net: Option<fdop_http::Net> = None;
@@ -830,26 +898,7 @@ pub fn published_until(
             true
         } else if end + PUBLISH_LAG_S > now {
             let dir = day_dir(cache_dir, day);
-            let cached = std::fs::read_dir(&dir).is_ok_and(|rd| {
-                rd.flatten().any(|entry| {
-                    // Only an actual main-feed catalogue can make this day usable.
-                    // MLAT-only files never substitute for a prod/staging release, and
-                    // a directory named like a store is not a completed catalogue.
-                    entry.path().is_file()
-                        && parse_cache_name(&entry.file_name().to_string_lossy()).is_some_and(
-                            |(feedset, _)| {
-                                matches!(
-                                    feedset
-                                        .strip_suffix("+jets")
-                                        .unwrap_or(&feedset)
-                                        .split('+')
-                                        .next(),
-                                    Some("prod" | "staging")
-                                )
-                            },
-                        )
-                })
-            });
+            let cached = cached_main_footprint(&dir, None, scope);
             // Like the processed-cache check, this is only an availability preflight.
             // Full raw identity and integrity are verified by fetch_window, which has
             // the requested bbox, geoid and policy. Never count metadata by itself.
@@ -863,24 +912,9 @@ pub fn published_until(
                 let recovered =
                     crate::raw_cache::recovery_releases(&dir, &rels, day_context(day), false);
                 rels.extend(recovered);
-                std::fs::read_dir(dir.join("raw")).is_ok_and(|rd| {
-                    rd.flatten().any(|entry| {
-                        entry.path().is_file()
-                            && entry
-                                .file_name()
-                                .to_string_lossy()
-                                .strip_suffix(".fdopraw.gz")
-                                .and_then(|stem| parse_cache_name(&format!("{stem}.fdtrk")))
-                                .is_some_and(|(fs, _)| {
-                                    let feed = fs.strip_suffix("+jets").unwrap_or(&fs);
-                                    rels.iter().any(|rel| {
-                                        matches!(rel.feed, Feed::Prod | Feed::Staging)
-                                            && rel.feed.tag_word() == feed
-                                            && release_for_day(rel, day)
-                                    })
-                                })
-                    })
-                })
+                rels.retain(|rel| matches!(rel.feed, Feed::Prod | Feed::Staging) && release_for_day(rel, day));
+                let raw_scope = scope.map(|(bbox, jets)| (bbox_key(&bbox).0, jets));
+                cached_main_footprint(&dir.join("raw"), Some(&rels), raw_scope)
             };
             if cached || raw_cached {
                 false
@@ -8134,6 +8168,46 @@ mod tests {
                 ..base
             },
         );
+    }
+
+    #[test]
+    fn recent_day_preflight_respects_the_requested_footprint_and_aircraft_policy() {
+        let cache = local_archive_fixture_dir("recent-day-region-policy");
+        let midnight = fdop_types::time::parse_iso_utc("2026-09-08").unwrap();
+        let next = midnight + 86_400.0;
+        let window = (midnight + 3600.0, next + 7200.0);
+        let bbox = BBox::new(40.0, -74.0, 41.0, -73.0);
+        let first = day_dir(&cache, (2026, 9, 8));
+        let last = day_dir(&cache, (2026, 9, 9));
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&last).unwrap();
+        // Preflight examines names only. Store integrity is tested by fetch_window.
+        for fs in ["prod", "prod+jets"] {
+            std::fs::write(first.join(format!("{fs}_40_-74_41_-73.fdtrk")), []).unwrap();
+        }
+        let available = |jets| published_until_for_region(
+            window, bbox, jets, &cache, true, next + 90_000.0,
+        ).unwrap();
+        std::fs::write(last.join("prod_32_-100_33_-99.fdtrk"), []).unwrap();
+        assert_eq!(available(false), (next, vec!["2026-09-09".to_string()]));
+        for file in ["prod_40_-74_41_-73.5.fdtrk", "staging_40_-73.5_41_-73.fdtrk"] {
+            std::fs::write(last.join(file), []).unwrap();
+        }
+        assert_eq!(available(false).0, next, "incompatible feedsets cannot tile the area");
+        std::fs::write(last.join("prod_40_-73.5_41_-73.fdtrk"), []).unwrap();
+        assert_eq!(available(false), (window.1, vec![]));
+        assert_eq!(available(true).0, next);
+        std::fs::write(last.join("prod+jets_40_-74_41_-73.fdtrk"), []).unwrap();
+        assert_eq!(available(true), (window.1, vec![]));
+
+        let raw = last.join("raw");
+        std::fs::create_dir_all(&raw).unwrap();
+        let rels = [checkpoint_release(Feed::Prod, b"test archive")];
+        std::fs::write(raw.join("prod+jets_40_-74_41_-73.5.fdopraw.gz"), []).unwrap();
+        std::fs::write(raw.join("prod_40_-73.5_41_-73.fdopraw.gz"), []).unwrap();
+        assert!(cached_main_footprint(&raw, Some(&rels), Some((bbox, false))));
+        assert!(!cached_main_footprint(&raw, Some(&rels), Some((bbox, true))));
+        assert!(!cached_main_footprint(&raw, Some(&[]), Some((bbox, false))));
     }
 
     #[test]

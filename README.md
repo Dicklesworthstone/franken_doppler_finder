@@ -1466,7 +1466,10 @@ Offline searches and release-lookup outage recovery can also rebuild when releas
 are missing, damaged, for another day, or omit a feed. Completed raw checkpoints retain the
 release identity needed for local reconstruction. Valid listed feed/asset identities and
 main-feed selection keep priority; embedded identities never initiate archive downloads.
-The recent-day availability check recognizes these feeds, and the rebuild still verifies the
+Before `locate` or `fetch` clips an unpublished day, it checks whether cached main-feed files cover
+the requested footprint and aircraft policy. Compatible regional tiles can cover the area together.
+An ordinary request can reuse expanded raw checkpoints. A cache from an unrelated region or an
+ordinary cache used for an expanded search cannot establish availability. The rebuild still verifies the
 full payload, coverage, time window, aircraft policy and midnight context before reconciling
 heights and publishing a store. Reports note recovered metadata; source cache files stay unchanged.
 

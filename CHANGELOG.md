@@ -19,6 +19,8 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+- Scope recent-day archive preflight to the search footprint and jet policy in `locate` and `fetch`. Eligible neighboring tiles can establish coverage together and an unrelated local file no longer masks a trailing unpublished day.
+
 - Validate processed-cache release identity before selecting a day or combining regional files. Prefer verified raw, processed or online data over filename-only coverage and report legacy fallback.
 
 ### Check other supported positions before reporting a resolved trace radius
