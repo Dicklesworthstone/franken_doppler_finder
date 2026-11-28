@@ -167,6 +167,13 @@ impl<'a> AudioProbe<'a> {
         Ok((probe, inventory))
     }
 
+    /// FFprobe's speaker layout for this audio-stream ordinal, when declared.
+    pub fn declared_channel_layout(&self, stream: usize) -> Option<&str> {
+        self.complete["streams"].as_array()?.iter()
+            .filter(|s| s["codec_type"] == "audio").nth(stream)?["channel_layout"]
+            .as_str().filter(|layout| !layout.is_empty() && *layout != "unknown")
+    }
+
     /// FFmpeg gap/overlap correction for a stream on the container-relative clock.
     pub fn clock_resampler(&self, info: &MediaInfo, output_rate: u32) -> String {
         let compensation = timestamp_tolerance(&self.complete, info, output_rate)

@@ -281,6 +281,10 @@ pub(crate) fn export(
             stream,
             channel: None,
         })?;
+        let layout = probe.declared_channel_layout(stream).map(str::to_owned);
+        if checks.keep_audio && info.channels > 2 && layout.is_none() {
+            return Err("cannot verify the speaker layout of an unlabeled multichannel track with --keep-audio".into());
+        }
         let intervals = sample_intervals(silence_ranges, info.sample_rate)?;
         let clock = probe.clock_resampler(&info, info.sample_rate);
         // Shift every stream by the same epoch; the video is still packet-copied.
@@ -290,7 +294,7 @@ pub(crate) fn export(
         cmd.args(["-copyts", "-itsoffset", &format!("{:.6}", -info.start_time_s),
             &format!("-reinit_filter:a:{stream}"), "0"]);
         probe.configure_input_seek(&mut cmd, &info, 0.0);
-        original_audio = Some((info, clock, intervals));
+        original_audio = Some((info, clock, intervals, layout));
     }
     cmd.args([
         "-nostdin",
@@ -330,7 +334,7 @@ pub(crate) fn export(
             "asetpts=PTS-STARTPTS,apad",
             "-shortest",
         ]);
-    } else if let Some((info, clock, intervals)) = &original_audio {
+    } else if let Some((info, clock, intervals, _)) = &original_audio {
         let mut filter = clock.clone();
         if !intervals.is_empty() {
             let ranges = intervals.iter().enumerate().map(|(i, (start, end))| {
@@ -392,10 +396,16 @@ pub(crate) fn export(
     if let Some(codec) = video_codec {
         codec.verify(staged.path())?;
     }
-    if let Some((info, _, intervals)) = original_audio {
+    if let Some((info, _, intervals, layout)) = original_audio {
         let audio = &audit.streams[0];
         if audio.audio_codec != "alac" || audio.channels != info.channels || audio.sample_rate != info.sample_rate {
             return Err("export verification found a changed audio format".into());
+        }
+        // ALAC supports a subset of FFmpeg's layouts. In particular, 6.1 can
+        // become 6.1(back) with seven channels in a different speaker order.
+        if let Some(expected) = layout && staged_probe.declared_channel_layout(0) != Some(expected.as_str()) {
+            return Err(format!("export verification found a changed speaker layout (source {expected}, output {})",
+                staged_probe.declared_channel_layout(0).unwrap_or("unknown")));
         }
         if !intervals.is_empty() {
             verify_silence(staged.path(), &intervals, through_end, &staged_probe, audio)?;
@@ -689,6 +699,44 @@ mod tests {
         assert!(export(&media, &refused, None, &cut, None, None, keep()).is_err());
         assert!(export(&media, &refused, Some(&media), &[], None, None, keep()).is_err());
         assert!(!refused.exists());
+    }
+
+    #[test]
+    #[ignore = "requires ffmpeg and ffprobe"]
+    fn whole_track_export_preserves_speaker_assignments_or_withholds_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, layout, tones) in [
+            ("stereo", "stereo", "0.1|0.2"),
+            ("surround", "6.1", "0.1|0.2|0.3|0.4|0.5|0.6|0.7"),
+        ] {
+            let input = dir.path().join(format!("{name}.wav"));
+            let output = dir.path().join(format!("{name}.m4a"));
+            let signal = format!("aevalsrc={tones}:s=8000:d=0.25:c={layout}");
+            let made = ffmpeg().args(["-f", "lavfi", "-i", &signal, "-c:a", "pcm_s16le"])
+                .arg(&input).output().unwrap();
+            assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+            let source = audio::AudioProbe::open_offline(&input).unwrap();
+            if name == "surround" {
+                assert_eq!(source.declared_channel_layout(0), Some(layout));
+            }
+            let result = export(&input, &output, None, &[], None, None,
+                ExportChecks { keep_audio: true, ..Default::default() });
+            if name == "surround" && let Err(error) = &result {
+                // FFmpeg builds whose ALAC encoder selects 6.1(back) must refuse it.
+                assert!(error.contains("changed speaker layout"), "{error}");
+                assert!(!output.exists());
+                continue;
+            }
+            result.unwrap();
+            let staged = audio::AudioProbe::open_offline(&output).unwrap();
+            assert_eq!(staged.declared_channel_layout(0), Some(layout));
+            let samples = |file: &Path| {
+                let pcm = ffmpeg().arg("-i").arg(file).args(["-f", "s16le", "-"]).output().unwrap();
+                assert!(pcm.status.success());
+                pcm.stdout
+            };
+            assert_eq!(samples(&input), samples(&output));
+        }
     }
 
     #[test]

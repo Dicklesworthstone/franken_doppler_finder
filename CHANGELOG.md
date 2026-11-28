@@ -19,6 +19,9 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+- Verify the selected track's declared speaker layout when exporting original audio.
+  Withhold the output if ALAC remaps speakers, including a 6.1 track encoded as 6.1(back).
+
 - Withhold a whole-file publication verdict when a local input changes between
   the opening inventory and the final inspection.
 

@@ -1099,7 +1099,9 @@ fdop mute interviews.mkv --keep-audio --audio-stream 1 --check-audio --out inter
 
 This mode encodes the whole selected track as ALAC on the recording clock, including
 its original channel count, sample rate and leading delay. It works with both M4A
-and MP4. In MP4 the first non-cover video track is also retained. The sound itself
+and MP4. The export checks the declared speaker layout and withholds the file if
+ALAC changes it. A track with more than two channels needs a declared layout for
+`--keep-audio`. In MP4 the first non-cover video track is also retained. The sound itself
 can still disclose the site. Omit `--audio-stream` to keep the first audio track.
 
 To keep part of the original sound, give one or more intervals in seconds from the start of the recording.
