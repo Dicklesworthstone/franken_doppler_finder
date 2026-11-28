@@ -1472,7 +1472,10 @@ release identity needed for local reconstruction. Valid listed feed/asset identi
 main-feed selection keep priority; embedded identities never initiate archive downloads.
 Before `locate` or `fetch` clips an unpublished day, it checks whether cached main-feed files cover
 the requested footprint and aircraft policy. Compatible regional tiles can cover the area together.
-An ordinary request can reuse expanded raw checkpoints. A cache from an unrelated region or an
+If measured flyovers or weather expand that footprint, `locate` checks availability again before
+loading the catalogue. When the larger area changes the usable clock window, the search updates
+its weather coverage, metadata fallback and curve comparison to match. Explicit start times and
+full decoy windows remain binding. An ordinary request can reuse expanded raw checkpoints. A cache from an unrelated region or an
 ordinary cache used for an expanded search cannot establish availability. The rebuild still verifies the
 full payload, coverage, time window, aircraft policy and midnight context before reconciling
 heights and publishing a store. Reports note recovered metadata; source cache files stay unchanged.

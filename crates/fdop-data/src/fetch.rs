@@ -107,6 +107,13 @@ fn cache_feedset(feedset: &str, include_jets: bool) -> String {
     format!("{feedset}{}", if include_jets { "+jets" } else { "" })
 }
 
+fn valid_cache_bbox(b: &BBox) -> bool {
+    (-90.0..=90.0).contains(&b.south)
+        && (b.south..=90.0).contains(&b.north)
+        && (-180.0..=180.0).contains(&b.west)
+        && (b.west..=180.0).contains(&b.east)
+}
+
 /// Parse `<feedset>_<S>_<W>_<N>_<E>.fdtrk`.
 pub fn parse_cache_name(name: &str) -> Option<(String, BBox)> {
     let stem = name.strip_suffix(".fdtrk")?;
@@ -116,7 +123,9 @@ pub fn parse_cache_name(name: &str) -> Option<(String, BBox)> {
         .map(|x| x.parse::<f64>())
         .collect::<Result<_, _>>()
         .ok()?;
-    (v.len() == 4).then(|| (feedset.to_string(), BBox::new(v[0], v[1], v[2], v[3])))
+    let [south, west, north, east]: [f64; 4] = v.try_into().ok()?;
+    let bbox = BBox::new(south, west, north, east);
+    valid_cache_bbox(&bbox).then(|| (feedset.to_string(), bbox))
 }
 
 fn day_dir(cache: &Path, (y, m, d): (i64, u32, u32)) -> PathBuf {
@@ -833,6 +842,9 @@ pub fn published_until_for_region(
     offline: bool,
     now: f64,
 ) -> Result<(f64, Vec<String>), DataError> {
+    if !valid_cache_bbox(&bbox) {
+        return Err(DataError("invalid bounding box for ADS-B availability".into()));
+    }
     published_until_scoped(window.0, window.1, cache_dir, offline, now, Some((bbox, include_jets)))
 }
 
@@ -2131,6 +2143,13 @@ mod tests {
         assert_eq!(fs, "prod+mlatonly");
         assert_eq!(bb, r);
         assert!(parse_cache_name("prod_1_2_3.fdtrk").is_none());
+        for invalid in [
+            "prod_-inf_-180_90_180.fdtrk", "prod_0_NaN_1_2.fdtrk",
+            "prod_-91_-180_90_180.fdtrk", "prod_0_1_2_181.fdtrk",
+            "prod_2_0_1_3.fdtrk", "prod_0_2_1_1.fdtrk",
+        ] {
+            assert!(parse_cache_name(invalid).is_none(), "{invalid}");
+        }
         let t0 = fdop_types::time::parse_iso_utc("2026-09-08T04:00:00Z").unwrap();
         let t1 = fdop_types::time::parse_iso_utc("2026-09-10T11:00:00Z").unwrap();
         assert_eq!(

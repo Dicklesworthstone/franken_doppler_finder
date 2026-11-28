@@ -408,6 +408,17 @@ impl PublishedWindow {
         // a narrow radiosonde request can otherwise miss the previous 00Z/12Z profile.
         (span.0 - 3600.0, span.1 + 3600.0)
     }
+
+    fn measured_weather_span(
+        &self,
+        bbox: BBox,
+        duration: f64,
+        curve: Option<&curvematch::MatchParams>,
+        events: &[search::SearchEvent],
+    ) -> (f64, f64) {
+        let (lo, hi) = self.weather_span(bbox, duration, curve);
+        (lo.min(trace_catalogue_start(self.clock.0, events)), hi)
+    }
 }
 
 /// Check only the clock currently being tried. In particular, a metadata hint must not
@@ -483,6 +494,32 @@ fn first_published_window(
         }
         Err(e) => Err(e),
     }
+}
+
+/// A change in footprint only needs to alter the running attempt when it changes
+/// the available clock, its ADS-B endpoint, or whether the clock is a metadata hint.
+#[allow(clippy::too_many_arguments)]
+fn recheck_published_window(
+    previous: &PublishedWindow,
+    a: &LocateArgs,
+    bbox: BBox,
+    full: (f64, f64),
+    metadata: Option<(f64, f64)>,
+    duration: f64,
+    now: f64,
+    warnings: &mut Vec<String>,
+) -> Result<Option<(PublishedWindow, bool)>, String> {
+    let mut updates = Vec::new();
+    let (next, uses_metadata) = first_published_window(
+        a, bbox, full, metadata, duration, now, &mut updates,
+    )?;
+    if next.clock == previous.clock && next.adsb_end == previous.adsb_end
+        && uses_metadata == metadata.is_some()
+    {
+        return Ok(None);
+    }
+    warnings.extend(updates);
+    Ok(Some((next, uses_metadata)))
 }
 
 enum WeatherUpdate {
@@ -588,8 +625,7 @@ fn start_weather(
 ) -> WeatherReceiver {
     let (tx, rx) = std::sync::mpsc::channel();
     let (cache, offline) = (a.cache.clone(), a.offline);
-    let (w0, w1) = window.weather_span(bbox, duration, a.curve_match.then_some(curve_params));
-    let w0 = w0.min(trace_catalogue_start(window.clock.0, events));
+    let (w0, w1) = window.measured_weather_span(bbox, duration, a.curve_match.then_some(curve_params), events);
     std::thread::spawn(move || {
         let t = Instant::now();
         let fallback_tx = tx.clone();
@@ -2134,6 +2170,7 @@ fn locate_with_clock(
     if decoy {
         require_decoy_window(full_window, archive.clock)?;
     }
+    let mut checked_box = minimum_box;
     let mut metadata_fallback = metadata_window.is_some() && !meta_window;
     let describe_window = |w: &PublishedWindow, metadata: bool, fallback: bool| {
         let (lo, hi) = w.clock;
@@ -2206,6 +2243,7 @@ fn locate_with_clock(
     } else {
         None
     };
+    let mut image_skipped_for_window = a.curve_match && curve_skip.is_some();
     let curve_image_s = t.elapsed().as_secs_f64();
     // ---- detection and measurement: one immutable observation set for every clock ---------
     let measured;
@@ -2347,6 +2385,34 @@ fn locate_with_clock(
             &base_events,
             catalogue_sound_speed(&*wx.atmo),
         );
+        // The first availability check used the minimum footprint. A recent cache
+        // can cover that region while missing this measured attempt's
+        // required track support. Resolve that before issuing the multi-day fetch.
+        if !checked_box.contains(fetch_box.south, fetch_box.west)
+            || !checked_box.contains(fetch_box.north, fetch_box.east)
+        {
+            checked_box = fetch_box;
+            if let Some((next, uses_metadata)) = recheck_published_window(
+                &archive, a, fetch_box, full_window, metadata_window.filter(|_| meta_window),
+                dur, now(), &mut warnings,
+            )? {
+                if decoy {
+                    require_decoy_window(full_window, next.clock)?;
+                }
+                let weather_span = |w: &PublishedWindow| {
+                    w.measured_weather_span(region.bbox, dur, a.curve_match.then_some(&curve_params), &base_events)
+                };
+                let refresh_weather = weather_span(&next) != weather_span(&archive);
+                metadata_fallback |= meta_window && !uses_metadata;
+                meta_window = uses_metadata;
+                archive = next;
+                log.say(&describe_window(&archive, meta_window, metadata_fallback));
+                if refresh_weather {
+                    weather_rx = start_weather(a, region.bbox, &archive, dur, &curve_params, &base_events);
+                    continue;
+                }
+            }
+        }
         // ---- ADS-B for this attempt ------------------------------------------------------
         let spec = archive.track_spec(fetch_box, dur, geoid_n, a.include_jets, &base_events);
         log.say(&format!(
@@ -2372,6 +2438,7 @@ fn locate_with_clock(
                 meta_window = false;
                 metadata_fallback = true;
                 archive = published_start_window(a, fetch_box, full_window, dur, now(), &mut warnings)?;
+                checked_box = fetch_box;
                 weather_rx =
                     start_weather(a, region.bbox, &archive, dur, &curve_params, &base_events);
                 log.say(&describe_window(&archive, false, true));
@@ -2501,6 +2568,24 @@ fn locate_with_clock(
         }
         // The curve matcher still loads its own decoy-clock catalogue. A narrow verdict
         // remains diagnostic after a wider retry unless that wider clock is eligible too.
+        // Publication clipping can make a previously broad clock eligible. Reopen
+        // exactly the selected stream/channel only on that transition, after the PCM
+        // used for measurement was released. Decoy runs always disable curve matching.
+        if image_skipped_for_window
+            && curve_match_skip_reason(&curve_params, region.bbox, archive.clock).is_none()
+            && let Some(probe) = probe.as_ref()
+        {
+            image_skipped_for_window = false;
+            let t = Instant::now();
+            let selection = audio::AudioSelection { stream: info.audio_stream, channel: info.audio_channel };
+            match audio::decode_probed(probe, 0.0, None, a.sr, selection)
+                .and_then(|pcm| curvematch::build_image(&pcm, a.sr, &curve_params))
+            {
+                Ok(im) => curve_image = Some(im),
+                Err(e) => warnings.push(format!("curve match skipped: {e}")),
+            }
+            curve_match_s += t.elapsed().as_secs_f64();
+        }
         if let Some(im) = &curve_image
             && curve_match_skip_reason(&curve_params, region.bbox, archive.clock).is_none()
         {
@@ -2622,6 +2707,7 @@ fn locate_with_clock(
                 meta_window = false;
                 metadata_fallback = true;
                 archive = fallback;
+                checked_box = fetch_box;
                 weather_rx =
                     start_weather(a, region.bbox, &archive, dur, &curve_params, &base_events);
                 log.say(&describe_window(&archive, false, true));
@@ -5806,6 +5892,42 @@ mod tests {
                 .iter()
                 .any(|w| w.contains("full date window"))
         );
+    }
+
+    #[test]
+    fn measured_footprint_rechecks_clipped_clocks_and_unavailable_metadata() {
+        let a = offline_test_args("measured-footprint");
+        let small = BBox::new(40.8, -73.6, 40.9, -73.5);
+        let large = small.padded_km(30.0);
+        cache_test_day(&a, large, (2026, 9, 8), Vec::new());
+        cache_test_day(&a, small, (2026, 9, 9), Vec::new());
+        let midnight = unix_from_utc(2026, 9, 9, 0, 0, 0.0);
+        let full = (midnight - 1800.0, midnight + 3600.0);
+        let metadata = (midnight + 2400.0, midnight + 2700.0);
+        let now = midnight + 90_000.0;
+        let duration = 600.0;
+        let mut warnings = Vec::new();
+
+        for hint in [None, Some(metadata)] {
+            let (early, _) = first_published_window(&a, small, full, hint, duration, now, &mut warnings).unwrap();
+            assert_eq!(early.clock, hint.unwrap_or(full));
+            let (actual, uses_hint) = recheck_published_window(
+                &early, &a, large, full, hint, duration, now, &mut warnings,
+            ).unwrap().unwrap();
+            assert!(!uses_hint);
+            assert_eq!(actual.clock, (full.0, midnight - duration - 300.0));
+            assert_eq!(actual.adsb_end, midnight - 1.0);
+            assert!(require_decoy_window(full, actual.clock).is_err());
+            assert!(curve_match_skip_reason(&curvematch::MatchParams::default(), small, actual.clock).is_none());
+            assert!(recheck_published_window(
+                &actual, &a, large, full, None, duration, now, &mut warnings,
+            ).unwrap().is_none());
+        }
+        assert!(warnings.iter().any(|w| w.contains("creation_time window could not be searched")));
+        let (explicit, _) = first_published_window(&a, small, metadata, None, duration, now, &mut warnings).unwrap();
+        assert!(recheck_published_window(
+            &explicit, &a, large, metadata, None, duration, now, &mut warnings,
+        ).is_err());
     }
 
     #[test]
