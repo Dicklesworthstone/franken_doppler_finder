@@ -19,6 +19,11 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+- Clean HEVC decoder-configuration SEI during `mute --strip-video-sei`, including
+  metadata retained by FFmpeg's packet filter. Check the staged header and packets
+  before publication. The HEVC export regression compares decoded pictures and packet
+  timestamps and checks that the encoder marker is absent from the complete file.
+
 - Add `fdop report` to render Markdown from a saved `result.json` or run directory without decoding media, contacting services or running a new search. Preserve unscored heatmap cells, missing fit errors and absent calibration quantiles on report readback.
 
 - Recheck the active recording clock against the physically required catalogue area when weather or measurements widen it. Handle metadata fallback, curve matching and decoys after clipping the enlarged request. Reject malformed geographic cache keys.

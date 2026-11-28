@@ -1165,8 +1165,9 @@ The option works with silent, replacement-audio and interval-muted MP4 exports.
 It also removes SEI used for captions, timing or HDR display information, which can
 change playback on some displays. Before publication the exporter checks the staged
 video packets and the decoder configuration for remaining SEI and requires a decodable
-picture. It refuses unsupported codecs and files where FFmpeg retains SEI in the
-codec configuration, including some HEVC MP4 files.
+picture. For HEVC MP4 it also removes SEI arrays from the staged decoder configuration.
+This preserves sample offsets and timestamps even when the camera put metadata in the
+header. Unsupported codecs and unreadable configurations are refused.
 
 Review the visible pictures, other data embedded in the video and any replacement audio
 before sharing. The usual video-copy mode preserves in-band captions and SEI.

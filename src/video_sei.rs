@@ -6,6 +6,8 @@ use std::{
     process::{Command, Stdio},
 };
 
+mod hevc_config;
+
 #[derive(Clone, Copy)]
 pub(crate) enum Codec {
     H264,
@@ -13,6 +15,14 @@ pub(crate) enum Codec {
 }
 
 impl Codec {
+    pub(crate) fn scrub_configuration(self, file: &std::fs::File) -> Result<(), String> {
+        if let Self::Hevc = self {
+            hevc_config::scrub(file)
+                .map_err(|e| format!("cannot clean staged HEVC configuration: {e}"))?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn probe(path: &Path) -> Result<Self, String> {
         let output = Command::new("ffprobe")
             .args([

@@ -359,6 +359,9 @@ pub(crate) fn export(
             String::from_utf8_lossy(&result.stderr).trim()
         ));
     }
+    if let Some(codec) = video_codec {
+        codec.scrub_configuration(staged.as_file())?;
+    }
     let (staged_probe, audit) = audio::AudioProbe::for_offline_audit(staged.path())?;
     let expected_layout = if audio_only {
         audit.single_audio_without_chapters
@@ -991,7 +994,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires ffmpeg with libx265 and ffprobe"]
-    fn strips_packet_hevc_sei_and_refuses_sei_retained_in_decoder_configuration() {
+    fn strips_hevc_sei_from_both_packets_and_decoder_configuration() {
         let dir = tempfile::tempdir().unwrap();
         let make = |name: &str, format: &str| {
             let path = dir.path().join(name);
@@ -1007,14 +1010,10 @@ mod tests {
         let headers = make("headers.mp4", "mp4");
         assert!(contains_bytes(&headers, marker));
         let out = dir.path().join("headers-stripped.mp4");
-        match export(&headers, &out, None, &[], None, None, strip_sei()) {
-            Err(e) => {
-                assert!(e.contains("SEI"), "{e}");
-                assert!(!out.exists());
-            }
-            // A future FFmpeg may filter hvcC itself.
-            Ok(()) => assert!(!contains_bytes(&out, marker)),
-        }
+        export(&headers, &out, None, &[], None, None, strip_sei()).unwrap();
+        assert!(!contains_bytes(&out, marker));
+        assert_eq!(decoded_video_hash(&out), decoded_video_hash(&headers));
+        assert_eq!(video_packet_times(&out), video_packet_times(&headers));
 
         // In a transport stream the encoder puts the same SEI in the coded
         // packets. Remux it to MP4 to keep the input and output clocks comparable.
