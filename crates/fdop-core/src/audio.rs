@@ -1,5 +1,8 @@
 //! Media probing (ffprobe) and decoding to mono f32 PCM (ffmpeg).
 
+mod subtitles;
+pub use subtitles::{SubtitleAudit, SubtitleStatus};
+
 use serde::Serialize;
 use std::cell::{Cell, OnceCell};
 use std::io::{self, BufRead, Read};

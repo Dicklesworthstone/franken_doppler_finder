@@ -19,6 +19,12 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+### Audit GPS captions even on a silent video
+
+Whole-file publication checks scan alternate text subtitle streams through the final cue using bounded line
+buffers. They report recognized coordinate pairs or incomplete inspection without printing private content.
+The FFmpeg regression fixtures include MP4 and Matroska recordings with a late cue on the second subtitle track.
+
 ### Reuse completed regional day stores for wider searches
 
 - Combine compatible processed `.fdtrk` regions when no single cache covers the requested

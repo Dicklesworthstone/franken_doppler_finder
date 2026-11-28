@@ -177,7 +177,7 @@ pub struct DetectCli {
     /// Audit every audio stream, its mono mix and each channel of multichannel audio.
     #[arg(long, conflicts_with_all = ["audio_stream", "audio_channel"])]
     pub all_audio: bool,
-    /// Audit the whole file and exit 1 on measured flyovers, location metadata, possible GPS tracks, or limited coverage.
+    /// Audit the whole file and exit 1 on measured flyovers, location metadata, GPS tracks or captions, or incomplete checks.
     #[arg(long, conflicts_with_all = ["audio_stream", "audio_channel"])]
     pub fail_on_findings: bool,
     /// Restrict media probing and decoding to local files and embedded data.
@@ -889,7 +889,9 @@ fn run_all_audio(d: DetectCli, mut stdout: impl std::io::Write) -> Result<i32, S
             events_file: out.join(name).join("events.json"),
         }));
     }
+    let subtitle_tracks = probe.audit_subtitles()?;
     let review_required = location_tag_detected
+        || subtitle_tracks.iter().any(audio::SubtitleAudit::requires_review)
         || !inventory.possible_location_telemetry.is_empty()
         || tracks.iter().any(|track| !track.measured_ranges.is_empty())
         || sources.iter().any(|source| source.summary.audit_limited);
@@ -900,6 +902,7 @@ fn run_all_audio(d: DetectCli, mut stdout: impl std::io::Write) -> Result<i32, S
             audio_stream_count: usize,
             location_tag_detected: bool,
             possible_location_telemetry: Vec<audio::TelemetryTrack>,
+            subtitle_tracks: Vec<audio::SubtitleAudit>,
             tracks: Vec<TrackRanges>,
             sources: Vec<SourceAudit>,
         }
@@ -908,6 +911,7 @@ fn run_all_audio(d: DetectCli, mut stdout: impl std::io::Write) -> Result<i32, S
             audio_stream_count: streams.len(),
             location_tag_detected,
             possible_location_telemetry: inventory.possible_location_telemetry,
+            subtitle_tracks,
             tracks,
             sources,
         };
@@ -924,6 +928,15 @@ fn run_all_audio(d: DetectCli, mut stdout: impl std::io::Write) -> Result<i32, S
         }
         if location_tag_detected && !streams.is_empty() {
             writeln!(stdout, "recognized location tag detected").map_err(|e| e.to_string())?;
+        }
+        for subtitle in subtitle_tracks {
+            let finding = match subtitle.status {
+                audio::SubtitleStatus::CoordinatesDetected => "labelled GPS coordinates detected",
+                audio::SubtitleStatus::NoRecognizedCoordinates => "no recognized labelled GPS coordinates",
+                audio::SubtitleStatus::Uninspected => "subtitle content could not be fully checked; review required",
+            };
+            writeln!(stdout, "subtitle stream {} ({}): {finding}", subtitle.stream_index, subtitle.codec)
+                .map_err(|e| e.to_string())?;
         }
         for track in inventory.possible_location_telemetry {
             writeln!(
@@ -1472,6 +1485,55 @@ mod tests {
             assert_eq!(view["audio_channel"], serde_json::json!(channel));
             assert_eq!(view["channels_in_stream"], 2);
             assert_eq!(view["decoded_duration_s"], length.unwrap() as f64 / 4000.0);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires ffmpeg and ffprobe"]
+    fn publication_audit_checks_late_coordinates_in_alternate_captions() {
+        let root = tempfile::tempdir().unwrap();
+        let ordinary = root.path().join("dialogue.srt");
+        let gps = root.path().join("telemetry.srt");
+        std::fs::write(&ordinary, "1\n00:00:00,000 --> 00:00:01,000\nOrdinary captions.\n").unwrap();
+        std::fs::write(&gps, "1\n00:00:00,000 --> 00:00:01,000\nTakeoff\n\n2\n02:00:00,000 --> 02:00:01,000\n[latitude: 42.1234]\n[longitude: -72.4321]\n").unwrap();
+        for (extension, codec) in [("mp4", "mov_text"), ("mkv", "subrip")] {
+            for include_gps in [false, true] {
+                let stem = format!("{extension}-{include_gps}");
+                let media = root.path().join(format!("{stem}.{extension}"));
+                let out = root.path().join(stem);
+                let mut mux = std::process::Command::new("ffmpeg");
+                mux.args(["-nostdin", "-v", "error", "-f", "lavfi", "-i", "color=s=16x16:d=1", "-i"])
+                    .arg(&ordinary);
+                if include_gps {
+                    mux.arg("-i").arg(&gps);
+                }
+                mux.args(["-map", "0:v:0", "-map", "1:s:0"]);
+                if include_gps {
+                    mux.args(["-map", "2:s:0"]);
+                }
+                let made = mux.args(["-c:v", "mpeg4", "-c:s", codec]).arg(&media).output().unwrap();
+                assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+
+                let args = ["fdop", "detect", media.to_str().unwrap(), "--fail-on-findings", "--offline",
+                            "--quiet", "--json", "-o", out.to_str().unwrap()];
+                let Cmd::Detect(opts) = Cli::try_parse_from(args).unwrap().cmd else { unreachable!() };
+                let mut stdout = Vec::new();
+                assert_eq!(run_detect(opts, &mut stdout).unwrap(), i32::from(include_gps));
+                let report: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+                assert_eq!(report["review_required"], include_gps);
+                let tracks = report["subtitle_tracks"].as_array().unwrap();
+                assert_eq!(tracks.len(), 1 + usize::from(include_gps));
+                assert_eq!(tracks[0]["stream_index"], 1);
+                assert_eq!(tracks[0]["status"], "no_recognized_coordinates");
+                if include_gps {
+                    assert_eq!(tracks[1]["stream_index"], 2);
+                    assert_eq!(tracks[1]["status"], "coordinates_detected");
+                }
+                let text = String::from_utf8(stdout).unwrap();
+                for private in ["42.1234", "-72.4321", "Ordinary captions.", "Takeoff"] {
+                    assert!(!text.contains(private));
+                }
+            }
         }
     }
 

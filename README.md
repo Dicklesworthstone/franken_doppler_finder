@@ -996,7 +996,8 @@ For a prepublication check of the whole file, run `fdop detect clip.mov --all-au
 
 To use the audit in a publication script, run `fdop detect clip.mov --fail-on-findings --offline --json`.
 This checks every audio track and channel and still writes the whole report. Exit 1 means at least one measured
-flyover interval, a recognized location tag, a possible GPS telemetry track, or limited flyover coverage.
+flyover interval, a recognized location tag, a possible GPS telemetry track, labelled GPS captions, or
+incomplete flyover or subtitle coverage.
 Exit 2 means the audit failed. Exit 0 means none of these checks flagged the file. Visual landmarks, other
 metadata, and sounds outside the detector’s coverage can still disclose a recording site. The same decision
 is available as `review_required` in whole-file audit JSON, including with ordinary `--all-audio`.
@@ -1025,6 +1026,10 @@ The file-wide `possible_location_telemetry` list identifies data streams whose f
 carry GPS samples. Each entry gives the FFprobe `stream_index` and `codec_tag`. The text
 summary warns about the same streams, including on videos with no audio or location tags.
 The audit recognizes two formats and reports their presence without reading GPS samples.
+The `subtitle_tracks` list reports each embedded subtitle stream. For supported text subtitles the audit scans
+all decoded cues for labelled latitude and longitude values in the same cue. It omits the text and values
+from its output. `--fail-on-findings` flags recognized pairs and tracks that could not be fully inspected,
+including image subtitles. Unlabelled coordinates and burned-in text require visual review.
 See [GoPro GPMF (`gpmd`)](https://github.com/gopro/gpmf-parser) and
 [Camera Motion Metadata (`camm`)](https://developers.google.com/streetview/publish/camm-spec).
 The complete summary appears on stdout after every view succeeds. A decode or measurement failure exits
