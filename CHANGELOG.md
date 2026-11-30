@@ -19,6 +19,11 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+### Check Photoshop metadata in attached JPEG artwork
+
+A recording can retain its location in the IPTC metadata of an attached cover after its audio and container tags have been cleaned. Whole-file audits flag the cover for review when an APP13 Photoshop block contains IPTC, EXIF or XMP, or its resource list cannot be inspected. The report omits metadata values.
+
+
 ### Distinguish the reported answer from ranked trace candidates
 
 Candidate CSV rows now carry `answer_source`, `answer_confidence` and `trace_comparison`. A reader can identify a curve-only answer whose discarded trace candidate still ranks first in the CSV. HTML and Markdown label matches at a low-confidence trace candidate as unconfirmed.

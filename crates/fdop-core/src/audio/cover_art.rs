@@ -126,15 +126,60 @@ fn jpeg_requires_review(jpeg: &[u8]) -> bool {
     if !jpeg.starts_with(&[0xff, 0xd8]) || !jpeg.ends_with(&[0xff, 0xd9]) {
         return true;
     }
-    // Scan the entire packet, including APP1s between image scans. Only look
-    // at the identifying bytes after the marker and its two-byte length.
+    // APP segments can also occur between image scans. FFprobe's JPEG frame
+    // tags omit XMP APP1 and Photoshop APP13 metadata, even on a clean decode.
     jpeg.windows(2).enumerate().any(|(i, marker)| {
-        marker == [0xff, 0xe1]
-            && jpeg.get(i + 4..).is_some_and(|body| {
-                body.starts_with(b"http://ns.adobe.com/xap/1.0/\0")
-                    || body.starts_with(b"http://ns.adobe.com/xmp/extension/\0")
-            })
+        let Some(payload) = jpeg.get(i + 4..) else {
+            return false;
+        };
+        if marker == [0xff, 0xe1] {
+            return payload.starts_with(b"http://ns.adobe.com/xap/1.0/\0")
+                || payload.starts_with(b"http://ns.adobe.com/xmp/extension/\0");
+        }
+        if marker != [0xff, 0xed] || !payload.starts_with(b"Photoshop 3.0\0") {
+            return false;
+        }
+        let length = u16::from_be_bytes([jpeg[i + 2], jpeg[i + 3]]) as usize;
+        // JPEG lengths include their own two bytes. Never borrow bytes from
+        // the next marker to complete a truncated Photoshop resource.
+        length
+            .checked_sub(2)
+            .and_then(|size| payload.get(..size))
+            .and_then(|p| p.strip_prefix(b"Photoshop 3.0\0"))
+            .is_none_or(photoshop_requires_review)
     })
+}
+
+fn photoshop_requires_review(mut resources: &[u8]) -> bool {
+    while !resources.is_empty() {
+        // Image Resource Block: signature, ID, even-padded Pascal name,
+        // big-endian data size, then even-padded data.
+        let Some((header, after_header)) = resources.split_first_chunk::<7>() else {
+            return true;
+        };
+        if &header[..4] != b"8BIM" {
+            return true;
+        }
+        let id = u16::from_be_bytes([header[4], header[5]]);
+        if matches!(id, 0x0404 | 0x0422 | 0x0423 | 0x0424) {
+            // IPTC IIM (including city/sublocation), EXIF, or XMP.
+            return true;
+        }
+        let name_bytes = usize::from(header[6]);
+        let name_and_pad = name_bytes + (1 + name_bytes) % 2;
+        let Some((size, data)) = after_header
+            .get(name_and_pad..)
+            .and_then(|r| r.split_first_chunk::<4>())
+        else {
+            return true;
+        };
+        let length = u32::from_be_bytes(*size) as usize;
+        let Some(rest) = data.get(length..).and_then(|r| r.get(length % 2..)) else {
+            return true;
+        };
+        resources = rest;
+    }
+    false
 }
 
 fn bounded_output(mut cmd: Command, limit: u64) -> io::Result<Option<Vec<u8>>> {
@@ -182,5 +227,38 @@ mod tests {
         assert!(!jpeg_requires_review(
             b"\xff\xd8\xff\xe1\x00\x08Exif\x00\x00\xff\xd9"
         ));
+    }
+
+    fn photoshop_jpeg(resources: &[u8]) -> Vec<u8> {
+        let mut jpeg = vec![0xff, 0xd8, 0xff, 0xed];
+        jpeg.extend(((2 + b"Photoshop 3.0\0".len() + resources.len()) as u16).to_be_bytes());
+        jpeg.extend(b"Photoshop 3.0\0");
+        jpeg.extend(resources);
+        jpeg.extend([0xff, 0xd9]);
+        jpeg
+    }
+
+    #[test]
+    fn photoshop_location_containers_require_cover_review() {
+        // A resolution block with an odd-length resource name and padded data,
+        // followed by IPTC dataset 2:90 (city). A clean frame-tag read omits it.
+        let resolution = b"8BIM\x03\xed\x01x\x00\x00\x00\x03abc\x00";
+        let mut resources = resolution.to_vec();
+        assert!(!jpeg_requires_review(&photoshop_jpeg(&resources)));
+        resources.extend(b"8BIM\x04\x04\x00\x00\x00\x00\x00\x09\x1c\x02\x5a\x00\x04Town\x00");
+        assert!(jpeg_requires_review(&photoshop_jpeg(&resources)));
+        for id in [0x0422_u16, 0x0423, 0x0424] {
+            let mut resource = b"8BIM".to_vec();
+            resource.extend(id.to_be_bytes());
+            resource.extend([0; 6]);
+            assert!(jpeg_requires_review(&photoshop_jpeg(&resource)));
+        }
+        // An unfinished block, including a missing data pad, cannot clear a cover.
+        for partial in [b"8BIM".as_slice(), &resolution[..resolution.len() - 1]] {
+            assert!(jpeg_requires_review(&photoshop_jpeg(partial)));
+        }
+        let mut truncated = photoshop_jpeg(&resources);
+        truncated[4..6].copy_from_slice(&5_u16.to_be_bytes());
+        assert!(jpeg_requires_review(&truncated));
     }
 }
