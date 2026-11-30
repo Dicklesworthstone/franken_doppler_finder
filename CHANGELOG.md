@@ -19,6 +19,26 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+### Skip expired flight prefixes during confirmation
+
+The time index now retains cumulative maximum flight endpoints. Short query
+windows skip prefixes whose tracks all ended before the requested interval,
+even when a much longer later track expands the existing start-time cutoff.
+The original bounds, endpoint filter, returned order, exact geometry and scoring
+remain intact. Full-window queries still inspect the full relevant catalogue.
+
+Two adjacent regressions compare exact ordered results across tied starts,
+closed endpoints, mixed spans, local/Unix/negative epochs and nonfinite inputs.
+A long-future-track fixture inspects 11 rows instead of 5,007 and returns the
+same 11 tracks. This measures index work, not elapsed runtime.
+
+Independent source review and numerical equivalence checks completed, including
+116,597 randomized/extreme queries whose original slices were valid. Native
+Rust formatting, compilation, Clippy, workspace tests, release selftest and
+real-recording replays remain unrun because the execution environment repeatedly
+disconnected and the pinned toolchain installation exhausted shared disk space.
+No end-to-end performance or real-recording accuracy improvement is claimed.
+
 ### Retain one microphone channel when preparing a recording for publication
 
 `fdop mute --audio-channel N` can export an isolated narration channel as mono. It works with `--keep-audio`, manual cuts and detected cuts, and supports the finished-audio check. Channel selection precedes editing on the recording clock.

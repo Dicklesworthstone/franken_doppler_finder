@@ -3322,6 +3322,9 @@ fn ev_weight(ev: &SearchEvent) -> f64 {
 struct TimeIndex {
     by_t0: Vec<(f64, f64, u32)>,
     max_len: f64,
+    /// Latest endpoint in each start-ordered prefix. A long later track must not
+    /// make every earlier short-window query revisit already expired tracks.
+    prefix_t1: Vec<f64>,
     bounds: Vec<Option<TrackBounds>>,
     /// Certified maximum sound speed for a provider with no wind anywhere.
     /// Cache once: gridded providers may inspect every weather column to certify it.
@@ -3337,9 +3340,20 @@ impl TimeIndex {
             .collect();
         by_t0.sort_by(|a, b| a.0.total_cmp(&b.0));
         let max_len = by_t0.iter().map(|t| t.1 - t.0).fold(0.0, f64::max);
+        let mut end = f64::NEG_INFINITY;
+        let prefix_t1 = by_t0
+            .iter()
+            .map(|t| {
+                // max ignores NaN endpoints, which the original end-time filter
+                // also rejects. Infinite endpoints retain their usual comparisons.
+                end = end.max(t.1);
+                end
+            })
+            .collect();
         Self {
             by_t0,
             max_len,
+            prefix_t1,
             bounds: tracks.iter().map(TrackModel::bounds).collect(),
             calm_c_max: None,
         }
@@ -3389,6 +3403,10 @@ impl TimeIndex {
     fn overlapping(&self, a: f64, b: f64) -> impl Iterator<Item = u32> + '_ {
         let lo = self.by_t0.partition_point(|t| t.0 < a - self.max_len);
         let hi = self.by_t0.partition_point(|t| t.0 <= b);
+        // Every endpoint in the discarded prefix is below a. Preserve the old
+        // lower bound and restrict this additional search to its original end,
+        // including malformed spans or nonfinite query bounds.
+        let lo = lo.max(self.prefix_t1[..hi].partition_point(|&end| end < a));
         self.by_t0[lo..hi]
             .iter()
             .filter(move |t| t.1 >= a)
@@ -15271,6 +15289,127 @@ mod tests {
         }
     }
 
+    // These index fixtures vary time spans only, including invalid endpoints;
+    // their shared two-knot geometry is not a flight-motion validation.
+    fn time_index_tracks(spans: impl IntoIterator<Item = (f64, f64)>) -> Vec<TrackModel> {
+        let template = straight_track(
+            &Enu::new(40.876466, -73.524951, 0.0),
+            [0.0, 0.0, 1000.0],
+            [70.0, 0.0, 0.0],
+            0.0,
+            0.0,
+            1.0,
+            1.0,
+        );
+        spans
+            .into_iter()
+            .map(|(a, b)| TrackModel {
+                t: vec![a, b],
+                ..template.clone()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn time_index_prefix_pruning_preserves_order_boundaries_and_unknown_endpoints() {
+        let check = |index: &TimeIndex, a: f64, b: f64| {
+            // Original query, including its floating-point lower-bound arithmetic.
+            let lo = index.by_t0.partition_point(|t| t.0 < a - index.max_len);
+            let hi = index.by_t0.partition_point(|t| t.0 <= b);
+            let expected: Vec<_> = index.by_t0[lo..hi]
+                .iter()
+                .filter(|t| t.1 >= a)
+                .map(|t| t.2)
+                .collect();
+            assert_eq!(index.overlapping(a, b).collect::<Vec<_>>(), expected);
+        };
+        let empty = TimeIndex::new(&[]);
+        for (a, b) in [
+            (0.0, 0.0),
+            (f64::NEG_INFINITY, f64::INFINITY),
+            (f64::NAN, f64::NAN),
+        ] {
+            check(&empty, a, b);
+        }
+        for epoch in [0.0, 1_800_000_000.0, -1_000_000.0] {
+            let mut spans = vec![(40.0, 80.0), (0.0, 40.0), (0.0, 60.0), (200.0, 2000.0)];
+            let tied = TimeIndex::new(&time_index_tracks(
+                spans.iter().map(|&(a, b)| (epoch + a, epoch + b)),
+            ));
+            assert_eq!(
+                tied.overlapping(epoch + 40.0, epoch + 40.0).collect::<Vec<_>>(),
+                vec![1, 2, 0]
+            );
+            let mut state = 123_456_789_u64;
+            for _ in 0..128 {
+                state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                let start = ((state >> 16) % 4000) as f64 * 0.25;
+                state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                let duration = ((state >> 16) % 400) as f64 * 0.25 + 0.25;
+                spans.push((start, start + duration));
+            }
+            spans.extend([(90.0, 89.0), (17.0, f64::NAN)]);
+            let index = TimeIndex::new(&time_index_tracks(
+                spans.iter().map(|&(a, b)| (epoch + a, epoch + b)),
+            ));
+            assert!(index.prefix_t1.iter().all(|end| !end.is_nan()));
+            assert!(index.bounds.last().unwrap().is_none());
+            for k in 0..256 {
+                let a = epoch - 20.0 + k as f64 * 4.25;
+                check(&index, a, a + (k % 9) as f64 * 7.25);
+            }
+            for &(a, b) in &spans {
+                if a.is_finite() && b.is_finite() && a <= b {
+                    check(&index, epoch + a, epoch + a);
+                    check(&index, epoch + b, epoch + b);
+                }
+            }
+            for (a, b) in [
+                (f64::NEG_INFINITY, f64::INFINITY),
+                (f64::NEG_INFINITY, f64::NEG_INFINITY),
+                (f64::INFINITY, f64::INFINITY),
+                (f64::NAN, epoch + 100.0),
+                (epoch - 100.0, f64::NAN),
+                (epoch + 10_000.0, epoch + 10_000.0),
+            ] {
+                check(&index, a, b);
+            }
+            for end in [f64::NEG_INFINITY, f64::INFINITY] {
+                let index = TimeIndex::new(&time_index_tracks([
+                    (epoch, epoch + 40.0),
+                    (epoch + 1.0, end),
+                    (epoch + 2.0, f64::NAN),
+                    (epoch + 3.0, epoch + 60.0),
+                ]));
+                check(&index, epoch + 50.0, epoch + 55.0);
+                check(&index, f64::NEG_INFINITY, f64::INFINITY);
+                check(&index, f64::INFINITY, f64::INFINITY);
+            }
+        }
+    }
+
+    #[test]
+    fn time_index_long_later_track_does_not_expand_earlier_query_work() {
+        let tracks = time_index_tracks(
+            (0..10_000)
+                .map(|k| (k as f64 * 10.0, k as f64 * 10.0 + 40.0))
+                .chain([(100_001.0, 200_001.0)]),
+        );
+        let index = TimeIndex::new(&tracks);
+        let (a, b) = (50_000.0, 50_060.0);
+        let old_lo = index.by_t0.partition_point(|t| t.0 < a - index.max_len);
+        let hi = index.by_t0.partition_point(|t| t.0 <= b);
+        assert_eq!(hi - old_lo, 5007);
+        let selected = index.overlapping(a, b);
+        // The filter's upper size hint is its remaining source-slice length, so
+        // this checks actual candidate rows inspected, not elapsed-time noise.
+        assert_eq!(selected.size_hint().1, Some(11));
+        assert_eq!(
+            selected.collect::<Vec<_>>(),
+            (4996..=5006).collect::<Vec<u32>>()
+        );
+    }
+
     #[test]
     fn spatial_bounds_keep_grazing_and_unknown_tracks() {
         let case = narrow_circuit_case(fdop_types::atmo::Medium::still(343.0));
@@ -15409,6 +15548,7 @@ mod tests {
             let unbounded = TimeIndex {
                 by_t0: bounded.by_t0.clone(),
                 max_len: bounded.max_len,
+                prefix_t1: bounded.prefix_t1.clone(),
                 bounds: vec![None; case.tracks.len()],
                 calm_c_max: None,
             };

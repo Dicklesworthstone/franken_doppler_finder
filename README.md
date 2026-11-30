@@ -6564,6 +6564,11 @@ Review the visual content separately.
   CPU-seconds on an Apple M4 with 32 GiB while another replay ran, against 584 s when the fine stage stopped at
   4,000 cells. Its margin barely moved (23.29 to 24.93 nats). Narrow the region; the county reference search needs
   under a minute.
+  Short confirmation-window queries now skip start-sorted prefixes whose tracks have all ended.
+  A long later flight no longer forces those queries to rescan every expired short track; returned
+  tracks, order and exact scoring stay unchanged. The synthetic index regression reduces one query
+  from 5,007 inspected rows to 11. This is an operation count, not a measured end-to-end speedup;
+  native Rust execution and real-recording timing remain unverified.
   The independent recording-clock check now skips offsets whose observed flight support cannot supply
   its existing five predictions and 60% trace coverage. Eligible fits, clock order and scoring are unchanged;
   internal gaps still require the exact scorer. The physical equivalence regression covers local and Unix
