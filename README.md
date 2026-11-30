@@ -2429,6 +2429,12 @@ Design notes:
   Isolated noise points beyond an unobserved side cannot supply that support. Optional raw-frequency
   calibration must preserve it; otherwise the supported recovered fit remains available.
   Trace SNR and central-drop accounting remain separate quality requirements.
+  After enough observed points establish the existing local slope estimate, free tracing can
+  also recover through a broadened spectral lobe. If every ordinary local slope fails to
+  qualify, it retries those same slopes with the Hann lobe and chirp width excluded from the
+  noise estimate. The reference expands on the same frequency-bin lattice. Peak selection
+  retains its original frequency band, local maximum, valley-clearance, SNR and robust-z
+  gates; seed discovery and subsequent physical fitting retain their existing paths.
   A wrong fit can pass this way too: a climbing pass in a clip that starts mid-drop
   trades speed against distance, and the retry accepts the wrong pair.
 - **A fast fitted ridge can regain missing side or central-drop coverage.** When the fitted speed is

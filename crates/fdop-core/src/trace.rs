@@ -13,7 +13,8 @@ pub struct TraceParams {
     pub min_z: f64,
     /// Stop after this many seconds without an accepted point.
     pub stop_s: f64,
-    /// Noise reference half-width (Hz); default 4 * band.
+    /// Initial noise reference half-width (Hz); default 4 * band. An observed
+    /// steep continuation may extend it within the spectrum to exclude its lobe.
     pub noise_band: Option<f64>,
     pub slope_pts: usize,
     /// Integration half-length along the ridge (s).
@@ -530,6 +531,89 @@ fn best_slope(
     }
 }
 
+/// A Hann main lobe spans 2 / window Hz on either side; a moving tone adds
+/// half of its within-window sweep. Only a lobe wider than the existing search
+/// band needs a different noise reference. Expand by whole bins so the original
+/// in-band sampling lattice stays fixed, and never exceed the recorded span.
+fn continuation_noise_reference(
+    spec: &Spec,
+    slope: f64,
+    band: f64,
+    noise_band: f64,
+) -> Option<(f64, f64)> {
+    let (df, win) = (spec.df(), spec.meta.win_s);
+    let width = spec.f.last()? - spec.f.first()?;
+    if !(df.is_finite()
+        && df > 0.0
+        && win.is_finite()
+        && win > 0.0
+        && slope.is_finite()
+        && band.is_finite()
+        && band > 0.0
+        && noise_band.is_finite()
+        && noise_band > band
+        && width.is_finite()
+        && noise_band < width)
+    {
+        return None;
+    }
+    let half_width = 2.0 / win + 0.5 * slope.abs() * win;
+    if !(half_width > band && half_width < width) {
+        return None;
+    }
+    let extra_bins = (((4.0 * half_width).max(noise_band) - noise_band) / df)
+        .ceil()
+        .min(((width - noise_band) / df).floor());
+    let reference = noise_band + extra_bins * df;
+    (reference.is_finite() && reference > half_width && reference <= width)
+        .then_some((half_width, reference))
+}
+
+/// Retry only the continuation's same five slopes. The frequency band, local
+/// vertex, valley clearance, SNR, robust-z and integration support stay fixed;
+/// the signal's own broad spectral lobe no longer supplies its noise estimate.
+#[allow(clippy::too_many_arguments)]
+fn recovered_continuation_slope(
+    spec: &Spec,
+    j: usize,
+    fc: f64,
+    center: f64,
+    p: &TraceParams,
+    noise_band: f64,
+    half: usize,
+) -> Option<(f64, (f64, f64, f64))> {
+    let tj = spec.t[j];
+    let mut best: Option<(f64, (f64, f64, f64))> = None;
+    for i in 0..=4 {
+        let slope = center - 1.0 + i as f64 * 0.5;
+        let Some((exclusion, reference)) =
+            continuation_noise_reference(spec, slope, p.band, noise_band)
+        else {
+            continue;
+        };
+        if let Some(peak) = profile_peak(
+            spec,
+            j,
+            fc,
+            |t| slope * (t - tj),
+            p.band,
+            exclusion,
+            reference,
+            half,
+            PeakChoice::StrongestQualified {
+                min_snr: p.min_snr,
+                min_z: p.min_z,
+            },
+            None,
+        ) && peak.qualified
+            && best.is_none_or(|b| peak.values.2 > b.1.2)
+        {
+            best = Some((slope, peak.values));
+        }
+    }
+    best
+}
+
 /// Keep every qualified original seed direction. If its entire slope scan failed,
 /// nearby observed peaks can supply a steeper direction: their motion must agree,
 /// and the usual full integration must qualify it before it can guide the trace.
@@ -630,6 +714,15 @@ fn polyfit_slope(x: &[f64], y: &[f64]) -> f64 {
 
 /// Follow the ridge from each seed `(t, f)` in both directions.
 pub fn ridge_trace(spec: &Spec, seeds: &[(f64, f64)], p: &TraceParams) -> Trace {
+    ridge_trace_with_recovery(spec, seeds, p, true)
+}
+
+fn ridge_trace_with_recovery(
+    spec: &Spec,
+    seeds: &[(f64, f64)],
+    p: &TraceParams,
+    recover_lobes: bool,
+) -> Trace {
     let nt = spec.nt();
     if nt < 3 {
         return Trace::default();
@@ -660,8 +753,18 @@ pub fn ridge_trace(spec: &Spec, seeds: &[(f64, f64)], p: &TraceParams) -> Trace 
                     slope0
                 };
                 let f_pred = f_last + slope * (spec.t[ju] - t_last);
-                let res =
-                    best_slope(spec, ju, f_pred, slope, 1.0, 0.5, p, nb, half, false).map(|b| b.1);
+                let res = best_slope(spec, ju, f_pred, slope, 1.0, 0.5, p, nb, half, false)
+                    .or_else(|| {
+                        // Use the same observed-history requirement as the slope
+                        // fit above. A guessed seed direction or isolated noise
+                        // points cannot activate the wider noise reference.
+                        (recover_lobes && ht.len() >= 8)
+                            .then(|| {
+                                recovered_continuation_slope(spec, ju, f_pred, slope, p, nb, half)
+                            })
+                            .flatten()
+                    })
+                    .map(|b| b.1);
                 match res {
                     Some((fhat, snr, z)) if snr >= p.min_snr && z >= p.min_z => {
                         let e = got.entry(ju).or_insert((fhat, snr));
@@ -808,6 +911,221 @@ mod tests {
             },
             received,
         )
+    }
+
+    /// PCM from an emission-time trajectory solved independently by bisection.
+    /// The carrier, speed and range keep every received frequency in the ordinary
+    /// survey band. These are signal-recovery fixtures, not location accuracy.
+    fn continuation_pcm_scene(moving: bool, amplitude: f64) -> (Spec, Vec<f64>) {
+        let received = |heard: f64| {
+            if !moving {
+                return 400.0;
+            }
+            let (v, d, c) = (200.0, 2000.0_f64, 343.0);
+            let relative = heard - (30.0 - d / c);
+            let (mut lo, mut hi) = (-1000.0, relative);
+            for _ in 0..70 {
+                let emitted = 0.5 * (lo + hi);
+                if emitted + d.hypot(v * emitted) / c < relative {
+                    lo = emitted;
+                } else {
+                    hi = emitted;
+                }
+            }
+            let emitted = 0.5 * (lo + hi);
+            400.0 * c / (c + v * v * emitted / d.hypot(v * emitted))
+        };
+        let sr = 4000u32;
+        let duration = if moving { 60 } else { 20 };
+        let (mut phase, mut rng) = (0.0, 77u32);
+        let audio: Vec<f32> = (0..sr as usize * duration)
+            .map(|i| {
+                rng ^= rng << 13;
+                rng ^= rng >> 17;
+                rng ^= rng << 5;
+                phase += std::f64::consts::TAU * received(i as f64 / sr as f64) / sr as f64;
+                (amplitude * phase.sin() + 0.3 * (rng as f64 / u32::MAX as f64 - 0.5)) as f32
+            })
+            .collect();
+        let (fmin, fmax) = if moving {
+            (180.0, 1100.0)
+        } else {
+            (300.0, 500.0)
+        };
+        let mut spec =
+            crate::spectro::stft_band_db(&audio, sr, 0.5, 0.1, fmin, fmax, 0.25, 0.0).unwrap();
+        spec.normalize_rows(None);
+        let truth = spec.t.iter().map(|&time| received(time)).collect();
+        (spec, truth)
+    }
+
+    #[test]
+    fn free_continuation_recovers_a_steep_pcm_pass_without_replacing_original_points() {
+        let (spec, received) = continuation_pcm_scene(true, 0.15);
+        let p = TraceParams {
+            integ_s: 1.5, // The free-reseed measurement caller's integration.
+            ..Default::default()
+        };
+        assert!(received.iter().all(|&f| (35.0..=1100.0).contains(&f)));
+        assert_eq!(spec.meta.nfft, 16_384);
+        let j = spec.frame_index(14.05);
+        let seeds = [(spec.t[j], received[j])];
+        let original = ridge_trace_with_recovery(&spec, &seeds, &p, false);
+        let recovered = ridge_trace(&spec, &seeds, &p);
+        assert!(
+            original.len() > 100,
+            "the seed must establish a real observed ridge"
+        );
+        assert!(
+            original.t.last().is_some_and(|&time| time < 22.0),
+            "the original free trace must still lose the approaching side"
+        );
+        assert!(
+            recovered.len() >= spec.nt() * 95 / 100,
+            "recovered {} of {} observed frames",
+            recovered.len(),
+            spec.nt()
+        );
+        assert!(recovered.t.first().is_some_and(|&time| time < 1.0));
+        assert!(recovered.t.last().is_some_and(|&time| time > 59.0));
+        for ((&time, &frequency), &snr) in original.t.iter().zip(&original.f).zip(&original.snr) {
+            let i = recovered.t.binary_search_by(|t| t.total_cmp(&time)).unwrap();
+            assert_eq!(
+                recovered.f[i], frequency,
+                "changed an original frequency at {time}"
+            );
+            assert_eq!(recovered.snr[i], snr, "changed original evidence at {time}");
+        }
+        let errors: Vec<_> = recovered
+            .t
+            .iter()
+            .zip(&recovered.f)
+            .map(|(&time, &frequency)| frequency - received[spec.frame_index(time)])
+            .collect();
+        let rms = (errors.iter().map(|error| error * error).sum::<f64>()
+            / recovered.len() as f64)
+            .sqrt();
+        assert!(rms < 1.5, "recovered physical-curve RMS {rms} Hz");
+        assert!(
+            errors.iter().all(|error| error.abs() < p.band),
+            "recovered points left the physical ridge"
+        );
+        eprintln!(
+            "physical PCM continuation: {} -> {} points, {rms:.6} Hz RMS",
+            original.len(),
+            recovered.len()
+        );
+    }
+
+    #[test]
+    fn continuation_recovery_preserves_noise_hum_and_unsupported_seed_controls() {
+        for amplitude in [0.0, 0.15] {
+            let (spec, _) = continuation_pcm_scene(false, amplitude);
+            let j = spec.frame_index(10.05);
+            for integ_s in [1.5, 3.0] {
+                let p = TraceParams {
+                    integ_s,
+                    ..Default::default()
+                };
+                let seeds = [(spec.t[j], 400.0)];
+                let original = ridge_trace_with_recovery(&spec, &seeds, &p, false);
+                let recovered = ridge_trace(&spec, &seeds, &p);
+                assert!(
+                    original.len() < 8,
+                    "the PCM control must lack observed slope support"
+                );
+                assert_eq!(
+                    recovered.t, original.t,
+                    "amplitude {amplitude}, integration {integ_s}"
+                );
+                assert_eq!(recovered.f, original.f);
+                assert_eq!(recovered.snr, original.snr);
+            }
+        }
+        let p = TraceParams {
+            integ_s: 1.5,
+            ..Default::default()
+        };
+        for kind in ["steady", "jump", "reset", "burst", "blank", "shoulder"] {
+            let spec = seed_control_scene(|frame| match kind {
+                "steady" => Some((1000.0, 18.0)),
+                "jump" => Some((if frame < 40 { 1008.0 } else { 1000.0 }, 18.0)),
+                "reset" => {
+                    let phase = (frame as isize - 40 + 3).rem_euclid(8) as f64 - 3.0;
+                    Some((1000.0 - 4.35 * phase, 18.0))
+                }
+                "burst" => (frame == 40).then_some((1000.0, 18.0)),
+                "shoulder" => Some((1010.0, 80.0)),
+                _ => None,
+            });
+            let seeds = [(4.0, 1000.0)];
+            let original = ridge_trace_with_recovery(&spec, &seeds, &p, false);
+            let recovered = ridge_trace(&spec, &seeds, &p);
+            assert_eq!(recovered.t, original.t, "{kind}");
+            assert_eq!(recovered.f, original.f, "{kind}");
+            assert_eq!(recovered.snr, original.snr, "{kind}");
+            if !matches!(kind, "steady" | "jump") {
+                assert!(recovered.is_empty(), "{kind}");
+            }
+        }
+    }
+
+    #[test]
+    fn recovered_continuations_still_require_a_local_peak_and_full_support() {
+        let p = TraceParams {
+            integ_s: 1.5,
+            ..Default::default()
+        };
+        let shoulder = seed_control_scene(|frame| {
+            Some((1012.0 - 4.0 * (frame as f64 - 40.0), 80.0))
+        });
+        assert!(
+            recovered_continuation_slope(&shoulder, 40, 1000.0, -40.0, &p, 24.0, 15).is_none(),
+            "a moving out-of-band shoulder is not an observed in-band ridge"
+        );
+        let burst = seed_control_scene(|frame| {
+            (frame.abs_diff(40) <= 2)
+                .then_some((1000.0 - 4.35 * (frame as f64 - 40.0), 12.0))
+        });
+        assert!(
+            recovered_continuation_slope(&burst, 40, 1000.0, -43.5, &p, 24.0, 15).is_none(),
+            "a short burst must still fail full-integration evidence"
+        );
+    }
+
+    #[test]
+    fn continuation_noise_reference_keeps_the_original_bin_lattice_and_bounds() {
+        let mut spec = profile_spec(&[(100.0, 18.0)]);
+        spec.meta.win_s = 0.5;
+        let df = spec.df();
+        let width = spec.f[spec.nf() - 1] - spec.f[0];
+        for slope in [-65.0, -20.0, 20.0, 65.0] {
+            let (exclusion, reference) =
+                continuation_noise_reference(&spec, slope, 6.0, 24.0).unwrap();
+            assert_eq!(
+                exclusion,
+                2.0 / spec.meta.win_s + 0.5 * slope.abs() * spec.meta.win_s
+            );
+            assert!(reference > exclusion && reference <= width);
+            assert_eq!(((reference - 24.0) / df).fract(), 0.0);
+            for i in 0..=192 {
+                let original_offset = -24.0 + i as f64 * df;
+                assert_eq!(((original_offset + reference) / df).fract(), 0.0);
+            }
+        }
+        for slope in [0.0, 1e9, f64::NAN, f64::INFINITY] {
+            assert!(continuation_noise_reference(&spec, slope, 6.0, 24.0).is_none());
+        }
+        for noise_band in [0.0, 6.0, width + 1.0, f64::NAN, f64::INFINITY] {
+            assert!(continuation_noise_reference(&spec, -65.0, 6.0, noise_band).is_none());
+        }
+        for win in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            spec.meta.win_s = win;
+            assert!(continuation_noise_reference(&spec, -65.0, 6.0, 24.0).is_none());
+        }
+        spec.meta.win_s = 0.5;
+        spec.f[1] = spec.f[0];
+        assert!(continuation_noise_reference(&spec, -65.0, 6.0, 24.0).is_none());
     }
 
     #[test]

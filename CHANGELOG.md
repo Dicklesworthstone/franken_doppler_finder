@@ -19,6 +19,43 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+### Continue observed steep aircraft ridges through spectral broadening
+
+A free trace with enough observations for its existing local slope fit can now
+recover when the ordinary continuation loses a steep tone. Only after all five
+original local slopes fail, it retries those same slopes while excluding the Hann
+main lobe and within-window chirp from the noise estimate. The reference expands
+by whole frequency bins, is bounded by the recorded spectrum, and rejects invalid
+metadata. This prevents the signal's own lobe from inflating its noise estimate.
+
+The original slope scan and complete seed-discovery path remain unchanged. The
+same peak band, local-maximum, valley-clearance, SNR, robust-z and integration
+requirements apply. Isolated seed/noise fragments cannot activate recovery.
+The downstream free-reseed fit and full measurement quality gates still decide
+whether the resulting trace becomes a usable aircraft event.
+
+An independent numerical PCM/STFT/trace reproduction used a 60 s, 4 kHz synthetic
+400 Hz aircraft tone at 200 m/s and 2 km range, with seeded noise and every received
+frequency inside the survey band. Recovery extended 193 observed points to 596,
+with 0.744 Hz RMS error against the independently solved received curve; all 193
+original frequencies and SNR values were preserved in this fixture. This is a
+numerical reproduction, not execution of the Rust regression or a location result.
+Noise and steady-hum outputs remained identical with both the caller's 1.5 s and
+the default 3 s integration. Moving out-of-band shoulders and short bursts still
+failed the original local-peak or integrated-evidence requirements.
+
+Four adjacent Rust regressions cover the physical PCM recovery, noise/hum and
+unsupported seeds, out-of-band/burst rejection, and reference bounds/bin alignment:
+`free_continuation_recovers_a_steep_pcm_pass_without_replacing_original_points`,
+`continuation_recovery_preserves_noise_hum_and_unsupported_seed_controls`,
+`recovered_continuations_still_require_a_local_peak_and_full_support`, and
+`continuation_noise_reference_keeps_the_original_bin_lattice_and_bounds`.
+
+Independent source review completed. Native Rust tests, formatting, Clippy,
+release selftest and reference/wrong-date/field replays remain unverified: the
+single-job RCH core build was killed in nalgebra and the execution environment
+became unavailable. No real-recording accuracy or runtime improvement is claimed.
+
 ### Search the uncovered edges of overlapping fine grids
 
 A successful fine grid no longer discards every alternative whose centre lies
