@@ -215,6 +215,7 @@ pub(crate) struct ExportChecks {
     pub strip_video_sei: bool,
     pub audio_audit: Option<AudioAudit>,
     pub keep_audio: bool,
+    pub audio_channel: Option<usize>,
 }
 
 pub(crate) fn export(
@@ -233,8 +234,8 @@ pub(crate) fn export(
         return Err("--keep-audio conflicts with a replacement soundtrack or silence ranges".into());
     }
     let retain_original_audio = checks.keep_audio || !silence_ranges.is_empty();
-    if audio_stream.is_some() && !retain_original_audio {
-        return Err("--audio-stream requires --keep-audio or silence ranges".into());
+    if (audio_stream.is_some() || checks.audio_channel.is_some()) && !retain_original_audio {
+        return Err("selecting an audio stream or channel requires --keep-audio or silence ranges".into());
     }
     let audio_only = validate_destination(out, retain_original_audio)?;
     if checks.strip_video_sei && audio_only {
@@ -279,9 +280,12 @@ pub(crate) fn export(
         let stream = audio_stream.unwrap_or(0);
         let info = probe.selected_info(audio::AudioSelection {
             stream,
-            channel: None,
+            channel: checks.audio_channel,
         })?;
-        let layout = probe.declared_channel_layout(stream).map(str::to_owned);
+        let layout = match checks.audio_channel {
+            Some(_) => Some("mono".to_owned()),
+            None => probe.declared_channel_layout(stream).map(str::to_owned),
+        };
         if checks.keep_audio && info.channels > 2 && layout.is_none() {
             return Err("cannot verify the speaker layout of an unlabeled multichannel track with --keep-audio".into());
         }
@@ -335,7 +339,10 @@ pub(crate) fn export(
             "-shortest",
         ]);
     } else if let Some((info, clock, intervals, _)) = &original_audio {
-        let mut filter = clock.clone();
+        let mut filter = match checks.audio_channel {
+            Some(n) => format!("pan=mono|c0=c{n},{clock}"),
+            None => clock.clone(),
+        };
         if !intervals.is_empty() {
             let ranges = intervals.iter().enumerate().map(|(i, (start, end))| {
                 if through_end && i + 1 == intervals.len() {
@@ -398,7 +405,8 @@ pub(crate) fn export(
     }
     if let Some((info, _, intervals, layout)) = original_audio {
         let audio = &audit.streams[0];
-        if audio.audio_codec != "alac" || audio.channels != info.channels || audio.sample_rate != info.sample_rate {
+        let channels = if checks.audio_channel.is_some() { 1 } else { info.channels };
+        if audio.audio_codec != "alac" || audio.channels != channels || audio.sample_rate != info.sample_rate {
             return Err("export verification found a changed audio format".into());
         }
         // ALAC supports a subset of FFmpeg's layouts. In particular, 6.1 can
@@ -699,6 +707,40 @@ mod tests {
         assert!(export(&media, &refused, None, &cut, None, None, keep()).is_err());
         assert!(export(&media, &refused, Some(&media), &[], None, None, keep()).is_err());
         assert!(!refused.exists());
+    }
+
+    #[test]
+    #[ignore = "requires ffmpeg and ffprobe"]
+    fn exports_only_the_selected_channel_with_and_without_cuts() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("interview.wav");
+        let made = ffmpeg().args(["-f", "lavfi", "-i",
+            "aevalsrc=0.125|0.25:s=8000:d=1:c=stereo", "-c:a", "pcm_s16le"])
+            .arg(&src).output().unwrap();
+        assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+        for channel in [0, 1] {
+            for cut in [false, true] {
+                let out = dir.path().join(format!("ch{channel}-{cut}.m4a"));
+                let cuts = if cut { vec!["0.25..0.5".parse().unwrap()] } else { vec![] };
+                export(&src, &out, None, &cuts, None, None, ExportChecks {
+                    keep_audio: !cut, audio_channel: Some(channel), ..Default::default()
+                }).unwrap();
+                let pcm = ffmpeg().arg("-i").arg(&out)
+                    .args(["-map", "0:a", "-f", "s16le", "-"]).output().unwrap();
+                assert!(pcm.status.success());
+                assert_eq!(pcm.stdout.len(), 8000 * 2);
+                for (i, bytes) in pcm.stdout.chunks_exact(2).enumerate() {
+                    let expected = if cut && (2000..4000).contains(&i) { 0 }
+                        else if channel == 0 { 4096 } else { 8192 };
+                    assert_eq!(i16::from_le_bytes([bytes[0], bytes[1]]), expected);
+                }
+            }
+        }
+        let absent = dir.path().join("absent.m4a");
+        assert!(export(&src, &absent, None, &[], None, None, ExportChecks {
+            keep_audio: true, audio_channel: Some(2), ..Default::default()
+        }).is_err());
+        assert!(!absent.exists());
     }
 
     #[test]

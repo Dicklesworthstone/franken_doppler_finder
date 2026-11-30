@@ -19,6 +19,11 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+### Retain one microphone channel when preparing a recording for publication
+
+`fdop mute --audio-channel N` can export an isolated narration channel as mono. It works with `--keep-audio`, manual cuts and detected cuts, and supports the finished-audio check. Channel selection precedes editing on the recording clock.
+
+
 ### Start steep ridges whose spectral lobe blocks the initial seed
 
 The free tracer can now recover a seed that produced no observations before an

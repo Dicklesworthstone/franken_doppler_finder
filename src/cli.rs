@@ -50,6 +50,9 @@ pub enum Cmd {
         /// Original audio track to keep in full or with cuts (zero-based, default 0).
         #[arg(long, value_name = "N", requires = "original_audio_mode")]
         audio_stream: Option<usize>,
+        /// Keep only this zero-based channel of the original track as mono, with no downmix.
+        #[arg(long, value_name = "N", requires = "original_audio_mode")]
+        audio_channel: Option<usize>,
         /// Strip H.264/HEVC SEI (including in-band captions and display metadata) from the copied MP4 video.
         #[arg(long)]
         strip_video_sei: bool,
@@ -447,9 +450,14 @@ fn run(cli: Cli) -> Result<i32, String> {
             check_audio,
             strip_video_sei,
             audio_stream,
+            audio_channel,
             out,
         } => {
             let selected = audio_stream.unwrap_or(0);
+            let source = match audio_channel {
+                Some(n) => format!("audio stream {selected}, channel {n}"),
+                None => format!("audio stream {selected}"),
+            };
             let mut media = media;
             let mut ranges = silence_range;
             let mut revision = None;
@@ -457,11 +465,12 @@ fn run(cli: Cli) -> Result<i32, String> {
                 crate::mute::validate_destination(&out, true)?;
                 media = crate::mute::local_media(&media)?;
                 revision = Some(crate::mute::SourceRevision::read(&media)?);
-                ranges = audited_silence_ranges(&media, selected, padding)?;
+                ranges = audited_silence_ranges(&media, selected, audio_channel, padding)?;
             }
             crate::mute::export(&media, &out, soundtrack.as_deref(), &ranges, audio_stream, revision.as_ref(),
                 crate::mute::ExportChecks {
                     keep_audio,
+                    audio_channel,
                     strip_video_sei,
                     audio_audit: check_audio.then_some(check_exported_audio),
                 })?;
@@ -469,11 +478,11 @@ fn run(cli: Cli) -> Result<i32, String> {
                 println!("Finished audio check passed: no flyovers measured in the exported audio.");
             }
             if silence_detected.is_some() {
-                println!("Wrote {} with {} measured interval(s) muted on audio stream {selected}. Aircraft sound can extend beyond these cuts. Listen to the export before sharing.", out.display(), ranges.len());
+                println!("Wrote {} with {} measured interval(s) muted on {source}. Aircraft sound can extend beyond these cuts. Listen to the export before sharing.", out.display(), ranges.len());
             } else if !ranges.is_empty() {
-                println!("Wrote {} with the requested intervals muted on audio stream {}. Review the final recording before sharing.", out.display(), audio_stream.unwrap_or(0));
+                println!("Wrote {} with the requested intervals muted on {source}. Review the final recording before sharing.", out.display());
             } else if keep_audio {
-                println!("Wrote {} with audio stream {selected} retained in full. The original sound can still disclose the recording site.", out.display());
+                println!("Wrote {} with {source} retained in full. The original sound can still disclose the recording site.", out.display());
             } else if soundtrack.is_some() {
                 println!("Wrote {} with one replacement soundtrack and no recognized location tags. Review the video and audit the replacement audio before sharing.", out.display());
             } else {
@@ -906,6 +915,7 @@ fn measure_track_views(
 fn audited_silence_ranges(
     media: &std::path::Path,
     stream: usize,
+    channel: Option<usize>,
     padding_s: f64,
 ) -> Result<Vec<crate::mute::SilenceRange>, String> {
     if !padding_s.is_finite() || padding_s < 0.0 {
@@ -914,7 +924,15 @@ fn audited_silence_ranges(
     let (probe, inventory) = audio::AudioProbe::for_offline_audit(media)?;
     let info = inventory.streams.get(stream)
         .ok_or_else(|| format!("audio stream {stream} is absent ({} audio streams)", inventory.streams.len()))?;
-    let views = measure_track_views(&probe, info, None, &Log::new(false))?;
+    let log = Log::new(false);
+    let views = if let Some(n) = channel {
+        let selection = AudioSelection { stream, channel };
+        let info = probe.selected_info(selection)?;
+        let audit = measure_audio_source(&probe, &info, selection, None, &log)?;
+        vec![(format!("stream-{stream}-channel-{n}"), audit.summary)]
+    } else {
+        measure_track_views(&probe, info, None, &log)?
+    };
     detected_silence_ranges(&views, stream, padding_s)
 }
 
@@ -1699,6 +1717,20 @@ mod tests {
                 }
             }
         }
+        let single = dir.join("one-channel.m4a");
+        assert_eq!(run(Cli::try_parse_from([
+            "fdop", "mute", multi.to_str().unwrap(), "--silence-detected", "2",
+            "--audio-stream", "1", "--audio-channel", "1", "-o", single.to_str().unwrap(),
+        ]).unwrap()).unwrap(), 0);
+        let source = audio::probe_audio_inventory(&single).unwrap();
+        assert_eq!(source.streams.len(), 1);
+        assert_eq!(source.streams[0].channels, 1);
+        let selected = audio::decode_with_selection(&single, 0.0, None, 4000,
+            AudioSelection { stream: 0, channel: None }).unwrap();
+        let trace = &views[3]["measured_pass_spans"][0];
+        let lo = (trace["first_trace_s"].as_f64().unwrap() * 4000.0).ceil() as usize;
+        let hi = (trace["last_trace_s"].as_f64().unwrap() * 4000.0).floor() as usize;
+        assert!(hi > lo && selected[lo..=hi].iter().all(|&sample| sample == 0.0));
         let refused = dir.join("no-detection.m4a");
         assert!(apply("0", &refused).unwrap_err().contains("no measured aircraft spans"));
         assert!(!refused.exists());
@@ -2160,8 +2192,9 @@ mod tests {
     fn whole_track_export_selects_one_track_and_excludes_other_audio_modes() {
         let base = ["fdop", "mute", "source.mov", "-o", "out.m4a", "--keep-audio"];
         let parse = |tail: &[&str]| Cli::try_parse_from(base.iter().chain(tail));
-        assert!(matches!(parse(&["--audio-stream", "1", "--check-audio"]).unwrap().cmd,
-            Cmd::Mute { keep_audio: true, audio_stream: Some(1), check_audio: true, .. }));
+        assert!(matches!(parse(&["--audio-stream", "1", "--audio-channel", "0", "--check-audio"]).unwrap().cmd,
+            Cmd::Mute { keep_audio: true, audio_stream: Some(1), audio_channel: Some(0), check_audio: true, .. }));
+        assert!(Cli::try_parse_from(["fdop", "mute", "clip.mov", "-o", "out.mp4", "--audio-channel", "1"]).is_err());
         for mode in [["--silence-range", "0..1"], ["--silence-detected", "1"], ["--soundtrack", "voice.wav"]] {
             assert!(parse(&mode).is_err(), "{mode:?}");
         }

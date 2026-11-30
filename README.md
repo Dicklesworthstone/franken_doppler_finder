@@ -1136,7 +1136,13 @@ a recording and checks the finished audio for measured flyovers before publishin
 fdop mute interviews.mkv --keep-audio --audio-stream 1 --check-audio --out interview.m4a
 ```
 
-This mode encodes the whole selected track as ALAC on the recording clock, including
+To retain just one microphone, add `--audio-channel N` (zero-based). For example,
+`fdop mute interviews.mkv --keep-audio --audio-stream 1 --audio-channel 0 --check-audio --out voice.m4a`
+exports the first channel of the second track as mono. Manual cuts apply to that channel. With
+`--silence-detected`, the detector measures the retained channel and uses its intervals. The exporter
+checks that the encoded output is mono at the source sample rate.
+
+Without channel selection, this mode encodes the whole selected track as ALAC on the recording clock, including
 its original channel count, sample rate and leading delay. It works with both M4A
 and MP4. The export checks the declared speaker layout and withholds the file if
 ALAC changes it. A track with more than two channels needs a declared layout for
@@ -1160,7 +1166,7 @@ fdop mute interviews.mkv --audio-stream 1 --silence-detected 10 --out edited.m4a
 fdop detect edited.m4a --all-audio --offline
 ```
 
-The command measures the selected track's mix and each of its channels locally,
+By default, the command measures the selected track's mix and each of its channels locally,
 merges overlapping cuts, and silences all retained channels during those intervals.
 It also works with an MP4 video destination. Padding that reaches a track boundary
 stops at the beginning or continues through the last native audio sample. Enter
