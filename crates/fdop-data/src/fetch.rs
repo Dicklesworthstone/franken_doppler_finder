@@ -549,7 +549,8 @@ fn matches_day_releases(sources: &[String], day: (i64, u32, u32), feedset: &str)
         })
 }
 
-/// Smallest readable cached day store for `feedset` covering the requested day slice.
+/// Prefer a fully parsed, identified catalogue. Within each coverage class, keep
+/// the smallest compatible cache covering the requested day slice.
 fn find_cached(
     dir: &Path,
     feedset: &str,
@@ -572,9 +573,7 @@ fn find_cached(
         }
     }
     candidates.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    let mut legacy = None;
-    let mut unlabelled = None;
-    let mut unlabelled_legacy = None;
+    let mut fallback = None;
     for (_, p) in candidates {
         match CachedDay::scan(&p) {
             Ok(s)
@@ -597,22 +596,23 @@ fn find_cached(
                     ));
                     continue;
                 }
-                if required_context.is_some_and(|required|
-                    !DayContext::from_stats(&s.meta.stats).is_some_and(|context| context.includes(required)))
-                {
-                    if opts.offline {
-                        let fallback = if identified { &mut legacy } else { &mut unlabelled_legacy };
-                        fallback.get_or_insert((p, s));
-                    } else {
-                        opts.say(&format!("[adsb] {label}: cache {} lacks verified midnight coverage; rebuilding for this multi-day window", p.display()));
-                    }
+                let verified_context = required_context.is_none_or(|required| {
+                    DayContext::from_stats(&s.meta.stats).is_some_and(|c| c.includes(required))
+                });
+                if !verified_context && !opts.offline {
+                    opts.say(&format!("[adsb] {label}: cache {} lacks verified midnight coverage; rebuilding for this multi-day window", p.display()));
                     continue;
                 }
-                if identified {
+                let fully_parsed = s.meta.stats["parse_errors"].as_u64() == Some(0);
+                if identified && verified_context && fully_parsed {
                     return Some((p, s));
                 }
-                if unlabelled.is_none() {
-                    unlabelled = Some((p, s));
+                // Provenance and midnight support retain precedence. Within those
+                // constraints, prefer known-complete parsing; keep the first (smallest)
+                // equally qualified fallback. A closed gzip alone proves no trace counts.
+                let quality = (identified, verified_context, fully_parsed);
+                if fallback.as_ref().is_none_or(|(best, _)| quality > *best) {
+                    fallback = Some((quality, (p, s)));
                 }
             }
             Ok(_) => opts.say(&format!(
@@ -626,9 +626,7 @@ fn find_cached(
         }
     }
     find_cached_regions(dir, feedset, want, label, opts, required_context)
-        .or(legacy)
-        .or(unlabelled)
-        .or(unlabelled_legacy)
+        .or_else(|| fallback.map(|(_, hit)| hit))
 }
 
 /// Combine complete regional catalogues only when their actual ingest rectangles
@@ -2984,11 +2982,11 @@ mod tests {
                     arrivals.reverse();
                 }
                 let mut retained = None;
+                let path = day_dir(&cache, day).join(format!("{}_{key}.fdtrk", main.tag_word()));
                 let failures = collect_streamed_days(arrivals, vec![2], |di, parts, tags, fs| {
                     assert_eq!(di, 0);
                     assert_eq!(fs, main.tag_word());
                     let store = build_day_store(parts, &cache_spec, tags, day_context(day));
-                    let path = day_dir(&cache, day).join(format!("{fs}_{key}.fdtrk"));
                     retained = Some(CachedDay::publish(store, &path)?);
                     Ok(())
                 });
@@ -3010,7 +3008,7 @@ mod tests {
                     DayContext::from_stats(&saved.meta.stats)
                         .is_some_and(|c| c.includes(day_context(day)))
                 );
-                let published = TrackStore::load(&saved.path).unwrap();
+                let published = TrackStore::load(&path).unwrap();
                 assert_eq!(published.n_points(), expected.n_points());
                 assert_eq!(published.legs[0].points, expected.legs[0].points);
 
@@ -6861,8 +6859,9 @@ mod tests {
                 .any(|s| s.contains("could not checkpoint raw feed"))
         );
         let store = build_day_store(vec![usable], &sp, vec![release.tag], context);
-        let saved = CachedDay::publish(store, &blocked.join("completed.fdtrk")).unwrap();
-        assert!(!TrackStore::load(&saved.path).unwrap().legs.is_empty());
+        let path = blocked.join("completed.fdtrk");
+        CachedDay::publish(store, &path).unwrap();
+        assert!(!TrackStore::load(&path).unwrap().legs.is_empty());
     }
 
     #[test]
@@ -7170,6 +7169,35 @@ mod tests {
         let recovered = fetch_window(&sp, &cache, &opts).unwrap();
         assert_eq!(recovered.legs.len(), 1);
         assert!(recovered.meta.stats["notes"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_incomplete_exact_cache_cannot_hide_fully_parsed_covering_tracks() {
+        use crate::ingest::tests::{gz, spec, tar_of};
+
+        let want = spec();
+        let cache = local_archive_fixture_dir("partial-exact-complete-wider");
+        let opts = FetchOptions { offline: true, include_mlat: false, ..Default::default() };
+        // A well-formed empty trace and an unreadable aircraft member produce a
+        // usable but incomplete store whose region contains no retained flights.
+        let tar = tar_of(&[
+            ("trace_full_000001.json", gz(r#"{"trace":[]}"#)),
+            ("trace_full_a1b2c3.json", gz("broken")),
+        ]);
+        let part = ingest_reader(tar.as_slice(), "prod", &want, &|_| {}).unwrap();
+        let incomplete = build_store(vec![part], &want, vec![synthetic_tag(Feed::Prod)]);
+        save_regional_cache(&cache, &incomplete, "prod");
+        let fallback = fetch_window(&want, &cache, &opts).unwrap();
+        assert!(fallback.legs.is_empty());
+        assert!(fallback.meta.stats["notes"].as_array().unwrap().iter().any(|note|
+            note.as_str().is_some_and(|s| s.contains("trace members could not be parsed"))));
+
+        let wider = IngestSpec { bbox: BBox::new(39.0, -75.0, 42.0, -72.0), ..want };
+        save_regional_cache(&cache, &synthetic_store(&wider), "prod");
+        let recovered = fetch_window(&want, &cache, &opts).unwrap();
+        assert_eq!(recovered.legs.len(), 1);
+        assert_eq!(recovered.legs[0].icao, "a1b2c3");
+        assert_eq!(recovered.meta.stats["notes"], serde_json::json!([]));
     }
 
     #[test]

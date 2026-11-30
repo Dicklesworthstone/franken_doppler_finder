@@ -1305,7 +1305,7 @@ listing. A separate MLAT-only import can upgrade a main-feed cache when its comp
 raw main feed is available; MLAT alone never certifies a day. Complete processed
 cache hits are reused, with progress explaining that their local archives were
 not read; this flag does not force replacement of existing complete catalogues.
-The same `--pad-km` and `--include-jets` considerations above apply.
+Within the same feed set, a fully parsed, release-identified covering cache or verified union of regional caches takes precedence over an exact cache hit with recorded trace parse errors. When only partially parsed data is available, the usable tracks and the missing-member warning remain available. The same `--pad-km` and `--include-jets` considerations above apply.
 
 ### Read a saved search result
 

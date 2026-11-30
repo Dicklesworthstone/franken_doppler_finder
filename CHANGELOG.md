@@ -19,6 +19,10 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+### Prefer complete cached flight coverage
+
+A narrow day cache with lost aircraft traces could hide a fully parsed catalogue covering the same request. Fetch and locate now check wider caches and compatible regional unions before falling back to the partial data.
+
 ### Apply a minimum confidence grade to live or saved results
 
 `fdop locate` and `fdop report` accept `--min-confidence low|medium|high`. Exit 1 signals a refusal or a final answer below the requested grade. The command still produces its normal report so callers can inspect the evidence. An unavailable location or an unrecognized saved grade cannot satisfy the requirement.
