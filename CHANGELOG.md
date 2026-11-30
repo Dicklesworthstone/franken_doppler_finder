@@ -19,6 +19,8 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+- `fdop mute --keep-range START..END` can retain multiple reviewed excerpts on the recording clock. The exporter verifies silence across every retained channel outside those intervals through EOF before publishing the MP4 or M4A.
+
 - ADS-B release discovery now records whether GitHub was queried after the publication window closed. A copied early listing can no longer hide a later feed because its file modification time changed. Existing listings remain readable offline and refresh on their next online lookup.
 
 ### Finish an acoustically determined refusal without loading flight archives

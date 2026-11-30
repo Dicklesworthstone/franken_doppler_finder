@@ -41,6 +41,9 @@ pub enum Cmd {
         /// Keep the selected original audio track in full, dropping alternate audio and copied metadata.
         #[arg(long, group = "original_audio_mode", conflicts_with = "soundtrack")]
         keep_audio: bool,
+        /// Keep original sound only between START and END seconds (repeatable); silence everything else.
+        #[arg(long, group = "original_audio_mode", value_name = "START..END", conflicts_with = "soundtrack")]
+        keep_range: Vec<crate::mute::SilenceRange>,
         /// Mute the selected audio track between START and END seconds on the recording clock (repeatable).
         #[arg(long, group = "original_audio_mode", value_name = "START..END", conflicts_with = "soundtrack")]
         silence_range: Vec<crate::mute::SilenceRange>,
@@ -471,6 +474,7 @@ fn run(cli: Cli) -> Result<i32, String> {
             media,
             soundtrack,
             keep_audio,
+            keep_range,
             silence_range,
             silence_detected,
             check_audio,
@@ -493,9 +497,11 @@ fn run(cli: Cli) -> Result<i32, String> {
                 revision = Some(crate::mute::SourceRevision::read(&media)?);
                 ranges = audited_silence_ranges(&media, selected, audio_channel, padding)?;
             }
+            let approved_ranges = keep_range.len();
             crate::mute::export(&media, &out, soundtrack.as_deref(), &ranges, audio_stream, revision.as_ref(),
                 crate::mute::ExportChecks {
                     keep_audio,
+                    keep_ranges: keep_range,
                     audio_channel,
                     strip_video_sei,
                     audio_audit: check_audio.then_some(check_exported_audio),
@@ -507,6 +513,8 @@ fn run(cli: Cli) -> Result<i32, String> {
                 println!("Wrote {} with {} measured interval(s) muted on {source}. Aircraft sound can extend beyond these cuts. Listen to the export before sharing.", out.display(), ranges.len());
             } else if !ranges.is_empty() {
                 println!("Wrote {} with the requested intervals muted on {source}. Review the final recording before sharing.", out.display());
+            } else if approved_ranges > 0 {
+                println!("Wrote {} with original sound from {source} permitted only in {approved_ranges} requested interval(s). Review these passages before sharing.", out.display());
             } else if keep_audio {
                 println!("Wrote {} with {source} retained in full. The original sound can still disclose the recording site.", out.display());
             } else if soundtrack.is_some() {
@@ -2245,6 +2253,18 @@ mod tests {
         ]).is_err());
         args.extend(["--soundtrack", "voice.wav"]);
         assert!(Cli::try_parse_from(args).is_err());
+    }
+
+    #[test]
+    fn approved_audio_windows_repeat_and_exclude_other_audio_modes() {
+        let base = ["fdop", "mute", "interview.mov", "-o", "clean.m4a", "--keep-range", "1..3"];
+        let parse = |tail: &[&str]| Cli::try_parse_from(base.iter().chain(tail));
+        assert!(matches!(parse(&["--keep-range", "8..10", "--audio-channel", "1", "--check-audio"]).unwrap().cmd,
+            Cmd::Mute { keep_range, audio_channel: Some(1), check_audio: true, .. } if keep_range.len() == 2));
+        for flags in [&["--keep-audio"][..], &["--silence-range", "1..2"], &["--silence-detected", "0"],
+            &["--soundtrack", "voice.wav"]] {
+            assert!(parse(flags).is_err());
+        }
     }
 
     #[test]

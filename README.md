@@ -1162,6 +1162,14 @@ fdop mute clip.mov --silence-range 12.5..48 --silence-range 96..140 --out edited
 fdop detect edited.mp4 --all-audio --offline
 ```
 
+To publish just the passages you have reviewed, use `--keep-range` once per approved interval. For example, this keeps two excerpts from the first audio track on the original recording clock:
+
+```bash
+fdop mute interview.mov --keep-range 12.5..24 --keep-range 61..75 --check-audio --out interview.mp4
+```
+
+Touching and overlapping intervals are merged. Only whole native samples inside the approved intervals may be audible. The exporter decodes the staged audio and checks for digital silence before the first excerpt, in each gap, and through the end. The selected audio must reach the last approved whole sample. Use `--audio-stream` or `--audio-channel` to select the source and `.m4a` for audio-only output. The approved excerpts themselves can still contain identifying sound.
+
 To mute measured passes directly, use `--silence-detected PADDING_SECONDS`. This
 example keeps the second audio track and adds ten seconds on each side of every
 measured trace. Choose the padding after listening to your recording.

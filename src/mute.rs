@@ -47,22 +47,25 @@ impl FromStr for SilenceRange {
     }
 }
 
-/// Round out to complete samples and merge overlapping or adjacent intervals.
-fn sample_intervals(ranges: &[SilenceRange], rate: u32) -> Result<Vec<(u64, u64)>, String> {
+/// Intervals to silence on the native sample clock. Only samples entirely
+/// inside an approved range may be audible.
+fn sample_intervals(ranges: &[SilenceRange], rate: u32, keep: bool) -> Result<Vec<(u64, u64)>, String> {
     let mut intervals = Vec::with_capacity(ranges.len());
     for range in ranges {
         if !range.start.is_finite() || !range.end.is_finite() || range.start < 0.0 || range.end <= range.start {
             return Err("invalid silence range boundaries".into());
         }
-        let start = (range.start * f64::from(rate)).floor();
-        let end = (range.end * f64::from(rate)).ceil();
+        let start = range.start * f64::from(rate);
+        let end = range.end * f64::from(rate);
         if rate == 0 || end > (1_u64 << 53) as f64 {
             return Err("silence range exceeds the supported sample clock".into());
         }
-        intervals.push((start as u64, end as u64));
+        // Merge approved windows before rounding. A sample crossing two
+        // touching windows is completely contained in their union.
+        intervals.push(if keep { (start, end) } else { (start.floor(), end.ceil()) });
     }
-    intervals.sort_unstable();
-    let mut merged = Vec::<(u64, u64)>::new();
+    intervals.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    let mut merged = Vec::<(f64, f64)>::new();
     for (start, end) in intervals {
         if let Some(last) = merged.last_mut() && start <= last.1 {
             last.1 = last.1.max(end);
@@ -70,7 +73,25 @@ fn sample_intervals(ranges: &[SilenceRange], rate: u32) -> Result<Vec<(u64, u64)
             merged.push((start, end));
         }
     }
-    Ok(merged)
+    if !keep {
+        return Ok(merged.into_iter().map(|(start, end)| (start as u64, end as u64)).collect());
+    }
+    let mut cuts = Vec::with_capacity(merged.len() + 1);
+    let mut cursor = 0;
+    for (start, end) in merged {
+        let (start, end) = (start.ceil() as u64, end.floor() as u64);
+        if start >= end {
+            return Err("keep range contains no complete sample at the selected audio rate".into());
+        }
+        if start > cursor {
+            cuts.push((cursor, start));
+        }
+        cursor = end;
+    }
+    // The last interval is open. Its nominal end marks the minimum
+    // decoded length, so a keep range can end exactly at the last sample.
+    cuts.push((cursor, cursor));
+    Ok(cuts)
 }
 
 // Check the decoded export itself, including every channel, up to the last requested
@@ -88,7 +109,7 @@ fn verify_silence(
     if channels == 0 || end.checked_mul(frame_bytes).is_none() {
         return Err("invalid audio dimensions for silence verification".into());
     }
-    let minimum_frames = if through_end {
+    let minimum_frames = if through_end && end != last_start {
         // The decoded audit duration is quantized to 1/4000 s; converting its
         // end back to the native clock also rounds outward by up to one sample.
         let rounding = u64::from(info.sample_rate) / 4000 + 1;
@@ -197,7 +218,7 @@ pub(crate) fn validate_destination(out: &Path, retain_original_audio: bool) -> R
     let extension = out.extension().unwrap_or_default();
     let audio_only = extension.eq_ignore_ascii_case("m4a");
     if audio_only && !retain_original_audio {
-        return Err("an .m4a export needs --keep-audio, --silence-range or --silence-detected".into());
+        return Err("an .m4a export needs --keep-audio, --keep-range, --silence-range or --silence-detected".into());
     }
     if !audio_only && !extension.eq_ignore_ascii_case("mp4") {
         return Err("mute output must be a new .mp4 or .m4a file".into());
@@ -215,6 +236,7 @@ pub(crate) struct ExportChecks {
     pub strip_video_sei: bool,
     pub audio_audit: Option<AudioAudit>,
     pub keep_audio: bool,
+    pub keep_ranges: Vec<SilenceRange>,
     pub audio_channel: Option<usize>,
 }
 
@@ -233,9 +255,13 @@ pub(crate) fn export(
     if checks.keep_audio && (soundtrack.is_some() || !silence_ranges.is_empty()) {
         return Err("--keep-audio conflicts with a replacement soundtrack or silence ranges".into());
     }
-    let retain_original_audio = checks.keep_audio || !silence_ranges.is_empty();
+    let keep = !checks.keep_ranges.is_empty();
+    if keep && (checks.keep_audio || soundtrack.is_some() || !silence_ranges.is_empty()) {
+        return Err("choose --keep-range on its own or select a different audio mode".into());
+    }
+    let retain_original_audio = checks.keep_audio || keep || !silence_ranges.is_empty();
     if (audio_stream.is_some() || checks.audio_channel.is_some()) && !retain_original_audio {
-        return Err("selecting an audio stream or channel requires --keep-audio or silence ranges".into());
+        return Err("selecting an audio stream or channel requires an original audio mode".into());
     }
     let audio_only = validate_destination(out, retain_original_audio)?;
     if checks.strip_video_sei && audio_only {
@@ -273,7 +299,7 @@ pub(crate) fn export(
     let mut original_audio = None;
     // The audit produces chronologically ordered, merged ranges. Only its
     // final range can designate the actual end of the retained stream.
-    let through_end = silence_ranges.last().is_some_and(|r| r.through_end);
+    let through_end = keep || silence_ranges.last().is_some_and(|r| r.through_end);
     let mut cmd = Command::new("ffmpeg");
     if retain_original_audio {
         let probe = audio::AudioProbe::open_offline(&media)?;
@@ -289,7 +315,8 @@ pub(crate) fn export(
         if checks.keep_audio && info.channels > 2 && layout.is_none() {
             return Err("cannot verify the speaker layout of an unlabeled multichannel track with --keep-audio".into());
         }
-        let intervals = sample_intervals(silence_ranges, info.sample_rate)?;
+        let ranges = if keep { checks.keep_ranges.as_slice() } else { silence_ranges };
+        let intervals = sample_intervals(ranges, info.sample_rate, keep)?;
         let clock = probe.clock_resampler(&info, info.sample_rate);
         // Shift every stream by the same epoch; the video is still packet-copied.
         // A mid-stream layout/rate change must not reset the sample index or
@@ -456,7 +483,57 @@ mod tests {
         }
         let ranges: Vec<_> = ["1.00001..1.5", "0.25001..0.5", "0.5..1.1", "2..3.1"]
             .map(|s| s.parse().unwrap()).into();
-        assert_eq!(sample_intervals(&ranges, 100).unwrap(), [(25, 150), (200, 310)]);
+        assert_eq!(sample_intervals(&ranges, 100, false).unwrap(), [(25, 150), (200, 310)]);
+    }
+
+    #[test]
+    fn keep_ranges_round_inward_and_silence_the_complement() {
+        let ranges = ["1.002..2.009", "0.128..0.507", "0.48..1.5", "3..4"]
+            .map(|s| s.parse().unwrap());
+        assert_eq!(sample_intervals(&ranges, 100, true).unwrap(), [(0, 13), (200, 300), (400, 400)]);
+        let touching = ["0..0.004", "0.004..0.5"].map(|s| s.parse().unwrap());
+        assert_eq!(sample_intervals(&touching, 100, true).unwrap(), [(50, 50)]);
+        assert!(sample_intervals(&["0.001..0.008".parse().unwrap()], 100, true).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires ffmpeg and ffprobe"]
+    fn keep_windows_verify_head_gaps_and_tail_on_the_movie_clock() {
+        let dir = tempfile::tempdir().unwrap();
+        let media = dir.path().join("interview.mkv");
+        let made = ffmpeg().args(["-f", "lavfi", "-i", "color=s=32x24:r=10:d=2",
+            "-itsoffset", "0.25", "-f", "lavfi", "-i", "aevalsrc=0.125|0.25:s=8000:d=1:c=stereo",
+            "-map", "0:v", "-map", "1:a", "-c:v", "mpeg4", "-c:a", "pcm_s16le"])
+            .arg(&media).output().unwrap();
+        assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+        let keep = |windows: &[&str]| ExportChecks {
+            keep_ranges: windows.iter().map(|s| s.parse().unwrap()).collect(),
+            ..Default::default()
+        };
+        for ext in ["m4a", "mp4"] {
+            let output = dir.path().join(format!("approved.{ext}"));
+            // The partial boundary samples must be silent. The first two
+            // approved windows overlap and the input audio has a 250 ms delay.
+            let windows = ["0.8..1", "0.50001..0.65", "0.6..0.70009"];
+            export(&media, &output, None, &[], None, None, keep(&windows)).unwrap();
+            let pcm = ffmpeg().arg("-i").arg(&output)
+                .args(["-map", "0:a:0", "-f", "s16le", "-"]).output().unwrap();
+            assert!(pcm.status.success());
+            assert_eq!(pcm.stdout.len(), 10_000 * 4);
+            for (i, frame) in pcm.stdout.chunks_exact(4).enumerate() {
+                let actual = [i16::from_le_bytes([frame[0], frame[1]]), i16::from_le_bytes([frame[2], frame[3]])];
+                let permitted = (4001..5600).contains(&i) || (6400..8000).contains(&i);
+                assert_eq!(actual, if permitted { [4096, 8192] } else { [0, 0] }, "{ext} sample {i}");
+            }
+            if ext == "mp4" {
+                assert_eq!(decoded_video_hash(&media), decoded_video_hash(&output));
+            }
+        }
+        let all = dir.path().join("through-end.m4a");
+        export(&media, &all, None, &[], None, None, keep(&["0..1.25"])).unwrap();
+        let refused = dir.path().join("too-long.m4a");
+        assert!(export(&media, &refused, None, &[], None, None, keep(&["0..1.251"])).is_err());
+        assert!(!refused.exists());
     }
 
     #[test]
