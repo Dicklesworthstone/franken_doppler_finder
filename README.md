@@ -2205,8 +2205,15 @@ Design notes:
   remains a constraint. Both endpoint secants and central finite-difference derivatives
   must resolve the inferred arc within the existing 25 m/s allowance. Only locally supported
   adjacent edges gain permission; earlier winning reports and separately supported parts
-  retain their protection. Recovered positions keep the existing interpolation and do not
-  gain reported-velocity credit.
+  retain their protection. Recovered positions do not gain reported-velocity credit.
+  Missing interior speed or heading can also use a tangent independently corroborated by
+  four fresh positions, with the target observation inside that support. The same turn,
+  report, sampling and subsonic checks apply. If those positions independently support
+  constant acceleration, the existing central derivative keeps priority; a circular fit's
+  positional tolerance cannot disturb an already supported accelerating trajectory.
+  Accepted reported velocities, local vertical motion, knot positions and recording times
+  remain intact. The added physical regressions compare analytic positions and received
+  Doppler, including acceleration-preservation controls; real recordings need replay.
 - **Close passes can seed the search between grid lines.** A measured distance interval can fit wholly
   between the default 350 m cross-track samples. When a side has no accepted grid point, the search tries
   an interior point using the terrain height at every probe. A rejected point outside the requested

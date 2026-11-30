@@ -19,6 +19,32 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+### Recover corroborated turning motion inside a flight track
+
+Interior observations missing speed or heading can now use the circular tangents
+already checked by four fresh positions. The observation must lie inside that
+support, and the existing independent fourth-position, telemetry, cadence, stale-data,
+subsonic and velocity-consistency checks still apply. Accepted reports, knot positions,
+timestamps, vertical motion and reported-velocity credit retain their treatment.
+
+Independent review found that a parabolic acceleration can also pass the circular
+model's positional tolerance. Interior recovery therefore preserves the original
+central derivative whenever the same observations independently support constant
+acceleration. Endpoint recovery keeps its existing acceleration-first behavior.
+
+Three regressions cover analytic position and received Doppler through 48 turning
+cases, an exact-acceleration counterexample, and rejection of stale, inconsistent,
+unresolved or insufficient observations. The tests are
+`missing_interior_motion_recovers_corroborated_turning_tangents`,
+`interior_turn_recovery_preserves_independently_supported_acceleration` and
+`interior_turn_recovery_requires_independent_fresh_motion_support`.
+
+Independent source review, pinned rustfmt parsing and diff checks completed. The
+workspace build was killed with exit 137 before any tests ran. A reduced single-job
+core build also ended in SIGKILL while compiling the existing fsci-special dependency,
+before reaching this crate. The new Rust tests, Clippy, release selftest and reference/
+field replays remain unverified. No accuracy or performance improvement is claimed.
+
 ### Recover a healthy audio channel after a failed downmix
 
 `locate --auto-channel` now records a failed initial mono mix and tries the
@@ -59,7 +85,10 @@ boundary-layer adjustment while the sounding retains its upper-air winds.
 Regressions `complementary_surface_hours_keep_measured_weather_and_require_full_support`
 and `complementary_surface_cache_replaces_default_and_adjusts_soundings` cover the
 physical interpolation, missing-hour controls, offline fallback and sounding adjustment.
-Native validation is in progress; no real-recording accuracy improvement is claimed.
+Independent source review, touched-range formatting and diff checks passed. Native
+validation did not complete: workspace compilation was killed before tests ran, and
+execution-environment outages interrupted the reduced retry. No real-recording accuracy
+improvement is claimed.
 
 ### Recover corroborated steady-turn tangents at flight-track endpoints
 
