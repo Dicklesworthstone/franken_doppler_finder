@@ -1787,7 +1787,7 @@ days are ready for the final merge. The saved handle stays attached to that day'
 replaces its public cache pathname. Active ingestion, incomplete days, the day currently being built,
 and the final selected tracks still consume memory; this is not a total process-memory bound.
 
-Every release listing captured before the publication window closes is rechecked online. Split-archive
+Each cached release listing records whether its lookup began after the publication window closed. Online discovery refreshes provisional listings and older listings that lack that record, even after the cache is copied or restored. Offline runs can still read them. Split-archive
 listings are also rechecked before each uncached online download, regardless of age: a contiguous
 `.aa`, `.ab`, ... prefix cannot prove that its final piece is present. Existing complete day-store hits
 bypass that lookup, and settled whole-tar metadata remains reusable. Archive parts must be one matching

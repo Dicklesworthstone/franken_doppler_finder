@@ -19,6 +19,8 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+- ADS-B release discovery now records whether GitHub was queried after the publication window closed. A copied early listing can no longer hide a later feed because its file modification time changed. Existing listings remain readable offline and refresh on their next online lookup.
+
 ### Finish an acoustically determined refusal without loading flight archives
 
 When no trace pair can form and the independent curve search cannot run at any clock in the region, the pipeline skips flight catalogue loading, the geoid lookup and terrain prefetch. It preserves the observations, standard search dump, report files and refusal exit code. A regression exercises an empty cache for trace-only and statewide requests, and retains the full-date retry when a local curve search could still supply evidence.

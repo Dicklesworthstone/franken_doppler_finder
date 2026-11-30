@@ -305,31 +305,13 @@ pub fn day_settled(y: i64, m: u32, d: u32) -> bool {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|t| t.as_secs_f64())
-        .unwrap_or(f64::INFINITY);
+        .unwrap_or(f64::NEG_INFINITY);
     day_settled_at(y, m, d, now)
 }
 
 fn day_settled_at(y: i64, m: u32, d: u32, checked_at: f64) -> bool {
     let end = (fdop_types::time::days_from_civil(y, m, d) + 1) as f64 * 86_400.0;
     end + crate::fetch::PUBLISH_LAG_S < checked_at
-}
-
-/// Only whole-tar listings fetched after the publication window can be final.
-/// Split releases have no asset-count manifest: even a contiguous prefix can omit the
-/// last piece. Re-list them before an uncached download; complete day-store hits bypass
-/// release lookup altogether. Missing lookup-time evidence also requires an online check.
-fn cached_listing_final(v: &[DayRelease], y: i64, m: u32, d: u32, path: &Path) -> bool {
-    !v.is_empty()
-        && v.iter().all(|r| {
-            crate::fetch::release_for_day(r, (y, m, d)) && valid_archive_parts(&r.tag, &r.parts)
-        })
-        && v.iter()
-            .all(|r| r.parts.len() == 1 && r.parts[0].name.ends_with(".tar"))
-        && std::fs::metadata(path)
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .is_some_and(|t| day_settled_at(y, m, d, t.as_secs_f64()))
 }
 
 /// [`find_day_releases`] with a JSON cache at `<dir>/releases.json`. Only non-empty results are
@@ -346,10 +328,8 @@ pub fn find_day_releases_cached(
 ) -> Result<Vec<DayRelease>, DataError> {
     let path = dir.join("releases.json");
     let cached = read_listing_for_request(&path, (y, m, d), (!offline).then_some(true));
-    if let Some(v) = &cached
-        && (offline || cached_listing_final(v, y, m, d, &path))
-    {
-        return Ok(v.clone());
+    if let Some(releases) = cached {
+        return Ok(releases);
     }
     if offline {
         return Ok(Vec::new());
@@ -362,12 +342,13 @@ pub fn find_day_releases_cached(
             &owned
         }
     };
+    let settled = day_settled(y, m, d);
     let rels = find_day_releases(net, y, m, d)?;
     if !rels.is_empty() {
         std::fs::create_dir_all(dir)?;
         fdop_http::write_atomic(
             &path,
-            &encode_checked_listing(&rels, true)?,
+            &encode_checked_listing(&rels, true, settled)?,
         )?;
     }
     Ok(rels)
@@ -380,12 +361,22 @@ struct ListingEntry<T> {
     #[serde(flatten)]
     release: T,
     checked_mlat: Option<bool>, // Some(false) certifies only the main-feed lookup.
+    /// The day was past its publication window before this lookup began.
+    checked_after_settlement: Option<bool>,
 }
 
-fn encode_checked_listing(releases: &[DayRelease], include_mlat: bool) -> Result<Vec<u8>, DataError> {
+fn encode_checked_listing(
+    releases: &[DayRelease],
+    include_mlat: bool,
+    settled: bool,
+) -> Result<Vec<u8>, DataError> {
     let entries: Vec<_> = releases
         .iter()
-        .map(|release| ListingEntry { release, checked_mlat: Some(include_mlat) })
+        .map(|release| ListingEntry {
+            release,
+            checked_mlat: Some(include_mlat),
+            checked_after_settlement: Some(settled),
+        })
         .collect();
     serde_json::to_vec_pretty(&entries).map_err(|e| DataError(e.to_string()))
 }
@@ -410,6 +401,16 @@ fn read_listing_for_request(
     // Offline reads only need positive archive identities. Online, a listing lacking
     // a requested feed must prove the lookup distinguished absence from a broken upload.
     if let Some(include_mlat) = online_include_mlat {
+        // Copying the listing or replacing it concurrently must never turn a provisional
+        // lookup into a final one. Read the evidence from the same bytes as the releases.
+        // Even after settlement a split listing can lack the last piece.
+        if entries.iter().any(|entry| {
+            entry.checked_after_settlement != Some(true)
+                || entry.release.parts.len() != 1
+                || !entry.release.parts[0].name.ends_with(".tar")
+        }) {
+            return None;
+        }
         let has = |feed| entries.iter().any(|entry| entry.release.feed == feed);
         if (!has(Feed::Prod) && entries.iter().any(|entry| entry.checked_mlat.is_none()))
             || (include_mlat && !has(Feed::Mlatonly)
@@ -483,13 +484,13 @@ fn cached_staging_release(
             && crate::fetch::release_for_day(r, (y, m, d))
             && valid_archive_parts(&r.tag, &r.parts)
     };
-    if let Some(mut releases) = read_cached_listing(&path, (y, m, d))
+    if let Some(mut releases) = read_listing_for_request(&path, (y, m, d), Some(false))
         && releases.len() == 1
         && valid(&releases[0])
-        && cached_listing_final(&releases, y, m, d, &path)
     {
         return Ok(releases.pop());
     }
+    let settled = day_settled(y, m, d);
     let Some(release) = lookup()? else {
         return Ok(None);
     };
@@ -500,8 +501,7 @@ fn cached_staging_release(
     }
     fdop_http::write_atomic(
         &path,
-        &serde_json::to_vec_pretty(std::slice::from_ref(&release))
-            .map_err(|e| DataError(e.to_string()))?,
+        &encode_checked_listing(std::slice::from_ref(&release), false, settled)?,
     )?;
     Ok(Some(release))
 }
@@ -519,7 +519,6 @@ fn cached_fetch_releases(
     let main_path = dir.join("releases-main.json");
     if let Some(mut releases) =
         read_listing_for_request(&full_path, (y, m, d), (!offline).then_some(include_mlat))
-        && (offline || cached_listing_final(&releases, y, m, d, &full_path))
     {
         if !include_mlat {
             releases.retain(|r| r.feed != Feed::Mlatonly);
@@ -545,7 +544,6 @@ fn cached_fetch_releases(
     if (!include_mlat || offline)
         && let Some(releases) = read_listing_for_request(&main_path, (y, m, d), (!offline).then_some(false))
         && releases.iter().all(|r| r.feed != Feed::Mlatonly)
-        && (offline || cached_listing_final(&releases, y, m, d, &main_path))
     {
         return Ok(ReleaseDiscovery {
             releases,
@@ -560,6 +558,7 @@ fn cached_fetch_releases(
             mlat_error: None,
         });
     }
+    let settled = day_settled(y, m, d);
     let mut prod_failed = false;
     let found = discover_day_releases(
         |feed| {
@@ -588,7 +587,7 @@ fn cached_fetch_releases(
         std::fs::create_dir_all(dir)?;
         fdop_http::write_atomic(
             path,
-            &encode_checked_listing(&found.releases, checked_mlat)?,
+            &encode_checked_listing(&found.releases, checked_mlat, settled)?,
         )?;
     }
     Ok(found)
@@ -625,7 +624,11 @@ mod tests {
     }
 
     fn write_listing(path: &Path, releases: &[DayRelease], checked_at: f64) {
-        std::fs::write(path, encode_checked_listing(releases, true).unwrap()).unwrap();
+        std::fs::write(
+            path,
+            encode_checked_listing(releases, true, day_settled_at(2026, 9, 8, checked_at)).unwrap(),
+        )
+        .unwrap();
         std::fs::File::options()
             .write(true)
             .open(path)
@@ -668,7 +671,7 @@ mod tests {
                     );
                     write_listing(&path, &misplaced, settled);
                     let original = std::fs::read(&path).unwrap();
-                    assert!(!cached_listing_final(&misplaced, 2026, 9, 8, &path));
+                    assert!(read_listing_for_request(&path, (2026, 9, 8), Some(include_mlat)).is_none());
                     // Offline cache rejection cannot start a lookup or replace bytes.
                     let offline =
                         cached_fetch_releases(2026, 9, 8, &dir, true, include_mlat, |_| {
@@ -1125,7 +1128,7 @@ mod tests {
         // the day is long settled now, that listing still needs an online refresh.
         write_listing(&path, &releases, end + 3600.0);
         assert!(day_settled_at(2026, 9, 8, settled + 30.0 * 86_400.0));
-        assert!(!cached_listing_final(&releases, 2026, 9, 8, &path));
+        assert!(read_listing_for_request(&path, (2026, 9, 8), Some(true)).is_none());
         assert_eq!(
             find_day_releases_cached(None, 2026, 9, 8, &dir, true).unwrap(),
             releases,
@@ -1135,11 +1138,43 @@ mod tests {
         // Once a successful lookup after the publication window still finds no MLAT,
         // the missing feed is genuinely settled and later runs need no new API lookup.
         write_listing(&path, &releases, settled + 1.0);
-        assert!(cached_listing_final(&releases, 2026, 9, 8, &path));
+        assert!(read_listing_for_request(&path, (2026, 9, 8), Some(true)).is_some());
         for checked_at in [settled - 1.0, settled] {
             write_listing(&path, &releases, checked_at);
-            assert!(!cached_listing_final(&releases, 2026, 9, 8, &path));
+            assert!(read_listing_for_request(&path, (2026, 9, 8), Some(true)).is_none());
         }
+    }
+
+    #[test]
+    fn copied_provisional_listing_recovers_a_late_feed_online() {
+        let day = (2026, 9, 8);
+        let dir = cache_dir("restored-provisional");
+        let path = dir.join("releases.json");
+        let original = dir.join("backup.json");
+        let early = fdop_types::time::unix_from_utc(2026, 9, 9, 1, 0, 0.0);
+        let prod = cached_release(Feed::Prod);
+        write_listing(&original, std::slice::from_ref(&prod), early);
+        // Restoring the bytes to a new file updates its timestamp.
+        std::fs::write(&path, std::fs::read(original).unwrap()).unwrap();
+        std::fs::File::options().write(true).open(&path).unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(
+                (early + crate::fetch::PUBLISH_LAG_S + 86_400.0) as u64,
+            )).unwrap();
+        let offline = cached_fetch_releases(day.0, day.1, day.2, &dir, true, true, |_| {
+            panic!("offline lookup");
+        }).unwrap();
+        assert_eq!(offline.releases, [prod.clone()]);
+        let mut calls = Vec::new();
+        let refresh = cached_fetch_releases(day.0, day.1, day.2, &dir, false, true, |feed| {
+            calls.push(feed);
+            Ok(Some(cached_release(feed)))
+        }).unwrap();
+        assert_eq!(calls, [Feed::Prod, Feed::Mlatonly]);
+        assert_eq!(refresh.releases, [prod, cached_release(Feed::Mlatonly)]);
+        let cached = cached_fetch_releases(day.0, day.1, day.2, &dir, false, true, |_| {
+            panic!("already refreshed");
+        }).unwrap();
+        assert_eq!(cached.releases, refresh.releases);
     }
 
     #[test]
@@ -1153,7 +1188,7 @@ mod tests {
         for releases in [vec![prod.clone(), mlat.clone()], vec![staging, mlat]] {
             write_listing(&path, &releases, checked_at);
             assert!(
-                !cached_listing_final(&releases, 2026, 9, 8, &path),
+                read_listing_for_request(&path, (2026, 9, 8), Some(true)).is_none(),
                 "both feed releases can exist before the final split asset is uploaded"
             );
             assert_eq!(
@@ -1162,23 +1197,10 @@ mod tests {
             );
             let settled = checked_at - 3600.0 + crate::fetch::PUBLISH_LAG_S + 1.0;
             write_listing(&path, &releases, settled);
-            assert!(cached_listing_final(&releases, 2026, 9, 8, &path));
+            assert!(read_listing_for_request(&path, (2026, 9, 8), Some(true)).is_some());
         }
         let absent = dir.join("missing.json");
-        assert!(!cached_listing_final(
-            std::slice::from_ref(&prod),
-            2026,
-            9,
-            8,
-            &absent
-        ));
-        assert!(!cached_listing_final(
-            &[prod, cached_release(Feed::Mlatonly)],
-            2026,
-            9,
-            8,
-            &absent
-        ));
+        assert!(read_listing_for_request(&absent, (2026, 9, 8), Some(true)).is_none());
     }
 
     #[test]
@@ -1303,7 +1325,7 @@ mod tests {
     }
 
     #[test]
-    fn only_legacy_negative_lookups_require_a_new_online_check() {
+    fn legacy_listings_work_offline_and_refresh_once_online() {
         for (path_name, main, include_mlat) in [
             ("releases.json", Feed::Prod, true),
             ("releases-main.json", Feed::Staging, false),
@@ -1314,9 +1336,7 @@ mod tests {
             std::fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
             let day = (2026, 9, 8);
             assert_eq!(read_cached_listing(&path, day).unwrap(), old);
-            if main == Feed::Prod {
-                assert_eq!(read_listing_for_request(&path, day, Some(false)).unwrap(), old);
-            }
+            assert!(read_listing_for_request(&path, day, Some(false)).is_none());
             assert!(read_listing_for_request(&path, day, Some(include_mlat)).is_none());
 
             // Rechecking a genuine absence upgrades only the small listing. The old
@@ -1339,7 +1359,7 @@ mod tests {
         let checked_at = fdop_types::time::unix_from_utc(2026, 9, 11, 1, 0, 0.0);
         let releases = vec![prod, cached_release(Feed::Mlatonly)];
         write_listing(&path, &releases, checked_at);
-        assert!(!cached_listing_final(&releases, 2026, 9, 8, &path));
+        assert!(read_listing_for_request(&path, (2026, 9, 8), Some(true)).is_none());
         assert!(
             find_day_releases_cached(None, 2026, 9, 8, &dir, true)
                 .unwrap()
@@ -1369,7 +1389,7 @@ mod tests {
             write_listing(&path, &releases, checked_at);
             assert!(releases_complete(&releases));
             assert!(
-                !cached_listing_final(&releases, 2026, 9, 8, &path),
+                read_listing_for_request(&path, (2026, 9, 8), Some(true)).is_none(),
                 "feed presence and a contiguous split prefix cannot prove the final part exists"
             );
             assert_eq!(
