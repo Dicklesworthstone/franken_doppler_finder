@@ -2658,17 +2658,25 @@ seeds. Every original representative runs first, followed by the established fai
 recovery: failed cells take turns until each finds its first successful grid. Then any
 remaining budget can search alternatives whose centres lie outside those successful grids'
 actual local extents, or whose source-time guesses select distinct closest-approach visits.
-A weaker successful grid therefore no longer automatically hides a better nearby location.
-Original candidates and the earlier failed-cell recovery priority are preserved.
+Original candidates and the earlier recovery priorities are preserved.
+
+A final pass also searches the uncovered edges of alternatives whose centres are already
+inside a successful grid. A covered centre does not establish that the whole alternative
+grid was searched. This pass evaluates only points outside earlier successful full grids
+with the same closest-approach assignments at that point, within the requested region.
+Both spatial polishing paths obey that same restriction and every existing geometry,
+shared-clock, trace-fit and coverage gate. Recovered candidates are added alongside the
+original successes.
 
 Additional grids consume only the remaining `max_fine` allowance and count in
-`funnel.fine_scored`. Untested alternatives at budget exhaustion produce a warning and a
-truncation that fails the existing margin gate. Exact duplicate seeds are tried once.
-The extent check uses the actual rounded local grid, not the larger grouping cell. It does
-not establish exhaustive coverage of shifted grid phases or partly overlapping corners
-when a seed's centre is already inside a successful extent. Retaining and evaluating
-alternatives can add memory and runtime, bounded by the existing input and comparison
-budgets; no speedup or field-accuracy claim is made.
+`funnel.fine_scored`. A deferred grid with no eligible uncovered nodes consumes no budget.
+Untested alternatives at budget exhaustion produce a warning and a truncation that fails
+the existing margin gate. Exact duplicate seeds are tried once. The extent check uses the
+actual rounded local grid, not the larger grouping cell. It does not resample shifted grid
+phases inside an already searched extent. Later peripheral grids may repeat some work:
+a partially searched grid is not treated as proof that its entire extent was evaluated.
+Retaining and evaluating alternatives can add memory and runtime, bounded by the existing
+input and comparison budgets; no speedup or field-accuracy claim is made.
 
 The fine grid selects the lowest-loss location where both seeding aircraft pass the
 existing per-event trace-fit and coverage gates. A lower combined loss at a point that

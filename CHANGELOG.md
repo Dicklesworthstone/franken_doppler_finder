@@ -19,6 +19,39 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+### Search the uncovered edges of overlapping fine grids
+
+A successful fine grid no longer discards every alternative whose centre lies
+inside it. After all established representative, failed-cell and uncovered-centre
+work finishes, the remaining fine-stage budget can evaluate an alternative's
+unsearched periphery. Coverage uses the actual tangent-plane footprint and checks
+both closest-approach assignments at each proposed point. Exact and relaxed-geometry
+polishing obey the same exclusion and all original acceptance gates.
+
+Original candidates and recovery priorities remain intact. Grids with no uncovered
+nodes inside the requested region cost no scoring budget. A real unchecked
+alternative at exhaustion still records truncation and fails the existing margin
+gate. Partial periphery successes do not certify their unsearched interiors for
+later alternatives; some peripheral work can therefore repeat under the same cap.
+Exhausted seed iterators release their backing allocations before deferred work.
+
+The adjacent regression
+`fine_success_recovers_the_two_flyovers_in_an_overlapping_grids_periphery`
+extends the physical two-aircraft fixture: a successful leading grid misses the
+observer, while a seed only 400 m away has a covered centre and an uncovered route
+to the true location. It checks both coordinate signs and local/Unix epochs, the
+original candidate's exact preservation, the recovered clock and both flight fits.
+`fine_periphery_preserves_every_earlier_recovery_and_spends_only_remaining_budget`
+checks queue priority and exact budget exhaustion. The physical fixture also checks
+free duplicate/same-visit inspections and exclusion outside the requested region.
+
+Independent source review and a separate WGS84 geometry calculation completed.
+The new Rust regressions remain unexecuted: this session's single-job RCH core build
+was killed by SIGKILL while compiling the existing nalgebra dependency, before this
+crate, and the execution environment then became unavailable. Formatting, Clippy,
+release selftest and reference/wrong-date/field replays remain unverified for this
+change. No real-recording accuracy or runtime improvement is claimed.
+
 ### Recover corroborated turning motion inside a flight track
 
 Interior observations missing speed or heading can now use the circular tangents

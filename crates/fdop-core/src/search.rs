@@ -1552,12 +1552,26 @@ fn ranked_fine_seeds(quick: Vec<(Joined, f64)>) -> Vec<FineSeedGroup> {
 }
 
 /// Whether another seed's centre lies in a successful fine grid's extent with the same
-/// CPA assignments there. This is not proof that every point of the second grid was sampled.
-/// The regional frame is only a grouping coordinate: invert the actual local tangent-plane
-/// grid before comparing its extent. Missing CPA support never certifies coverage.
+/// CPA assignments there. This preserves the established recovery order; the later
+/// periphery pass separately checks grid points that this centre test cannot cover.
 fn fine_seed_covered(
     scored: &Joined,
     seed: &Joined,
+    frame: &Frame,
+    inp: &SearchInputs,
+    p: &SearchParams,
+) -> bool {
+    fine_grid_point_covered(scored, seed, frame.latlon(seed.e, seed.n), frame, inp, p)
+}
+
+/// Whether a point within the seed's fine grid has already been searched for the same
+/// two CPA assignments. Equal centres have the same footprint; otherwise invert the
+/// actual local tangent-plane grid before comparing its extent. CPA equivalence must
+/// be checked at this point, because two guesses can choose different visits elsewhere.
+fn fine_grid_point_covered(
+    scored: &Joined,
+    seed: &Joined,
+    point: (f64, f64),
     frame: &Frame,
     inp: &SearchInputs,
     p: &SearchParams,
@@ -1569,7 +1583,7 @@ fn fine_seed_covered(
     if !half.is_finite() || half < 0.0 {
         return false;
     }
-    let (lat, lon) = frame.latlon(seed.e, seed.n);
+    let (lat, lon) = point;
     if (scored.e, scored.n) != (seed.e, seed.n) {
         let (origin_lat, origin_lon) = frame.latlon(scored.e, scored.n);
         let grid = Enu::new(origin_lat, origin_lon, 0.0);
@@ -1613,21 +1627,55 @@ fn fine_seed_covered(
     true
 }
 
-/// Score the original representatives and failed-cell recoveries before new alternatives.
-/// A success releases only seeds within its grid extent with the same CPA assignments there;
-/// the others share the remaining fine-stage budget. This does not promise coverage of every
-/// partially overlapping grid corner or every sampling phase within a successful extent.
-/// The caller has already applied the original representative budget and reported its cut.
+/// Result of a deferred grid inspection. Covered grids spend no scoring budget; an
+/// unchecked grid reports truncation only when it contains a new in-region proposal.
+enum FineSeedRecovery<T> {
+    Covered,
+    Unchecked,
+    Scored(Option<T>),
+}
+
+/// The original scheduling contract, also used as the oracle for the deferred pass.
+#[cfg(test)]
 fn score_fine_seeds<T: Send>(
     groups: Vec<FineSeedGroup>,
     budget: usize,
     score: &(impl Fn(&Joined) -> Option<T> + Sync),
     covered: &(impl Fn(&Joined, &Joined) -> bool + Sync),
 ) -> (Vec<T>, usize, bool) {
+    score_fine_seeds_with_periphery(groups, budget, score, covered, &|_, _, _| {
+        FineSeedRecovery::Covered
+    })
+}
+
+/// Score original representatives, failed-cell recoveries and uncovered-centre alternatives
+/// in their established order. Only then inspect the deferred grids' unsearched periphery.
+/// The caller has already applied the original representative budget and reported its cut.
+fn score_fine_seeds_with_periphery<T: Send>(
+    groups: Vec<FineSeedGroup>,
+    budget: usize,
+    score: &(impl Fn(&Joined) -> Option<T> + Sync),
+    covered: &(impl Fn(&Joined, &Joined) -> bool + Sync),
+    recover: &(impl Fn(&Joined, &[Joined], bool) -> FineSeedRecovery<T> + Sync),
+) -> (Vec<T>, usize, bool) {
     debug_assert!(groups.len() <= budget && groups.iter().all(|g| !g.is_empty()));
-    let next_seed = |rest: &mut std::vec::IntoIter<(Joined, f64)>, successes: &[Joined]| {
-        rest.find(|(j, _)| !successes.iter().any(|old| covered(old, j)))
-            .map(|(j, _)| j)
+    struct Work {
+        rest: std::vec::IntoIter<(Joined, f64)>,
+        successes: Vec<Joined>,
+        deferred: std::collections::VecDeque<Joined>,
+    }
+    let next_seed = |work: &mut Work| {
+        for (j, _) in work.rest.by_ref() {
+            if work.successes.iter().any(|old| covered(old, &j)) {
+                work.deferred.push_back(j);
+            } else {
+                return Some(j);
+            }
+        }
+        // IntoIter retains its source Vec allocation after exhaustion. The deferred
+        // queue now owns the remaining useful seeds, so release that backing storage.
+        work.rest = Vec::new().into_iter();
+        None
     };
     let mut attempted = groups.len();
     let originals: Vec<_> = groups
@@ -1642,23 +1690,31 @@ fn score_fine_seeds<T: Send>(
             };
             let mut rest = group.into_iter();
             rest.next();
-            let rest = next_seed(&mut rest, &successes).map(|next| (rest, successes, next));
-            (result, rest)
+            let mut work = Work {
+                rest,
+                successes,
+                deferred: std::collections::VecDeque::new(),
+            };
+            let next = next_seed(&mut work);
+            (result, work, next)
         })
         .collect();
     let mut out = Vec::new();
     let mut pending = std::collections::VecDeque::new();
     let mut uncovered = std::collections::VecDeque::new();
-    for (result, rest) in originals {
+    let mut periphery = std::collections::VecDeque::new();
+    for (result, work, next) in originals {
         if let Some(result) = result {
             out.push(result);
         }
-        if let Some(rest) = rest {
-            if rest.1.is_empty() {
-                pending.push_back(rest);
+        if let Some(next) = next {
+            if work.successes.is_empty() {
+                pending.push_back((work, next));
             } else {
-                uncovered.push_back(rest);
+                uncovered.push_back((work, next));
             }
+        } else if !work.deferred.is_empty() {
+            periphery.push_back(work);
         }
     }
     // This is only the delivery buffer, never an additional search limit.
@@ -1682,19 +1738,62 @@ fn score_fine_seeds<T: Send>(
         for _ in 0..n {
             batch.push(queue.pop_front().unwrap());
         }
-        let results: Vec<_> = batch.par_iter().map(|(_, _, j)| score(j)).collect();
+        let results: Vec<_> = batch.par_iter().map(|(_, j)| score(j)).collect();
         attempted += n;
-        for ((mut rest, mut successes, seed), result) in batch.into_iter().zip(results) {
+        for ((mut work, seed), result) in batch.into_iter().zip(results) {
             if let Some(result) = result {
                 out.push(result);
-                successes.push(seed);
+                work.successes.push(seed);
             }
-            if let Some(next) = next_seed(&mut rest, &successes) {
-                if successes.is_empty() {
-                    pending.push_back((rest, successes, next));
+            if let Some(next) = next_seed(&mut work) {
+                if work.successes.is_empty() {
+                    pending.push_back((work, next));
                 } else {
-                    uncovered.push_back((rest, successes, next));
+                    uncovered.push_back((work, next));
                 }
+            } else if !work.deferred.is_empty() {
+                periphery.push_back(work);
+            }
+        }
+    }
+    while !periphery.is_empty() {
+        let can_score = attempted < budget;
+        // At an exhausted budget, inspect without scoring until a genuinely unchecked
+        // grid is found. Exact duplicates and grids wholly outside the region are complete.
+        let n = periphery
+            .len()
+            .min(budget.saturating_sub(attempted).max(1))
+            .min(BATCH_SEEDS);
+        let mut batch = Vec::with_capacity(n);
+        for _ in 0..n {
+            let mut work = periphery.pop_front().unwrap();
+            let seed = work.deferred.pop_front().unwrap();
+            batch.push((work, seed));
+        }
+        let results: Vec<_> = batch
+            .par_iter()
+            .map(|(work, seed)| recover(seed, &work.successes, can_score))
+            .collect();
+        for ((work, _), result) in batch.into_iter().zip(results) {
+            match result {
+                FineSeedRecovery::Covered => {}
+                FineSeedRecovery::Unchecked => {
+                    debug_assert!(!can_score);
+                    return (out, attempted, true);
+                }
+                FineSeedRecovery::Scored(result) => {
+                    debug_assert!(can_score);
+                    attempted += 1;
+                    if let Some(result) = result {
+                        out.push(result);
+                    }
+                    // Only fully searched grids certify later coverage. A periphery
+                    // success excluded earlier points and must not chain the 1 ms
+                    // CPA-equivalence tolerance through another partial footprint.
+                }
+            }
+            if !work.deferred.is_empty() {
+                periphery.push_back(work);
             }
         }
     }
@@ -3831,6 +3930,20 @@ fn fine_candidate(
     p: &SearchParams,
     nulls: &[EventNull],
 ) -> Option<Candidate> {
+    fine_candidate_in_region(j, frame, evs, inp, p, nulls, &|_, _| true)
+}
+
+/// The same physical scorer restricted to proposed grid points and polishing positions
+/// admitted by include. The original search passes every point through unchanged.
+fn fine_candidate_in_region(
+    j: &Joined,
+    frame: &Frame,
+    evs: &[SearchEvent],
+    inp: &SearchInputs,
+    p: &SearchParams,
+    nulls: &[EventNull],
+    include: &impl Fn(f64, f64) -> bool,
+) -> Option<Candidate> {
     let (la, lo) = frame.latlon(j.e, j.n);
     let assign = [(j.ei, j.ti, j.te_i), (j.ej, j.tj, j.te_j)];
     let grid = local_grid(la, lo, p.fine_half_m, p.fine_step_m);
@@ -3838,6 +3951,9 @@ fn fine_candidate(
     let mut best: Option<(Obs, PointEval)> = None;
     let mut rejected: Option<(f64, f64, f64)> = None;
     for &(gla, glo, e, n) in &grid {
+        if !include(gla, glo) {
+            continue;
+        }
         let o = observer(gla, glo, inp.fine_dem);
         if let Some(pe) = eval_point_weighted(
             &o,
@@ -3872,6 +3988,9 @@ fn fine_candidate(
         let local = Enu::new(la, lo, 0.0);
         polish_grid_minimum(seed, half, p.fine_step_m, |e, n| {
             let (lat, lon, _) = local.to_geodetic([e, n, 0.0]);
+            if !include(lat, lon) {
+                return None;
+            }
             let o = observer(lat, lon, inp.fine_dem);
             let pe = eval_point_weighted(
                 &o,
@@ -3902,6 +4021,9 @@ fn fine_candidate(
         let local = Enu::new(la, lo, 0.0);
         let mut score = |e, n| {
             let (lat, lon, _) = local.to_geodetic([e, n, 0.0]);
+            if !include(lat, lon) {
+                return None;
+            }
             let o = observer(lat, lon, inp.fine_dem);
             let pe = eval_point_weighted(
                 &o,
@@ -3983,6 +4105,42 @@ fn fine_candidate(
         fine_assignment_changed: false,
         events,
     })
+}
+
+
+/// Inspect or score only the part of this deferred grid that earlier successful grids
+/// have not searched for the same two CPA visits. A grid with no new in-region node does
+/// not spend a fine-stage slot and cannot cause a false budget-truncation warning.
+#[allow(clippy::too_many_arguments)]
+fn fine_periphery_candidate(
+    j: &Joined,
+    successes: &[Joined],
+    frame: &Frame,
+    evs: &[SearchEvent],
+    inp: &SearchInputs,
+    p: &SearchParams,
+    nulls: &[EventNull],
+    can_score: bool,
+) -> FineSeedRecovery<Candidate> {
+    let include = |lat, lon| {
+        p.region.contains(lat, lon)
+            && !successes
+                .iter()
+                .any(|old| fine_grid_point_covered(old, j, (lat, lon), frame, inp, p))
+    };
+    let (lat, lon) = frame.latlon(j.e, j.n);
+    if !local_grid(lat, lon, p.fine_half_m, p.fine_step_m)
+        .iter()
+        .any(|&(lat, lon, _, _)| include(lat, lon))
+    {
+        return FineSeedRecovery::Covered;
+    }
+    if !can_score {
+        return FineSeedRecovery::Unchecked;
+    }
+    FineSeedRecovery::Scored(fine_candidate_in_region(
+        j, frame, evs, inp, p, nulls, &include,
+    ))
 }
 
 pub fn run(inp: &SearchInputs, p: &SearchParams, progress: &(dyn Fn(&str) + Sync)) -> SearchResult {
@@ -4240,21 +4398,32 @@ pub fn run(inp: &SearchInputs, p: &SearchParams, progress: &(dyn Fn(&str) + Sync
     let primary_fine = fine_in.len();
     // Finish the established representative pass before any recovery spends its budget.
     let done = AtomicUsize::new(0);
-    let (fine, attempted, alternatives_cut) = score_fine_seeds(
+    let count_fine = || {
+        let k = done.fetch_add(1, Ordering::Relaxed);
+        if k.is_multiple_of(20_000) && k > 0 {
+            if k < primary_fine {
+                progress(&format!("fine grid {k}/{primary_fine}"));
+            } else {
+                progress(&format!("fine alternatives: {} scored", k - primary_fine));
+            }
+        }
+    };
+    let (fine, attempted, alternatives_cut) = score_fine_seeds_with_periphery(
         fine_in,
         p.max_fine,
         &|j| {
-            let k = done.fetch_add(1, Ordering::Relaxed);
-            if k.is_multiple_of(20_000) && k > 0 {
-                if k < primary_fine {
-                    progress(&format!("fine grid {k}/{primary_fine}"));
-                } else {
-                    progress(&format!("fine alternatives: {} scored", k - primary_fine));
-                }
-            }
+            count_fine();
             fine_candidate(j, &frame, &evs, inp, p, &nulls)
         },
         &|scored, seed| fine_seed_covered(scored, seed, &frame, inp, p),
+        &|j, successes, can_score| {
+            let result =
+                fine_periphery_candidate(j, successes, &frame, &evs, inp, p, &nulls, can_score);
+            if matches!(&result, FineSeedRecovery::Scored(_)) {
+                count_fine();
+            }
+            result
+        },
     );
     funnel.fine_scored = attempted;
     let recovered_grids = attempted - primary_fine;
@@ -15652,6 +15821,86 @@ mod tests {
     }
 
     #[test]
+    fn fine_periphery_preserves_every_earlier_recovery_and_spends_only_remaining_budget() {
+        let seed = |id, east| {
+            (
+                Joined {
+                    ei: 0,
+                    ej: 1,
+                    ti: 0,
+                    tj: 1,
+                    te_i: id as f64,
+                    te_j: 0.0,
+                    e: east,
+                    n: 0.0,
+                    t_s: 0.0,
+                },
+                1.0,
+            )
+        };
+        let groups = vec![
+            vec![seed(0, 0.0), seed(1, 100.0), seed(2, 800.0), seed(3, 850.0)],
+            vec![seed(4, -2000.0), seed(5, -2000.0), seed(6, -2000.0)],
+        ];
+        for budget in 2..=7 {
+            let visited = std::sync::Mutex::new(Vec::new());
+            let free_inspections = AtomicUsize::new(0);
+            let (out, attempted, cut) = score_fine_seeds_with_periphery(
+                groups.clone(),
+                budget,
+                &|j| {
+                    let id = j.te_i as usize;
+                    visited.lock().unwrap().push(id);
+                    [0, 2, 6].contains(&id).then_some(id)
+                },
+                &|a, b| (a.e - b.e).abs() <= 500.0,
+                &|j, successes, can_score| {
+                    let id = j.te_i as usize;
+                    // Only fully searched grids certify later coverage; recovered
+                    // periphery successes must not chain CPA-equivalence tolerances.
+                    assert_eq!(
+                        successes.iter().map(|j| j.te_i as usize).collect::<Vec<_>>(),
+                        [0, 2]
+                    );
+                    let mut visits = visited.lock().unwrap();
+                    assert!(visits.contains(&6) && visits.contains(&2));
+                    match id {
+                        1 if can_score => {
+                            visits.push(id);
+                            FineSeedRecovery::Scored(Some(id))
+                        }
+                        1 => FineSeedRecovery::Unchecked,
+                        3 => {
+                            free_inspections.fetch_add(1, Ordering::SeqCst);
+                            FineSeedRecovery::Covered
+                        }
+                        _ => panic!("unexpected deferred seed {id}"),
+                    }
+                },
+            );
+            assert_eq!(attempted, budget.min(6));
+            assert_eq!(cut, budget < 6);
+            assert_eq!(
+                out,
+                match budget {
+                    2 | 3 => vec![0],
+                    4 => vec![0, 6],
+                    5 => vec![0, 6, 2],
+                    _ => vec![0, 6, 2, 1],
+                }
+            );
+            let visits = visited.into_inner().unwrap();
+            assert_eq!(visits.len(), attempted);
+            assert!(!visits.contains(&3));
+            assert_eq!(
+                free_inspections.load(Ordering::SeqCst),
+                usize::from(budget >= 6),
+                "a covered last seed must be free even at exact budget exhaustion"
+            );
+        }
+    }
+
+    #[test]
     fn fine_success_extent_uses_local_grid_and_keeps_distinct_cpa_visits() {
         let med = fdop_types::atmo::Medium::still(343.0);
         let case = narrow_circuit_case(med);
@@ -15700,8 +15949,8 @@ mod tests {
                 "({east}, {north}); extent rounds to the 500 m grid edge"
             );
         }
-        // A shifted centre inside the extent still has partly uncovered corners. This
-        // bounded recovery intentionally does not expand those grids or resample their phases.
+        // Centre coverage alone leaves partly uncovered corners. The legacy pass still
+        // skips this grid; the deferred pass separately inspects those outer proposals.
         let same_visit = Joined {
             te_i: scored.te_i + 0.25,
             ..scored
@@ -15730,15 +15979,25 @@ mod tests {
 
     #[test]
     fn fine_recovery_finds_the_two_flyovers_outside_the_best_quick_seeds_grid() {
-        check_fine_seed_recovery(200.0, 1200.0, false);
+        check_fine_seed_recovery(200.0, 1200.0, false, false);
     }
 
     #[test]
     fn fine_success_keeps_a_better_location_beyond_its_grid() {
-        check_fine_seed_recovery(100.0, 2000.0, true);
+        check_fine_seed_recovery(100.0, 2000.0, true, false);
     }
 
-    fn check_fine_seed_recovery(speed: f64, height: f64, original_succeeds: bool) {
+    #[test]
+    fn fine_success_recovers_the_two_flyovers_in_an_overlapping_grids_periphery() {
+        check_fine_seed_recovery(100.0, 2000.0, true, true);
+    }
+
+    fn check_fine_seed_recovery(
+        speed: f64,
+        height: f64,
+        original_succeeds: bool,
+        overlapping: bool,
+    ) {
         let (lat, lon) = (40.876466, -73.524951);
         let enu = Enu::new(lat, lon, 0.0);
         let dem = FlatElevation(0.0);
@@ -15746,8 +16005,10 @@ mod tests {
         let prop = Prop::still(343.0);
         let x = observer(lat, lon, &dem).x;
         let (mlat, mlon) = fdop_types::geo::m_per_deg(lat);
-        // Both quick seeds lie in the same 1 km cell. Their 800 m separation on
-        // each axis leaves the truth 300 m beyond the leading seed's fine grid.
+        // Both quick seeds lie in the same 1 km cell. The leading seed is 800 m
+        // from truth on each axis, leaving truth 300 m outside its fine grid.
+        // An overlapping alternative only moves halfway there: its centre is covered
+        // by the first grid, but its own outer nodes still include the true observer.
         for base in [0.0, 1_788_895_000.0] {
             let sign = if base == 0.0 { 1.0 } else { -1.0 };
             let centre = (lat - sign * 900.0 / mlat, lon - sign * 900.0 / mlon);
@@ -15761,7 +16022,7 @@ mod tests {
             let p = SearchParams::new(start - 10.0, start + 10.0, 600.0, region);
             let frame = Frame::new(&region);
             let (e, n) = frame.en(lat, lon);
-            let good = Joined {
+            let truth = Joined {
                 ei: 0,
                 ej: 1,
                 ti: 0,
@@ -15775,7 +16036,12 @@ mod tests {
             let bad = Joined {
                 e: e - sign * 800.0,
                 n: n - sign * 800.0,
-                ..good
+                ..truth
+            };
+            let good = Joined {
+                e: e - sign * if overlapping { 400.0 } else { 0.0 },
+                n: n - sign * if overlapping { 400.0 } else { 0.0 },
+                ..truth
             };
             let (bla, blo) = frame.latlon(bad.e, bad.n);
             let wrong = observer(bla, blo, &dem);
@@ -15866,7 +16132,11 @@ mod tests {
             assert_eq!(groups[0][0].0.e, bad.e);
             let score = |j: &Joined| fine_candidate(j, &frame, &events, &inp, &p, &[]);
             let covered = |a: &Joined, b: &Joined| fine_seed_covered(a, b, &frame, &inp, &p);
-            assert!(!covered(&groups[0][0].0, &groups[0][1].0));
+            assert_eq!(
+                covered(&groups[0][0].0, &groups[0][1].0),
+                overlapping,
+                "the overlap case is discarded by the old centre-only coverage test"
+            );
             let (old, attempted, cut) = score_fine_seeds(groups.clone(), 1, &score, &covered);
             assert_eq!(
                 old.len(),
@@ -15874,12 +16144,68 @@ mod tests {
                 "the original grid's outcome establishes the recovery being tested"
             );
             assert_eq!(attempted, 1);
-            assert!(cut);
-            let (recovered, attempted, cut) = score_fine_seeds(groups, 2, &score, &covered);
+            assert_eq!(cut, !overlapping);
+            let original = groups[0][0].0;
+            let alternative = groups[0][1].0;
+            if overlapping {
+                assert!(!fine_grid_point_covered(
+                    &original, &alternative, (lat, lon), &frame, &inp, &p,
+                ));
+                for duplicate in [
+                    original,
+                    Joined {
+                        te_i: original.te_i + 0.25,
+                        ..original
+                    },
+                ] {
+                    assert!(matches!(
+                        fine_periphery_candidate(
+                            &duplicate, &[original], &frame, &events, &inp, &p, &[], false,
+                        ),
+                        FineSeedRecovery::Covered
+                    ));
+                }
+                // This smaller requested region lies wholly within the original grid.
+                // Uncovered nodes outside it must not spend a slot or report truncation.
+                let mut bounded = p.clone();
+                bounded.region = BBox::new(
+                    bla - 50.0 / mlat,
+                    blo - 50.0 / mlon,
+                    bla + 50.0 / mlat,
+                    blo + 50.0 / mlon,
+                );
+                assert!(matches!(
+                    fine_periphery_candidate(
+                        &alternative, &[original], &frame, &events, &inp, &bounded, &[], false,
+                    ),
+                    FineSeedRecovery::Covered
+                ));
+            }
+            let (recovered, attempted, cut) = score_fine_seeds_with_periphery(
+                groups,
+                2,
+                &score,
+                &covered,
+                &|j, successes, can_score| {
+                    fine_periphery_candidate(
+                        j, successes, &frame, &events, &inp, &p, &[], can_score,
+                    )
+                },
+            );
             assert_eq!(attempted, 2);
             assert!(!cut);
             assert_eq!(recovered.len(), 1 + old.len());
             let found = recovered.last().unwrap();
+            if overlapping {
+                assert!(!fine_grid_point_covered(
+                    &original,
+                    &alternative,
+                    (found.lat, found.lon),
+                    &frame,
+                    &inp,
+                    &p,
+                ));
+            }
             if let Some(original) = old.first() {
                 assert!(haversine_m(lat, lon, original.lat, original.lon) > 300.0);
                 assert_eq!(
