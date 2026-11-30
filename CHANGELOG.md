@@ -19,6 +19,24 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+### Retain observed surface weather across incomplete grid cells
+
+Complementary ERA5 surface hours now use the same supported-hour recovery as
+pressure-level weather. A missing hour in one cell no longer discards its other
+observations or forces the constant fallback when other cells cover the gap.
+Complete grids retain their existing behavior. Every required hourly bracket must
+be observed; gaps, incompatible phases and unsupported extrapolation remain refused.
+
+The recovered surface profile keeps the standard lapse and surface-wind policy,
+reports its partial coverage, and remains eligible for offline reuse and cache repair.
+When radiosondes are available, its observed hourly temperatures supply the existing
+boundary-layer adjustment while the sounding retains its upper-air winds.
+
+Regressions `complementary_surface_hours_keep_measured_weather_and_require_full_support`
+and `complementary_surface_cache_replaces_default_and_adjusts_soundings` cover the
+physical interpolation, missing-hour controls, offline fallback and sounding adjustment.
+Native validation is in progress; no real-recording accuracy improvement is claimed.
+
 ### Recover corroborated steady-turn tangents at flight-track endpoints
 
 A missing endpoint speed or heading can leave the Hermite model with a one-sided

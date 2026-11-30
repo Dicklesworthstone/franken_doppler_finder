@@ -1877,7 +1877,7 @@ phases, each retains its own temporal brackets and the existing inverse-distance
 interpolation and harmonic averaging of sound speed combine them. The report identifies that
 interpolation choice separately from missing cells; a fully covered grid remains complete for cache reuse.
 
-A pressure-level cell with one missing hour can still contribute its other observed hours, alongside
+A pressure-level or ERA5 surface cell with one missing hour can still contribute its other observed hours, alongside
 any complete cells. When these observations supply every required hourly bracket on a common time
 axis, each hour uses inverse-distance-squared spatial weighting, and adjacent hours interpolate sound
 slowness and wind vectors. An incomplete cell's last good sounding never extends through its missing
@@ -1890,8 +1890,10 @@ Reports identify the partial hourly grid, its complete-cell count and retained c
 profile does not extend beyond its supported times. Offline runs reuse the same cached response. Online
 repair compares complete-cell counts first, then retained cell-hours: a refresh can restore additional
 observations without completing another cell. Equal or poorer responses preserve the existing cache;
-more complete cells retain priority over a larger collection of partial observations. Surface-only
-weather retains its existing interpolation behavior.
+more complete cells retain priority over a larger collection of partial observations. Recovered surface
+hours retain the standard lapse profile and existing surface-wind policy; they do not supply observed
+upper-air winds. They can replace the constant fallback atmosphere, or provide the usual hourly
+boundary-layer temperature adjustment when usable radiosondes are available.
 
 Pressure-level profiles distinguish missing wind observations from measured calm. A missing or
 invalid surface vector uses the nearest observed pressure-level wind through the existing height
