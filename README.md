@@ -1091,7 +1091,7 @@ larger covers require review. A JPEG reported as
 `no_recognized_gps_tag` can still show a place in the picture itself.
 For a regular local file the audit compares its revision before the first probe and after
 the final inspection. If the recording was edited or replaced, the command exits with
-an error and withholds the summary. Finish recording before auditing. A local playlist
+an error and withholds the summary. Finish recording before auditing. Whole-file audits withhold their verdict if FFmpeg reports a decoding error or explicitly skips an unreadable HLS segment, even when the command exits successfully and returns audio from the rest of the file. The same rule applies to the finished-audio check during export. A local playlist
 can reference separate media files whose revisions this check does not cover.
 The complete summary appears on stdout after every view succeeds. A decode or measurement failure exits
 with an error and identifies the failed view and partial output directory. Each view has its own artifact

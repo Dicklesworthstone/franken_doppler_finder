@@ -93,6 +93,7 @@ pub struct AudioProbe<'a> {
     // Input channel counts observed during audit or recovery downmix decoding.
     audit_widths: Vec<Cell<u32>>,
     access: InputAccess,
+    require_clean_decode: bool,
 }
 
 impl<'a> AudioProbe<'a> {
@@ -100,6 +101,7 @@ impl<'a> AudioProbe<'a> {
         Ok(Self {
             path,
             complete: probe_document(path, require_clean_probe, true, access)?,
+            require_clean_decode: require_clean_probe,
             access,
             ordinary: OnceCell::new(),
             audit_widths: Vec::new(),
@@ -390,13 +392,16 @@ fn probe_document(
     access: InputAccess,
 ) -> Result<serde_json::Value, String> {
     let mut cmd = access.command("ffprobe");
+    if require_clean_probe {
+        cmd.env("AV_LOG_FORCE_NOCOLOR", "1");
+    }
     if complete {
         cmd.args(FULL_PROBE_ARGS);
     }
     let out = cmd
         .args([
             "-v",
-            "error",
+            if require_clean_probe { "repeat+level+warning" } else { "error" },
             "-print_format",
             "json",
             "-show_format",
@@ -407,12 +412,19 @@ fn probe_document(
         .arg(path)
         .output()
         .map_err(|e| format!("ffprobe not runnable ({e}); install ffmpeg"))?;
-    if !out.status.success() || (require_clean_probe && !out.stderr.is_empty()) {
+    if !out.status.success() {
         return Err(format!(
             "ffprobe failed on {}: {}",
             path.display(),
             String::from_utf8_lossy(&out.stderr).trim()
         ));
+    }
+    if require_clean_probe {
+        let (errors, _) = read_audit_log(out.stderr.as_slice())
+            .map_err(|e| format!("ffprobe diagnostics: {e}"))?;
+        if !errors.is_empty() {
+            return Err(format!("incomplete ffprobe inspection of {}: {errors}", path.display()));
+        }
     }
     serde_json::from_slice(&out.stdout).map_err(|e| format!("ffprobe JSON: {e}"))
 }
@@ -658,6 +670,26 @@ fn read_decoder_errors(mut input: impl Read) -> io::Result<String> {
     Ok(text)
 }
 
+// With FFmpeg's +level logging, optional [component @ pointer] prefixes precede
+// the level. A title or another info message can itself contain the text "[error]".
+fn incomplete_decode_line(mut line: &str) -> bool {
+    while let Some((prefix, rest)) = line.strip_prefix('[').and_then(|s| s.split_once("] ")) {
+        match prefix {
+            "error" | "fatal" | "panic" => return true,
+            "warning" => {
+                // The HLS demuxer advances to the next segment after exhausting
+                // retries, and can return successful PCM on either side of that gap.
+                return rest.starts_with("Segment ")
+                    && rest.contains(" of playlist ")
+                    && rest.trim_end().ends_with(" failed too many times, skipping");
+            }
+            context if context.contains(" @ ") => line = rest,
+            _ => break,
+        }
+    }
+    false
+}
+
 // Drain every record, retaining only the widest decoded frame layout and bounded errors.
 fn read_audit_log(input: impl Read) -> io::Result<(String, u32)> {
     let mut input = io::BufReader::new(input);
@@ -682,7 +714,7 @@ fn read_audit_log(input: impl Read) -> io::Result<(String, u32)> {
                 Some(n) if n > 0 => width = width.max(n),
                 _ => invalid_layout = true,
             }
-        } else if ["[error]", "[fatal]", "[panic]"].iter().any(|level| text.contains(level)) {
+        } else if incomplete_decode_line(&text) {
             let n = (DECODE_BUFFER_BYTES - errors.len()).min(line.len());
             errors.extend_from_slice(&line[..n]);
         }
@@ -696,6 +728,7 @@ fn read_audit_log(input: impl Read) -> io::Result<(String, u32)> {
 fn decode_command(
     mut cmd: Command,
     observed_width: Option<&Cell<u32>>,
+    require_clean_decode: bool,
 ) -> Result<(Vec<f32>, u32), String> {
     let observe_layouts = observed_width.is_some();
     let mut child = cmd
@@ -706,7 +739,7 @@ fn decode_command(
         .map_err(|e| format!("ffmpeg not runnable ({e}); install ffmpeg"))?;
     let stderr = child.stderr.take().expect("piped ffmpeg stderr");
     let errors = match std::thread::Builder::new().spawn(move || {
-        if observe_layouts {
+        if observe_layouts || require_clean_decode {
             read_audit_log(stderr)
         } else {
             read_decoder_errors(stderr).map(|errors| (errors, 0))
@@ -753,6 +786,9 @@ fn decode_command(
     let status = status.map_err(|e| format!("ffmpeg wait failed: {e}"))?;
     if !status.success() {
         return Err(format!("ffmpeg decode failed ({status}): {errors}"));
+    }
+    if require_clean_decode && !errors.is_empty() {
+        return Err(format!("incomplete audio decode: {errors}"));
     }
     if observe_layouts && width == 0 {
         return Err("FFmpeg reported no decoded audio channel layout for the selected audio interval".into());
@@ -863,7 +899,7 @@ pub fn decode_probed(
     let clock =
         format!("[fdop_normalized]{clock_filter}[fdop_clocked]");
     let mut cmd = probe.access.command("ffmpeg");
-    if audit_width.is_some() {
+    if audit_width.is_some() || probe.require_clean_decode {
         cmd.env("AV_LOG_FORCE_NOCOLOR", "1");
     }
     // Preserve timestamp jumps, including MPEG-TS/HLS gaps over ten seconds.
@@ -872,7 +908,13 @@ pub fn decode_probed(
         "-hide_banner",
         "-nostats",
         "-loglevel",
-        if audit_width.is_some() { "repeat+level+info" } else { "error" },
+        if audit_width.is_some() {
+            "repeat+level+info"
+        } else if probe.require_clean_decode {
+            "repeat+level+warning"
+        } else {
+            "error"
+        },
         // By default FFmpeg can emit partial PCM and exit successfully after corrupt
         // packets. The sample count is used as the recording duration downstream.
         "-xerror",
@@ -900,7 +942,7 @@ pub fn decode_probed(
         cmd.args(["-t", &d.to_string()]);
     }
     cmd.args(["-f", "f32le", "-"]);
-    let (samples, width) = decode_command(cmd, audit_width).map_err(|error| {
+    let (samples, width) = decode_command(cmd, audit_width, probe.require_clean_decode).map_err(|error| {
         if error.contains("fdop_normalized")
             && (error.contains("Invalid stream specifier") || error.contains("matches no streams"))
         {
@@ -938,6 +980,7 @@ mod tests {
             ordinary: OnceCell::new(),
             audit_widths: Vec::new(),
             access: InputAccess::Offline,
+            require_clean_decode: false,
         };
         let check = |start, duration, rate, expected| {
             for error in [
@@ -966,6 +1009,7 @@ mod tests {
             ordinary: OnceCell::new(),
             audit_widths: Vec::new(),
             access: InputAccess::Offline,
+            require_clean_decode: false,
         }
         .recovery()
         .unwrap()
@@ -1027,7 +1071,7 @@ mod tests {
             );
             let mut command = Command::new("sh");
             command.args(["-c", &script]);
-            let error = decode_command(command, Some(slot)).unwrap_err();
+            let error = decode_command(command, Some(slot), false).unwrap_err();
             assert!(error.contains(diagnostic), "{error}");
             assert_eq!(slot.get(), expected);
             assert!(
@@ -1064,7 +1108,7 @@ mod tests {
                 "fdop-layout-control",
                 layout,
             ]);
-            assert!(decode_command(command, Some(&slot)).is_err());
+            assert!(decode_command(command, Some(&slot), false).is_err());
             assert_eq!(slot.get(), 1);
         }
     }
@@ -1279,6 +1323,35 @@ mod tests {
     }
 
     #[test]
+    fn publication_decode_recognizes_lost_segments_and_decoder_errors_at_their_log_level() {
+        let log = concat!(
+            "[hls @ 0x1] [warning] Failed to open segment 2 of playlist 0\n",
+            "[info] title: [error] someone named this file\n",
+            "[hls @ 0x1] [warning] Segment 2 of playlist 0 failed too many times, skipping\n",
+            "[stream @ 0x1] [aac @ 0x2] [error] decode failed\n",
+        );
+        let (errors, _) = read_audit_log(log.as_bytes()).unwrap();
+        assert_eq!(errors.lines().count(), 2);
+        assert!(errors.contains("failed too many times, skipping"));
+        assert!(errors.contains("decode failed"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn publication_decode_rejects_valid_pcm_with_a_terminal_error_on_exit_zero() {
+        for width in [None, Some(Cell::new(1))] {
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", concat!(
+                "printf '%s\\n' '[ashowinfo@fdop_layout @ 0x1] [info] n:0 channels:1' ",
+                "'[demux @ 0x2] [error] File ended prematurely' >&2; ",
+                "printf '\\000\\000\\000\\000'",
+            )]);
+            let err = decode_command(cmd, width.as_ref(), true).unwrap_err();
+            assert!(err.contains("incomplete audio decode") && err.contains("File ended prematurely"));
+        }
+    }
+
+    #[test]
     fn decoder_errors_are_bounded_and_fully_drained() {
         let bytes = vec![b'x'; DECODE_BUFFER_BYTES * 3 + 7];
         let mut cursor = io::Cursor::new(&bytes);
@@ -1318,7 +1391,7 @@ mod tests {
         };
         let expected = command().output().unwrap();
         assert!(expected.status.success());
-        let actual = decode_command(command(), None).unwrap().0;
+        let actual = decode_command(command(), None, false).unwrap().0;
         assert_eq!(actual.len() * 4, expected.stdout.len());
         assert!(
             actual
@@ -1339,7 +1412,7 @@ mod tests {
             "f32le",
             "-",
         ]);
-        let error = decode_command(invalid, None).unwrap_err();
+        let error = decode_command(invalid, None, false).unwrap_err();
         assert!(error.contains("ffmpeg decode failed"), "{error}");
         assert!(error.contains("fdop_filter_that_does_not_exist"), "{error}");
     }

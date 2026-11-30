@@ -298,6 +298,7 @@ mod tests {
             ordinary: Default::default(),
             audit_widths: Vec::new(),
             access: super::super::InputAccess::Offline,
+            require_clean_decode: true,
         };
         let tracks = probe.audit_subtitles().unwrap();
         assert_eq!(tracks.len(), 2);

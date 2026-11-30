@@ -19,6 +19,10 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+### Withhold a publication verdict after an incomplete audio decode
+
+A media decoder can return samples and exit successfully after skipping part of a recording. Whole-file publication audits and the finished-audio check now inspect decoder diagnostics on every channel. A terminal skipped HLS segment or a reported decoding error prevents a clean verdict.
+
 ### Exclude known-incomplete aircraft catalogues from confidence checks
 
 A missing competitor can make the leading candidate look stronger, especially when a shifted-clock control appears empty. The trace assessment now limits a candidate to low confidence when its catalogue records lost trace members and skips incomplete shifted-clock controls. The independent curve comparison retains its diagnostic scores and records the number of unreadable members.
