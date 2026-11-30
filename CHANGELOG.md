@@ -19,6 +19,29 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+### Start steep ridges whose spectral lobe blocks the initial seed
+
+The free tracer can now recover a seed that produced no observations before an
+established history existed. Every original seed runs first. Recovery requires
+three observed neighboring peaks, full integrated evidence and independent peaks
+at both integration endpoints. Broader noise exclusion is limited to that
+supported seed window until the existing eight-point history forms. Recovered
+seeds fill missing frames without replacing original frequencies or SNR, and a
+complete trace skips further recovery work. Existing fit and quality gates apply.
+
+Two adjacent regressions cover a physical steep PCM pass, original observations
+with either seed ordering, steady tones, jumps, resets, bursts, blank spectra,
+out-of-band shoulders and recording boundaries. An independent numerical
+reproduction of the physical fixture recovered 596 of 596 frames from a seed
+that previously produced zero, at 0.941 Hz RMS against the received curve.
+This is trace recovery, not a measured aircraft-event or location result.
+
+Independent source review completed. Native Rust compilation, formatting,
+Clippy, workspace tests, release selftest and reference/wrong-date/field replays
+remain unrun: repeated environment resets removed the toolchain, and the pinned
+toolchain installation failed when the shared workspace filled. No native-test,
+real-recording accuracy or end-to-end timing claim is made.
+
 ### Check Photoshop metadata in attached JPEG artwork
 
 A recording can retain its location in the IPTC metadata of an attached cover after its audio and container tags have been cleaned. Whole-file audits flag the cover for review when an APP13 Photoshop block contains IPTC, EXIF or XMP, or its resource list cannot be inspected. The report omits metadata values.

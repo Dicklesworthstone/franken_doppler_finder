@@ -14,7 +14,8 @@ pub struct TraceParams {
     /// Stop after this many seconds without an accepted point.
     pub stop_s: f64,
     /// Initial noise reference half-width (Hz); default 4 * band. An observed
-    /// steep continuation may extend it within the spectrum to exclude its lobe.
+    /// steep continuation or independently corroborated seed may extend it within
+    /// the spectrum to exclude its lobe.
     pub noise_band: Option<f64>,
     pub slope_pts: usize,
     /// Integration half-length along the ridge (s).
@@ -701,6 +702,74 @@ fn seed_slope(
         .unwrap_or(original)
 }
 
+/// A failed seed can start on a chirp whose own spectral lobe fills the ordinary
+/// noise reference. Require observed motion in three neighboring profiles, the
+/// full integration and independent endpoints before lending it a direction.
+/// This never initializes a seed that already supplied an accepted point.
+fn recovered_seed_slope(
+    spec: &Spec,
+    j: usize,
+    frequency: f64,
+    p: &TraceParams,
+    noise_band: f64,
+    half: usize,
+) -> Option<f64> {
+    let last = j.checked_add(half)?;
+    if half == 0 || j < half || last >= spec.nt() {
+        return None;
+    }
+    let observed = |frame: usize, predicted, guide, lobe_slope| {
+        let (exclusion, reference) =
+            continuation_noise_reference(spec, lobe_slope, p.band, noise_band)?;
+        profile_peak(
+            spec,
+            frame,
+            predicted,
+            |t| guide * (t - spec.t[frame]),
+            p.band,
+            exclusion,
+            reference,
+            1,
+            PeakChoice::StrongestQualified {
+                min_snr: p.min_snr,
+                min_z: p.min_z,
+            },
+            None,
+        )
+        .filter(|peak| peak.qualified)
+        .map(|peak| peak.values.0)
+    };
+    [0.0, -25.0, 25.0].into_iter().find_map(|guide| {
+        let nearby = |frame| {
+            observed(
+                frame,
+                frequency + guide * (spec.t[frame] - spec.t[j]),
+                guide,
+                guide,
+            )
+        };
+        let before = nearby(j - 1)?;
+        let center = nearby(j)?;
+        let after = nearby(j + 1)?;
+        if !((before < center && center < after) || (before > center && center > after)) {
+            return None;
+        }
+        let slope = (after - before) / (spec.t[j + 1] - spec.t[j - 1]);
+        if !slope.is_finite() || slope.abs() <= 25.0 {
+            return None;
+        }
+        let recovered =
+            recovered_continuation_slope(spec, j, frequency, slope, p, noise_band, half)?.0;
+        for frame in [j - half, last] {
+            let predicted = center + recovered * (spec.t[frame] - spec.t[j]);
+            // These endpoint profiles do not follow the proposed slope. Their
+            // independent peaks must actually occur at its predicted frequencies.
+            observed(frame, predicted, 0.0, recovered)?;
+        }
+        Some(recovered)
+    })
+}
+
 fn polyfit_slope(x: &[f64], y: &[f64]) -> f64 {
     let n = x.len() as f64;
     let (mx, my) = (x.iter().sum::<f64>() / n, y.iter().sum::<f64>() / n);
@@ -723,6 +792,17 @@ fn ridge_trace_with_recovery(
     p: &TraceParams,
     recover_lobes: bool,
 ) -> Trace {
+    ridge_trace_with_seed_recovery(spec, seeds, p, recover_lobes, true)
+}
+
+// Keep the established continuation recovery separately selectable for the seed regressions.
+fn ridge_trace_with_seed_recovery(
+    spec: &Spec,
+    seeds: &[(f64, f64)],
+    p: &TraceParams,
+    recover_lobes: bool,
+    recover_seeds: bool,
+) -> Trace {
     let nt = spec.nt();
     if nt < 3 {
         return Trace::default();
@@ -732,12 +812,12 @@ fn ridge_trace_with_recovery(
     let stop_frames = ((p.stop_s / hop).round() as usize).max(5);
     let half = ((p.integ_s / hop).round() as usize).max(1);
     let mut got: std::collections::BTreeMap<usize, (f64, f64)> = Default::default();
-    for &(ts, fs) in seeds {
-        if ts < spec.t[0] || ts > spec.t[nt - 1] {
-            continue;
-        }
-        let j0 = spec.frame_index(ts);
-        let slope0 = seed_slope(spec, j0, fs, p, nb, half);
+    let follow = |j0: usize,
+                  fs,
+                  slope0,
+                  corroborated,
+                  got: &mut std::collections::BTreeMap<usize, (f64, f64)>| {
+        let mut observed = false;
         for dir in [1i64, -1] {
             let (mut ht, mut hf) = (vec![spec.t[j0]], vec![fs]);
             let (mut j, mut misses) = (j0 as i64, 0usize);
@@ -755,10 +835,11 @@ fn ridge_trace_with_recovery(
                 let f_pred = f_last + slope * (spec.t[ju] - t_last);
                 let res = best_slope(spec, ju, f_pred, slope, 1.0, 0.5, p, nb, half, false)
                     .or_else(|| {
-                        // Use the same observed-history requirement as the slope
-                        // fit above. A guessed seed direction or isolated noise
-                        // points cannot activate the wider noise reference.
-                        (recover_lobes && ht.len() >= 8)
+                        // An established observed history retains its existing recovery.
+                        // A new seed may borrow its corroborated slope only inside the
+                        // independently observed integration window, until history forms.
+                        let supported_seed = corroborated && ju.abs_diff(j0) <= half;
+                        (recover_lobes && (ht.len() >= 8 || supported_seed))
                             .then(|| {
                                 recovered_continuation_slope(spec, ju, f_pred, slope, p, nb, half)
                             })
@@ -768,9 +849,12 @@ fn ridge_trace_with_recovery(
                 match res {
                     Some((fhat, snr, z)) if snr >= p.min_snr && z >= p.min_z => {
                         let e = got.entry(ju).or_insert((fhat, snr));
-                        if e.1 < snr {
+                        // Every ordinary seed ran first. A recovered seed may fill
+                        // missing frames, but cannot replace any original observation.
+                        if !corroborated && e.1 < snr {
                             *e = (fhat, snr);
                         }
+                        observed = true;
                         ht.push(spec.t[ju]);
                         hf.push(fhat);
                         f_last = fhat;
@@ -786,6 +870,26 @@ fn ridge_trace_with_recovery(
                 }
                 j += dir;
             }
+        }
+        observed
+    };
+    let mut missing = Vec::new();
+    for &(ts, fs) in seeds {
+        if ts < spec.t[0] || ts > spec.t[nt - 1] {
+            continue;
+        }
+        let j0 = spec.frame_index(ts);
+        let slope0 = seed_slope(spec, j0, fs, p, nb, half);
+        if !follow(j0, fs, slope0, false, &mut got) && recover_lobes && recover_seeds {
+            missing.push((j0, fs));
+        }
+    }
+    for (j0, fs) in missing {
+        if got.len() == nt {
+            break;
+        }
+        if let Some(slope) = recovered_seed_slope(spec, j0, fs, p, nb, half) {
+            follow(j0, fs, slope, true, &mut got);
         }
     }
     let mut tr = Trace::default();
@@ -1015,6 +1119,116 @@ mod tests {
             original.len(),
             recovered.len()
         );
+    }
+
+    #[test]
+    fn a_spectrally_broadened_pcm_seed_recovers_the_complete_observed_pass() {
+        let (spec, received) = continuation_pcm_scene(true, 0.15);
+        let p = TraceParams {
+            integ_s: 1.5,
+            ..Default::default()
+        };
+        let j = spec.frame_index(26.05);
+        let seeds = [(spec.t[j], received[j])];
+        let slope = (received[j + 1] - received[j - 1]) / (spec.t[j + 1] - spec.t[j - 1]);
+        assert!(
+            slope < -35.0,
+            "the seed must lie on the steep observed drop: {slope}"
+        );
+        let original = ridge_trace_with_seed_recovery(&spec, &seeds, &p, true, false);
+        assert!(
+            original.is_empty(),
+            "established-history recovery cannot start this broadened seed"
+        );
+        let direction = recovered_seed_slope(&spec, j, received[j], &p, 24.0, 15)
+            .expect("independent local and endpoint evidence must support this seed");
+        assert!((direction - slope).abs() < 3.0, "{direction} vs {slope}");
+        let recovered = ridge_trace(&spec, &seeds, &p);
+        assert!(
+            recovered.len() >= spec.nt() * 95 / 100,
+            "recovered {} of {} observed frames",
+            recovered.len(),
+            spec.nt()
+        );
+        assert!(recovered.t.first().is_some_and(|&time| time < 1.0));
+        assert!(recovered.t.last().is_some_and(|&time| time > 59.0));
+        let errors: Vec<_> = recovered
+            .t
+            .iter()
+            .zip(&recovered.f)
+            .map(|(&time, &frequency)| frequency - received[spec.frame_index(time)])
+            .collect();
+        let rms = (errors.iter().map(|e| e * e).sum::<f64>() / errors.len() as f64).sqrt();
+        assert!(
+            rms < 1.5,
+            "recovered seed's physical-curve RMS {rms} Hz"
+        );
+        assert!(errors.iter().all(|error| error.abs() < p.band));
+        eprintln!(
+            "broadened PCM seed: {} -> {} points, {rms:.6} Hz RMS",
+            original.len(),
+            recovered.len(),
+        );
+
+        // Ordinary seeds are all evaluated before recovery, including one that
+        // appears later in the caller's list. A new seed cannot overwrite them.
+        let established = spec.frame_index(14.05);
+        for ordered in [
+            [
+                (spec.t[j], received[j]),
+                (spec.t[established], received[established]),
+            ],
+            [
+                (spec.t[established], received[established]),
+                (spec.t[j], received[j]),
+            ],
+        ] {
+            let old = ridge_trace_with_seed_recovery(&spec, &ordered, &p, true, false);
+            assert!(old.len() >= spec.nt() * 95 / 100);
+            let new = ridge_trace(&spec, &ordered, &p);
+            assert_eq!(new.t, old.t);
+            assert_eq!(new.f, old.f, "seed recovery changed an original frequency");
+            assert_eq!(new.snr, old.snr, "seed recovery changed original evidence");
+        }
+    }
+
+    #[test]
+    fn broadened_seeds_still_require_independent_motion_and_full_support() {
+        let p = TraceParams {
+            integ_s: 1.5,
+            ..Default::default()
+        };
+        for kind in ["steady", "jump", "reset", "burst", "blank", "shoulder"] {
+            let spec = seed_control_scene(|frame| match kind {
+                "steady" => Some((1000.0, 18.0)),
+                "jump" => Some((if frame < 40 { 1008.0 } else { 1000.0 }, 18.0)),
+                "reset" => {
+                    let phase = (frame as isize - 40 + 3).rem_euclid(8) as f64 - 3.0;
+                    Some((1000.0 - 4.35 * phase, 18.0))
+                }
+                // Bright local motion alone cannot lend support to the missing endpoints.
+                "burst" => (frame.abs_diff(40) <= 2)
+                    .then_some((1000.0 - 4.35 * (frame as f64 - 40.0), 80.0)),
+                "shoulder" => Some((1012.0 - 4.0 * (frame as f64 - 40.0), 80.0)),
+                _ => None,
+            });
+            assert!(
+                recovered_seed_slope(&spec, 40, 1000.0, &p, 24.0, 15).is_none(),
+                "{kind} must not independently establish a broadened seed"
+            );
+            for j in [0, spec.nt() - 1] {
+                assert!(
+                    recovered_seed_slope(&spec, j, 1000.0, &p, 24.0, 15).is_none(),
+                    "a clipped {kind} seed cannot borrow unobserved endpoints"
+                );
+            }
+            let seeds = [(4.0, 1000.0)];
+            let old = ridge_trace_with_seed_recovery(&spec, &seeds, &p, true, false);
+            let new = ridge_trace(&spec, &seeds, &p);
+            assert_eq!(new.t, old.t, "{kind}");
+            assert_eq!(new.f, old.f, "{kind}");
+            assert_eq!(new.snr, old.snr, "{kind}");
+        }
     }
 
     #[test]
