@@ -19,6 +19,10 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+### Repair an incomplete ADS-B import from corrected local archives
+
+`fdop fetch --archive` retries raw inputs with recorded parse failures and reuses fully parsed inputs. A replacement must pass the release-identity, tar integrity and member parsing checks. A damaged replacement leaves the previously published day usable.
+
 ### Withhold a publication verdict after an incomplete audio decode
 
 A media decoder can return samples and exit successfully after skipping part of a recording. Whole-file publication audits and the finished-audio check now inspect decoder diagnostics on every channel. A terminal skipped HLS segment or a reported decoding error prevents a clean verdict.

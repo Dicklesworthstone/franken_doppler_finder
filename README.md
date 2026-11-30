@@ -1306,7 +1306,7 @@ then use the ordinary altitude, cross-feed and midnight reconciliation. A later
 listing. A separate MLAT-only import can upgrade a main-feed cache when its complete
 raw main feed is available; MLAT alone never certifies a day. Complete processed
 cache hits are reused, with progress explaining that their local archives were
-not read; this flag does not force replacement of existing complete catalogues.
+not read. If a previous import recorded unreadable aircraft traces, supplying a corrected archive retries the damaged feed, even when its filename and byte count match the previous copy. The repaired day is published after all its required feeds parse successfully. A failed repair leaves the existing day catalogue available.
 Within the same feed set, a fully parsed, release-identified covering cache or verified union of regional caches takes precedence over an exact cache hit with recorded trace parse errors. When only partially parsed data is available, the usable tracks and the missing-member warning remain available. The same `--pad-km` and `--include-jets` considerations above apply.
 
 ### Read a saved search result

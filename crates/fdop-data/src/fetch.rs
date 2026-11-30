@@ -173,30 +173,38 @@ pub fn import_archives(
             keep_unknown: true,
             ..*spec
         };
-        if let Some((_, cached)) = find_cached(&dir, desired, &sp, &label, opts, Some(context))
+        let repairing_day = if let Some((_, cached)) = find_cached(&dir, desired, &sp, &label, opts, Some(context))
             && matches_day_releases(&cached.meta.sources, day, desired)
             && DayContext::from_stats(&cached.meta.stats)
                 .is_some_and(|coverage| coverage.includes(context))
         {
+            if cached.meta.stats["parse_errors"].as_u64().unwrap_or(0) == 0 {
+                opts.say(&format!(
+                    "[adsb] {label}: complete {desired} catalogue already cached; local archives not read"
+                ));
+                continue;
+            }
             opts.say(&format!(
-                "[adsb] {label}: complete {desired} catalogue already cached; local archives not read"
+                "[adsb] {label}: cached {desired} catalogue has unreadable trace members; repairing from local feeds"
             ));
-            continue;
-        }
+            true
+        } else {
+            false
+        };
         let mut releases = Vec::new();
         for archive in archives {
             let rel = &archive.release;
-            let cached = match crate::raw_cache::load(&dir, rel, &sp, context) {
-                Ok(part) => part.is_some(),
+            let cached_errors = match crate::raw_cache::load(&dir, rel, &sp, context) {
+                Ok(part) => part.map(|(_, stats)| stats.parse_errors),
                 Err(error) => {
                     opts.say(&format!(
                         "[adsb] WARNING {}: raw checkpoint unreadable ({error}); importing local archive",
                         rel.tag
                     ));
-                    false
+                    None
                 }
             };
-            if cached {
+            if cached_errors == Some(0) {
                 opts.say(&format!("[adsb] {}: reused completed raw feed", rel.tag));
             } else {
                 opts.say(&format!(
@@ -217,6 +225,17 @@ pub fn import_archives(
                 };
                 let part = archive.ingest(&sp, context, &progress)
                     .map_err(|error| DataError(format!("{}: {error}", rel.tag)))?;
+                // A repair is published only when the replacement parsed completely.
+                // Keep a usable checkpoint if another copy still has damaged members.
+                if part.1.parse_errors != 0
+                    && (repairing_day || cached_errors.is_some()
+                        || crate::raw_cache::path(&dir, rel, &sp).is_file())
+                {
+                    return Err(DataError(format!(
+                        "{}: replacement still has {} unreadable trace members; existing catalogue retained",
+                        rel.tag, part.1.parse_errors
+                    )));
+                }
                 // Unlike a streaming fetch, the caller will subsequently reload these
                 // reports. A checkpoint failure must not claim the import succeeded.
                 crate::raw_cache::save(&dir, rel, &sp, context, &part)
@@ -243,7 +262,18 @@ pub fn import_archives(
         ) {
             let feedset = feedset_name(main, mlat);
             let path = dir.join(format!("{}_{key}.fdtrk", cache_feedset(&feedset, spec.include_jets)));
+            if (repairing_day && feedset != desired)
+                || ((repairing_day || path.is_file()) && store.meta.stats["parse_errors"] != 0)
+            {
+                return Err(DataError(format!(
+                    "{label}: repairing the {desired} catalogue requires fully parsed reports for every original feed; completed imports are cached, existing catalogue retained"
+                )));
+            }
             publish_day(store, &path, &label, opts)?;
+        } else if repairing_day {
+            return Err(DataError(format!(
+                "{label}: repairing the {desired} catalogue still requires a complete main feed; completed imports are cached, existing catalogue retained"
+            )));
         } else {
             opts.say(&format!(
                 "[adsb] {label}: saved MLAT-only reports; a complete prod or staging raw feed is still needed to build a day catalogue"
@@ -2178,6 +2208,56 @@ mod tests {
         assert!(expanded.legs.iter().any(|leg| leg.engine == EngineClass::Jet));
         assert!(expanded.n_points() > both.n_points());
         assert_same_legs(&fetch_window(&spec, &cache, &opts).unwrap().legs, &both.legs);
+    }
+
+    #[test]
+    fn reimport_repairs_partially_parsed_day_and_raw_files_without_losing_a_usable_copy() {
+        use crate::ingest::tests::{pc12_json, spec};
+        let spec = spec();
+        let day = (2026, 9, 8);
+        let opts = FetchOptions { offline: true, include_mlat: false, ..Default::default() };
+        let dir = local_archive_fixture_dir("repair");
+        let cache = dir.join("cache");
+        let path = dir.join("v2026.09.08-planes-readsb-prod-0.tar");
+        let archive = |second: String| local_archive_tar(day, Feed::Prod, &[
+            ("trace_full_a1b2c3.json", pc12_json()), ("trace_full_d4e5f6.json", second),
+        ]);
+        let mut damaged = archive("broken".into());
+        let mut repaired = archive(pc12_json().replace("A1B2C3", "D4E5F6"));
+        // Keep the release-part identity (including byte count) unchanged. A raw
+        // hit therefore has to notice its parse errors, just like the day cache.
+        let size = damaged.len().max(repaired.len());
+        damaged.resize(size, 0);
+        repaired.resize(size, 0);
+        let import = || import_archives(std::slice::from_ref(&path), &spec, &cache, &opts);
+        std::fs::write(&path, damaged).unwrap();
+        assert_eq!(import().unwrap(), 1);
+        let before = fetch_window(&spec, &cache, &opts).unwrap();
+        assert_eq!(before.legs.len(), 1);
+        assert_eq!(before.meta.stats["day_stores"][0]["stats"]["parse_errors"], 1);
+        let day_path = day_dir(&cache, day);
+        let (_, key) = bbox_key(&spec.bbox);
+        let day_file = day_path.join(format!("prod_{key}.fdtrk"));
+        let raw_file = day_path.join("raw").join(format!("prod_{key}.fdopraw.gz"));
+        let saved = [day_file, raw_file].map(|path| {
+            let bytes = std::fs::read(&path).unwrap();
+            (path, bytes)
+        });
+        assert!(import().unwrap_err().to_string().contains("replacement still has 1 unreadable"));
+        for (path, bytes) in saved {
+            assert_eq!(std::fs::read(path).unwrap(), bytes);
+        }
+        let retained = fetch_window(&spec, &cache, &opts).unwrap();
+        assert_same_legs(&retained.legs, &before.legs);
+        assert_eq!(retained.meta.stats["notes"], before.meta.stats["notes"]);
+
+        std::fs::write(&path, repaired).unwrap();
+        assert_eq!(import().unwrap(), 1);
+        let recovered = fetch_window(&spec, &cache, &opts).unwrap();
+        assert!(recovered.legs.iter().any(|leg| leg.icao == "d4e5f6"));
+        assert!(recovered.legs.iter().any(|leg| leg.icao == "a1b2c3"));
+        assert_eq!(recovered.meta.stats["notes"], serde_json::json!([]));
+        assert_eq!(import().unwrap(), 0);
     }
 
     #[test]
