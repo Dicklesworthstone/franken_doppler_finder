@@ -2601,12 +2601,19 @@ and fine-grid input seeds before confirmation and refinement. Already checked su
 eligible for later stages, with an incomplete-comparison warning when the join was cut.
 
 If the quick trace has too few supported observations to score any recording clock, the search
-also checks each distinct clock implied by the assigned aircraft's closest approach against the
+checks each distinct clock implied by the assigned aircraft's closest approach against the
 full retained traces. This recovers dense observed ridges whose sparse tails dominate the quick
-time-uniform sample. Every recovered pair must pass the existing fine trace and 60% coverage
-gates before entering the fine stage. Scorable quick searches keep their original result; the
-fallback adds at most three full-trace evaluations for a pair, including restoring the winner.
-It does not expand the retained trace sample or establish complete recovery for uneven coverage.
+time-uniform sample. If those exact clocks also fail or fall outside the admitted recording
+window, the search checks that window's endpoints and midpoint against the full traces.
+An uncertain fitted closest-approach time can therefore leave a supported pair eligible even
+when neither exact estimate fits the tighter recording clock.
+
+Every recovered pair must pass the existing fine trace and 60% coverage gates before entering
+the fine stage. Successful quick scans and exact closest-approach recoveries keep their original
+result. The final fallback adds at most three distinct clock checks, followed by restoring the
+winning trace fits; it skips clocks already checked on the full traces. It neither widens the
+recording window nor adds a broad scan. Uneven coverage and valid clocks between these bounded
+probes can still be missed. Its additional runtime has not been measured.
 
 A rejected representative no longer discards its entire 600 m / 20 s flight-pair cell. After
 all original event-pair passes finish without a cut, a recovery pass tries
@@ -3006,10 +3013,17 @@ at local and Unix epochs. Each observed trace has 81 central points and 40 spars
 The retained ADS-B segments support more than 60% of the full trace, but the quick sample keeps
 only four supported points and cannot fit a tone. The regression follows recovery through the
 quick check, exact trace scoring and a two-aircraft fine candidate, and rejects a control with
-insufficient full-trace coverage. `quick_clock_recovery_preserves_successes_and_bounds_full_trace_work`
-checks unchanged successful scans, duplicate/invalid seed handling and the additional work bound.
-These are synthetic checks; reference, wrong-date and field-recording grades have not been replayed
-for this change.
+insufficient full-trace coverage. Additional cases bias the fitted closest-approach centres by
+two seconds while keeping every observed time and frequency unchanged. Their admitted uncertainty
+contains the true clock even though both exact estimates lie outside the tight recording window.
+The bounded full-trace probes must retain the pair and its unchanged fine-stage acceptance.
+
+`quick_clock_recovery_preserves_successes_and_bounds_full_trace_work` checks unchanged successful
+scans and exact-seed priority. `quick_clock_retries_bounded_full_ridges_after_uncertain_seeds_fail`
+covers duplicate and nonfinite seeds, invalid and zero-width intervals, the additional work bound
+and restoration of the accepted clock's fits. The new regressions have not run because the
+execution environment is unavailable. Native compilation, selftest, and reference, wrong-date
+and field-recording replays remain unrun for this extension.
 
 ### Keep weather-supported fast passes in the curve match
 

@@ -2635,15 +2635,19 @@ fn eval_point_weighted(
 
 /// Time-uniform quick subsampling can leave fewer than five supported observations
 /// from a dense ridge that the full trace still covers. Preserve every scorable
-/// quick scan; only an unscorable one tries the physical CPA clocks on the full
-/// observations, with the original fine trace and coverage gates. This costs at
-/// most one full evaluation per distinct seed plus restoring the accepted winner.
+/// quick scan and successful physical CPA seed. Only after both fail, try the
+/// original clock interval's endpoints and midpoint with the same full-trace gates.
+/// An uncertain fitted centre outside the recording prior cannot rule out those
+/// supported clocks. This adds at most three full fits and restores the winner.
 fn profile_quick_clock(
     lo: f64,
     hi: f64,
     seeds: &[f64],
     mut cost: impl FnMut(f64, bool) -> (f64, bool),
 ) -> Option<(f64, f64)> {
+    if !lo.is_finite() || !hi.is_finite() || lo > hi || !(hi - lo).is_finite() {
+        return None;
+    }
     let original = profile_clock(lo, hi, true, |t| cost(t, false).0);
     if original.is_some() {
         return original;
@@ -2656,6 +2660,18 @@ fn profile_quick_clock(
         let (value, valid) = cost(seed, true);
         if valid && value.is_finite() && best.is_none_or(|old| value < old.1) {
             best = Some((seed, value));
+        }
+    }
+    if best.is_none() {
+        let fallback = [lo, lo + 0.5 * (hi - lo), hi];
+        for (i, &clock) in fallback.iter().enumerate() {
+            if seeds.contains(&clock) || fallback[..i].contains(&clock) {
+                continue;
+            }
+            let (value, valid) = cost(clock, true);
+            if valid && value.is_finite() && best.is_none_or(|old| value < old.1) {
+                best = Some((clock, value));
+            }
         }
     }
     let (clock, _) = best?;
@@ -7529,8 +7545,63 @@ mod tests {
                 assert_eq!(full_calls, [0.1, -0.2, 0.1]);
             } else {
                 assert!(recovered.is_none());
-                assert_eq!(full_calls, [0.1, -0.2]);
+                assert_eq!(full_calls, [0.1, -0.2, -1.0, 0.0, 1.0]);
             }
+        }
+    }
+
+    #[test]
+    fn quick_clock_retries_bounded_full_ridges_after_uncertain_seeds_fail() {
+        for (seeds, expected) in [
+            ([-2.0, 2.0], vec![-1.0, 0.0, 1.0, 0.0]),
+            ([-0.5, 0.5], vec![-0.5, 0.5, -1.0, 0.0, 1.0, 0.0]),
+            ([-1.0, 1.0], vec![-1.0, 1.0, 0.0, 0.0]),
+            ([f64::NAN, f64::INFINITY], vec![-1.0, 0.0, 1.0, 0.0]),
+        ] {
+            let mut full_calls = Vec::new();
+            let mut last = None;
+            let found = profile_quick_clock(-1.0, 1.0, &seeds, |t, full| {
+                last = Some((t, full));
+                if full {
+                    full_calls.push(t);
+                    (t * t, t.abs() < 0.1)
+                } else {
+                    (f64::INFINITY, false)
+                }
+            });
+            assert_eq!(found, Some((0.0, 0.0)));
+            assert_eq!(last, Some((0.0, true)));
+            assert_eq!(full_calls, expected);
+        }
+
+        let mut full_calls = Vec::new();
+        assert_eq!(
+            profile_quick_clock(0.0, 0.0, &[], |t, full| {
+                if full {
+                    full_calls.push(t);
+                    (0.0, true)
+                } else {
+                    (f64::INFINITY, false)
+                }
+            }),
+            Some((0.0, 0.0))
+        );
+        assert_eq!(full_calls, [0.0, 0.0]);
+
+        for (lo, hi) in [
+            (f64::NAN, 1.0),
+            (0.0, f64::NAN),
+            (f64::NEG_INFINITY, 1.0),
+            (0.0, f64::INFINITY),
+            (1.0, -1.0),
+            (-f64::MAX, f64::MAX),
+        ] {
+            assert!(
+                profile_quick_clock(lo, hi, &[0.0], |_, _| {
+                    panic!("an invalid clock interval must not be evaluated")
+                })
+                .is_none()
+            );
         }
     }
 
@@ -7540,7 +7611,12 @@ mod tests {
         let medium = fdop_types::atmo::Medium::still(343.0);
         let atmo = fdop_types::atmo::UniformAtmosphere(medium);
         let prop = Prop::still(medium.c);
-        for start in [0.0, 1_788_895_000.0] {
+        for (start, centre_bias) in [
+            (0.0, 0.0_f64),
+            (1_788_895_000.0, 0.0),
+            (0.0, 2.0),
+            (1_788_895_000.0, -2.0),
+        ] {
             let mut case = compact_fine_grid_case(start, false);
             let o = observer(case.obs.0, case.obs.1, &dem);
             let assignments = [(0, 0, start + 120.0), (1, 1, start + 360.0)];
@@ -7566,7 +7642,17 @@ mod tests {
                     event.tr_f.push(event.f0 * ratio);
                 }
                 (event.q_t, event.q_f) = subsample(&event.tr_t, &event.tr_f, 40);
-                event.t_tol = 1.0;
+                // A noisy fitted centre may sit outside a tighter recording prior
+                // while its admitted uncertainty still contains the physical pass.
+                // Keep every observed time and frequency unchanged.
+                event.t_rec += centre_bias;
+                event.t_tol = 1.0 + centre_bias.abs();
+                if centre_bias != 0.0 {
+                    let cpa = track.cpa_nearest_time(o.x, start + when, 30.0).unwrap();
+                    let implied = cpa.t_r_fit_p(&prop) - event.t_rec;
+                    assert!((implied - start).abs() > 1.0);
+                    assert!((implied - start).abs() < event.t_tol);
+                }
                 let keep: Vec<_> = (0..track.t.len())
                     .filter(|&i| (track.t[i] - start - when).abs() <= 15.0)
                     .collect();

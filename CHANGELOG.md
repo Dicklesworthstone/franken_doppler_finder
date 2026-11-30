@@ -19,6 +19,28 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+### Recover supported ridges when fitted clocks miss a tight recording prior
+
+A dense measured ridge can have enough archived flight support while its time-uniform
+quick subset has too few usable observations to fit a tone. The existing full-trace
+retry used only exact closest-approach clock estimates. Those estimates can lie
+outside a tighter recording prior even when their admitted uncertainty includes a
+valid clock inside it.
+
+After the quick scan and exact-seed recovery both fail, check the existing clock
+interval's endpoints and midpoint on the full observations. Preserve every previous
+success, skip duplicate clocks, and retain the same fine-fit and coverage gates.
+This adds at most three distinct clock checks plus restoration of the winner, without
+a broad rescan or a wider prior.
+
+Extend the physical two-aircraft regression at local and Unix epochs with biased
+fitted centres, unchanged observed samples, fine-stage acceptance and an insufficient
+coverage control. Helper regressions cover priority, bounded work, duplicates,
+invalid seeds and intervals, and zero-width windows. Independent source review is
+complete; native formatting, Clippy, workspace tests, release selftest and all
+real-recording replays could not run after the execution environment disconnected.
+No measured runtime or field-accuracy improvement is claimed.
+
 ### Retain local weather observations beside complete grid cells
 
 A pressure-level weather cell with one missing required hour previously lost every
