@@ -69,6 +69,9 @@ pub enum Cmd {
     Report {
         /// Run directory or path to its result.json.
         result: PathBuf,
+        /// Return exit 1 if the saved result lacks a location at this grade or higher.
+        #[arg(long, value_enum)]
+        min_confidence: Option<ConfidenceGrade>,
     },
     /// List past `locate` runs from the run ledger.
     Runs {
@@ -150,6 +153,21 @@ impl AnalysisWindowCli {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, clap::ValueEnum)]
+pub enum ConfidenceGrade {
+    Low,
+    Medium,
+    High,
+}
+
+impl ConfidenceGrade {
+    fn accepts(self, answer: &fdop_geo::report::Answer) -> bool {
+        answer.has_location()
+            && <Self as clap::ValueEnum>::from_str(&answer.confidence, false)
+                .is_ok_and(|reported| reported >= self)
+    }
+}
+
 #[derive(Args, Debug)]
 pub struct LocateCli {
     /// Audio or video file (anything ffmpeg reads).
@@ -188,6 +206,9 @@ pub struct LocateCli {
     /// Skip the curve match, so the answer comes from the trace search alone.
     #[arg(long)]
     pub no_curve_match: bool,
+    /// Return exit 1 if the location falls below this grade. The full report is still written.
+    #[arg(long, value_enum)]
+    pub min_confidence: Option<ConfidenceGrade>,
     /// Omit this attempt from the run history (runs.sqlite). Run reports and data caches are still written.
     #[arg(long)]
     pub no_history: bool,
@@ -286,7 +307,11 @@ pub fn main() -> i32 {
     }
 }
 
-fn write_saved_report(path: &std::path::Path, mut output: impl std::io::Write) -> Result<(), String> {
+fn write_saved_report(
+    path: &std::path::Path,
+    min_confidence: Option<ConfidenceGrade>,
+    mut output: impl std::io::Write,
+) -> Result<i32, String> {
     let path = if path.is_dir() {
         path.join("result.json")
     } else {
@@ -297,7 +322,8 @@ fn write_saved_report(path: &std::path::Path, mut output: impl std::io::Write) -
         .map_err(|e| format!("invalid locate result {}: {e}", path.display()))?;
     output
         .write_all(fdop_geo::report::render_markdown(&report).as_bytes())
-        .map_err(|e| format!("writing Markdown report: {e}"))
+        .map_err(|e| format!("writing Markdown report: {e}"))?;
+    Ok(i32::from(min_confidence.is_some_and(|grade| !grade.accepts(&report.answer))))
 }
 
 fn parse_padding(value: &str) -> Result<f64, String> {
@@ -438,7 +464,7 @@ fn run(cli: Cli) -> Result<i32, String> {
                 println!("no location: {}", a.verdict);
                 println!("report     {}", out.run_dir.join("report.html").display());
             }
-            Ok(if out.found { 0 } else { 1 })
+            Ok(i32::from(!out.found || l.min_confidence.is_some_and(|grade| !grade.accepts(a))))
         }
         Cmd::Detect(d) => run_detect(d, std::io::stdout().lock()),
         Cmd::Mute {
@@ -573,9 +599,8 @@ fn run(cli: Cli) -> Result<i32, String> {
             );
             Ok(0)
         }
-        Cmd::Report { result } => {
-            write_saved_report(&result, std::io::stdout().lock())?;
-            Ok(0)
+        Cmd::Report { result, min_confidence } => {
+            write_saved_report(&result, min_confidence, std::io::stdout().lock())
         }
         Cmd::Runs { limit, json, cache } => {
             let rows = crate::ledger::list(
@@ -1309,10 +1334,10 @@ mod tests {
         std::fs::write(&path, result.to_string()).unwrap();
         let mut by_file = Vec::new();
         let mut by_dir = Vec::new();
-        write_saved_report(&path, &mut by_file).unwrap();
+        assert_eq!(write_saved_report(&path, None, &mut by_file).unwrap(), 0);
         let cmd = Cli::try_parse_from(["fdop", "report", dir.path().to_str().unwrap()]).unwrap();
-        let Cmd::Report { result } = cmd.cmd else { panic!("expected report") };
-        write_saved_report(&result, &mut by_dir).unwrap();
+        let Cmd::Report { result, min_confidence } = cmd.cmd else { panic!("expected report") };
+        assert_eq!(write_saved_report(&result, min_confidence, &mut by_dir).unwrap(), 0);
         assert_eq!(by_file, by_dir);
         let markdown = std::str::from_utf8(&by_file).unwrap();
         assert!(markdown.contains("No location found"));
@@ -1321,8 +1346,42 @@ mod tests {
 
         std::fs::write(&path, r#"{"tool":"fdop"}"#).unwrap();
         let mut output = Vec::new();
-        assert!(write_saved_report(&path, &mut output).unwrap_err().contains("invalid locate result"));
+        assert!(write_saved_report(&path, None, &mut output).unwrap_err().contains("invalid locate result"));
         assert!(output.is_empty());
+    }
+
+    #[test]
+    fn saved_report_and_live_locate_use_the_final_answer_grade() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("result.json");
+        let Cmd::Locate(live) = Cli::try_parse_from([
+            "fdop", "locate", "absent.wav", "--near", "NY", "--dates", "2026-09-08",
+            "--min-confidence", "medium",
+        ]).unwrap().cmd else { panic!("expected locate") };
+        let minimum = live.min_confidence.unwrap();
+        assert!(matches!(minimum, ConfidenceGrade::Medium));
+        let Cmd::Report { result, min_confidence } = Cli::try_parse_from([
+            "fdop", "report", path.to_str().unwrap(), "--min-confidence", "medium",
+        ]).unwrap().cmd else { panic!("expected report") };
+        assert!(matches!(min_confidence, Some(ConfidenceGrade::Medium)));
+        for (grade, lat, expected) in [
+            ("high", Some(40.0), 0), ("medium", Some(40.0), 0),
+            ("low", Some(40.0), 1), ("none", None, 1),
+            ("high", None, 1), ("unknown", Some(40.0), 1),
+        ] {
+            let data = serde_json::json!({
+                "tool": "fdop", "version": "test", "created_utc": "", "input_file": "absent.wav",
+                "dates": "", "region": "NY",
+                "answer": { "lat": lat, "lon": -74.0, "radius_m": 100.0, "confidence": grade },
+                "extra": { "discarded_trace": { "confidence": "high" } }
+            });
+            let answer = serde_json::from_value(data["answer"].clone()).unwrap();
+            assert_eq!(minimum.accepts(&answer), expected == 0);
+            std::fs::write(&result, data.to_string()).unwrap();
+            let mut output = Vec::new();
+            assert_eq!(write_saved_report(&result, min_confidence, &mut output).unwrap(), expected);
+            assert!(std::str::from_utf8(&output).unwrap().contains("absent.wav"));
+        }
     }
 
     #[test]

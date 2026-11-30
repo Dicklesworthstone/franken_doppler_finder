@@ -19,6 +19,11 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+### Apply a minimum confidence grade to live or saved results
+
+`fdop locate` and `fdop report` accept `--min-confidence low|medium|high`. Exit 1 signals a refusal or a final answer below the requested grade. The command still produces its normal report so callers can inspect the evidence. An unavailable location or an unrecognized saved grade cannot satisfy the requirement.
+
+
 ### Skip expired flight prefixes during confirmation
 
 The time index now retains cumulative maximum flight endpoints. Short query

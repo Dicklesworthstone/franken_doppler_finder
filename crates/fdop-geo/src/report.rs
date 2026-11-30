@@ -69,7 +69,8 @@ fn report_number<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f64, D::Error
 }
 
 impl Answer {
-    fn has_location(&self) -> bool {
+    /// A reported candidate with usable coordinates and a finite, nonnegative radius.
+    pub fn has_location(&self) -> bool {
         self.confidence != "none"
             && (-90.0..=90.0).contains(&self.lat)
             && (-180.0..=180.0).contains(&self.lon)

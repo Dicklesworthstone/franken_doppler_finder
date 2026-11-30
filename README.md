@@ -823,6 +823,7 @@ much later than the video. Ordinary compressed audio retains its original decode
 | `--start <ISO>` | — | Exact recording start if known, e.g. `2026-09-08T19:17:30-04:00`. Without a zone it is read as **UTC**. Finite modern Unix seconds also work. Signed offsets accept `HH`, `HHMM` or `HH:MM`, with hours below 24 and minutes below 60; malformed clocks are errors. `24:00` denotes exactly the following midnight. With it, a high or medium answer from the trace search is also checked at four [decoy clocks](#the-gates), which runs the search four more times without the curve match |
 | `--clock-tol <S>` | `120` | Finite, nonnegative clock tolerance (s) around `--start` or the file's `creation_time`. The [curve match](#the-curve-match) can judge only a clock window of 300 s or less: with `--start`, 150 s or less. Before 2026-11-07 the default was 180 s, at which a run with `--start` never could |
 | `--ignore-metadata-time` | off | Ignore the container's `creation_time` |
+| `--min-confidence low\|medium\|high` | off | Return exit 1 unless the final reported location meets this grade. All report files and the requested stdout are still produced |
 | `--no-history` | off | Skip the run ledger for this attempt, including on error |
 | `--max-events <N>` | `12` | Maximum events that drive the pair join. Other events can still confirm. Values 0 and 1 disable trace pairing and require the curve match to be enabled |
 | `--no-curve-match` | off | Skip the [curve match](#the-curve-match); the answer then comes from the trace search alone |
@@ -1310,7 +1311,7 @@ The same `--pad-km` and `--include-jets` considerations above apply.
 
 `fdop report RUN_DIR` reads `RUN_DIR/result.json` and prints the Markdown report. You can also
 pass the JSON file directly. The command uses the stored answer, gates, candidates and warnings,
-so you can review a run offline after moving the recording or its archive cache. Relative figure
+so you can review a run offline after moving the recording or its archive cache. Use `fdop report RUN_DIR --min-confidence medium` in a script to accept only medium or high results. The command prints the Markdown report for every readable result, including refusals. Without a minimum, rendering any valid report exits 0. Relative figure
 links still point to the original run’s images. To save a refreshed copy alongside them, run
 `fdop report RUN_DIR > RUN_DIR/review.md`.
 
@@ -1354,7 +1355,7 @@ resolved contour, a refined clock error under 2 s, and exactly the two audible a
 | Code | Meaning |
 |---|---|
 | 0 | Success |
-| 1 | `locate` found no location, `selftest` failed, `doctor` had a failed check, or `detect --fail-on-findings` flagged the recording for review |
+| 1 | `locate` found no location, `locate` or `report` fell short of an explicit `--min-confidence`, `selftest` failed, `doctor` had a failed check, or `detect --fail-on-findings` flagged the recording for review |
 | 2 | Error (bad input, region not found, fetch failure, ...), printed as `fdop: error: ...`; also clap usage errors |
 
 ### Region syntax
