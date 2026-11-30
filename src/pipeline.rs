@@ -2042,9 +2042,6 @@ fn locate_with_clock(
     let extras = !decoy;
     // ---- inputs -------------------------------------------------------------------------
     a.analysis_window.validate()?;
-    if a.analysis_window.is_partial() && (a.auto_channel || a.auto_audio) {
-        return Err("--offset and --duration require an explicitly selected audio source; they cannot be combined with --auto-channel or --auto-audio".into());
-    }
     if a.auto_channel && a.audio_selection.channel.is_some() {
         return Err("--auto-channel cannot be combined with --audio-channel".into());
     }
@@ -2136,7 +2133,7 @@ fn locate_with_clock(
         Some(probe) if !a.auto_audio => {
             audio::decode_probed(probe, a.analysis_window.offset_s, a.analysis_window.duration_s, a.sr, a.audio_selection)?
         }
-        // Whole-source recovery records decode failures and can continue to another track.
+        // Automatic source recovery records decode failures and can continue to another track.
         _ => Vec::new(),
     };
     let decode_s = t.elapsed().as_secs_f64();
@@ -2147,9 +2144,22 @@ fn locate_with_clock(
     {
         let started = Instant::now();
         let chosen = if a.auto_audio {
-            crate::audio_source::recover_audio(probe, audio_streams, a.sr, log)?
+            crate::audio_source::recover_audio(
+                probe,
+                audio_streams,
+                a.analysis_window,
+                a.sr,
+                log,
+            )?
         } else {
-            crate::audio_source::recover_channels(probe, x, a.audio_selection, a.sr, log)?
+            crate::audio_source::recover_channels(
+                probe,
+                x,
+                a.audio_selection,
+                a.analysis_window,
+                a.sr,
+                log,
+            )?
         };
         x = chosen.pcm;
         info = chosen.info;
@@ -5079,24 +5089,37 @@ mod tests {
     #[test]
     fn invalid_analysis_windows_fail_before_opening_media() {
         let mut args = offline_test_args("invalid-analysis-window");
-        args.analysis_window.offset_s = f64::NAN;
-        assert!(
-            locate(&args, &Log::new(true))
-                .unwrap_err()
-                .contains("--offset")
-        );
-        args.analysis_window = AnalysisWindow {
-            offset_s: 30.0,
-            duration_s: Some(60.0),
-        };
-        for (auto_channel, auto_audio) in [(true, false), (false, true)] {
+        for (auto_channel, auto_audio) in [(false, false), (true, false), (false, true)] {
             args.auto_channel = auto_channel;
             args.auto_audio = auto_audio;
-            assert!(
-                locate(&args, &Log::new(true))
-                    .unwrap_err()
-                    .contains("explicitly selected audio source")
-            );
+            for offset in [f64::NAN, f64::NEG_INFINITY, f64::INFINITY, -1.0] {
+                args.analysis_window = AnalysisWindow {
+                    offset_s: offset,
+                    duration_s: None,
+                };
+                let error = locate(&args, &Log::new(true)).unwrap_err();
+                assert!(error.contains("--offset"), "{error}");
+            }
+            for duration in [f64::NAN, f64::NEG_INFINITY, f64::INFINITY, 0.0, -1.0] {
+                args.analysis_window = AnalysisWindow {
+                    offset_s: 30.0,
+                    duration_s: Some(duration),
+                };
+                let error = locate(&args, &Log::new(true)).unwrap_err();
+                assert!(error.contains("--duration"), "{error}");
+            }
+            args.analysis_window = AnalysisWindow {
+                offset_s: f64::MAX,
+                duration_s: Some(f64::MAX),
+            };
+            let error = locate(&args, &Log::new(true)).unwrap_err();
+            assert!(error.contains("--duration"), "{error}");
+            args.analysis_window = AnalysisWindow {
+                offset_s: 30.0,
+                duration_s: Some(60.0),
+            };
+            let error = locate(&args, &Log::new(true)).unwrap_err();
+            assert!(error.contains("not a file"), "{error}");
         }
         assert!(!args.out.as_ref().unwrap().exists());
     }
@@ -5697,36 +5720,46 @@ mod tests {
 
     #[test]
     fn offline_metadata_locates_with_only_its_archive_day() {
-        offline_location_with_selected_audio(false, false, false);
+        offline_location_with_selected_audio(false, false, false, false);
     }
 
     #[test]
     fn selected_audio_does_not_require_the_longer_videos_unpublished_day() {
-        offline_location_with_selected_audio(true, false, false);
+        offline_location_with_selected_audio(true, false, false, false);
     }
 
     #[test]
     fn offline_tonal_jets_locate_with_expanded_catalogue() {
         // Synthetic harmonic flyovers with jet-labelled tracks exercise policy wiring,
         // not a jet-specific acoustic model or evidence of real-recording performance.
-        offline_location_with_selected_audio(false, true, false);
+        offline_location_with_selected_audio(false, true, false, false);
     }
 
     #[test]
     #[ignore = "requires ffmpeg, ffprobe and the complete offline location search"]
     fn offline_selected_window_recovers_original_recording_clock() {
-        offline_location_with_selected_audio(false, false, true);
+        offline_location_with_selected_audio(false, false, true, false);
+    }
+
+    #[test]
+    #[ignore = "requires ffmpeg, ffprobe and the complete offline location search"]
+    fn offline_selected_window_with_auto_audio_recovers_original_recording_clock() {
+        offline_location_with_selected_audio(false, false, true, true);
     }
 
     fn offline_location_with_selected_audio(
         long_video: bool,
         include_jets: bool,
         selected_window: bool,
+        auto_audio: bool,
     ) {
         use fdop_types::geo::{Enu, ecef_to_geodetic, haversine_m};
         use fdop_types::store::{FlightLeg, TrackPoint, alt_src};
         assert!(!(long_video && selected_window));
-        let mut a = offline_test_args(if selected_window {
+        assert!(!auto_audio || selected_window);
+        let mut a = offline_test_args(if auto_audio {
+            "selected-window-auto-audio"
+        } else if selected_window {
             "selected-window"
         } else if include_jets {
             "tonal-jets"
@@ -5736,6 +5769,7 @@ mod tests {
             "metadata-locate"
         });
         a.include_jets = include_jets;
+        a.auto_audio = auto_audio;
         // Generate in exactly the atmosphere an uncached offline run will use. The selftest
         // itself keeps its warm/windy atmosphere and otherwise uses this same synthesis.
         let atmo = fdop_types::atmo::StandardAtmosphere::new(15.0, 0.0, 0.5);
@@ -5910,6 +5944,20 @@ mod tests {
         );
         assert_eq!(outcome.report.extra["audio_analysis_reused"], json!(false));
         assert_eq!(outcome.report.extra["include_jets"], json!(include_jets));
+        if auto_audio {
+            assert_eq!(
+                outcome.report.extra["media"]["creation_time"],
+                json!(info.creation_time)
+            );
+            assert_eq!(outcome.report.extra["media"]["audio_stream"], json!(0));
+            assert_eq!(outcome.report.extra["media"]["audio_channel"], json!(null));
+            let selection = &outcome.report.extra["audio_source_selection"];
+            assert_eq!(selection["analysis_reused"], json!(false));
+            let trials = selection["trials"].as_array().unwrap();
+            assert_eq!(trials.len(), 1, "one mono source should need one assessment");
+            assert_eq!(trials[0]["error"], json!(null));
+            assert!(trials[0]["independent_events"].as_u64().unwrap() >= 2);
+        }
         if selected_window {
             let summary = &outcome.report.extra["analysis_window"];
             assert_eq!(summary["offset_s"], 60.5);
@@ -5959,6 +6007,11 @@ mod tests {
                 serde_json::from_slice(&std::fs::read(dir.join("result.json")).unwrap()).unwrap();
             assert_eq!(report["extra"]["audio_analysis_reused"], json!(true));
             assert_eq!(report["extra"]["include_jets"], json!(include_jets));
+            if auto_audio {
+                let selection = &report["extra"]["audio_source_selection"];
+                assert_eq!(selection["analysis_reused"], json!(true));
+                assert!(selection["trials"].as_array().unwrap().is_empty());
+            }
             if selected_window {
                 assert_eq!(
                     report["extra"]["analysis_window"], outcome.report.extra["analysis_window"],

@@ -840,14 +840,18 @@ fdop locate clip.wav --dates 2026-09-08 --near NY --include-jets
 fdop locate clip.mov --dates 2026-09-08 --near NY --audio-stream 1 --auto-channel
 fdop locate clip.mov --dates 2026-09-08 --near NY --auto-audio
 fdop locate long-recording.mkv --dates 2026-09-08 --near NY --offset 3600 --duration 1200
+fdop locate long-recording.mkv --dates 2026-09-08 --near NY --offset 3600 --duration 1200 --auto-audio
 ```
 
 **Analyze a useful interval of a long recording.** `--offset` and `--duration` limit
 decoding, detection, measurement and both location searches to the selected interval.
-They work with an explicit audio track/channel or the default first-track mix. They
-cannot be combined with `--auto-channel` or `--auto-audio`. Leaving both options out
-retains whole-recording behavior. A duration extending beyond the available audio is
-clipped at its end; a window with no decoded audio returns an error.
+They work with an explicit audio track/channel, the default first-track mix, or
+`--auto-channel` and `--auto-audio` recovery. Every automatic source trial uses the
+same requested interval; aircraft outside it do not influence source selection.
+A source with no audio in that interval records a failed trial, allowing another
+track to be assessed. Leaving both options out retains whole-recording behavior.
+A duration extending beyond the available audio is clipped at its end; a window
+with no decoded audio in any assessed source returns an error.
 
 Keep `--start` and `--dates` tied to the **original file**, including when the selected
 interval crosses midnight. The search shifts that clock by `--offset` and requests
@@ -866,7 +870,8 @@ aircraft are already available. Otherwise it tries the original channels in orde
 at the first one with two independent measured aircraft. If none reaches two, it retains a
 channel only when its independent count improves on the previous source; ties keep the
 earlier source. It stays within the selected `--audio-stream` and conflicts with an explicit
-`--audio-channel`.
+`--audio-channel`. With `--offset` or `--duration`, the mix and every channel use the
+same interval, with event seconds measured from that interval's start.
 
 Selection uses the existing acoustic measurement and independence rules before any flight
 search. It never pools observations across channels. The chosen source supplies the trace
@@ -888,8 +893,9 @@ earliest successfully assessed source with the greatest independent count is ret
 Decoding or measurement failures are recorded and the next source remains eligible;
 an error is returned if no source can be assessed. Errors from a damaged or unsupported
 ancillary track during probing do not prevent trying another usable audio track. Unknown
-channel counts are resolved by each source's decode. If a failed mix has already revealed
-additional channels, those channels remain available for individual recovery. Publication
+channel counts are resolved by each source's decode, including when analysis is limited
+to a selected interval. If a failed mix has already revealed additional channels, those
+channels remain available for individual recovery. Publication
 audits keep their existing strict discovery and decoding requirements.
 
 This option conflicts with explicit `--audio-stream`, `--audio-channel`, and

@@ -152,12 +152,12 @@ pub struct LocateCli {
     /// Audio or video file (anything ffmpeg reads).
     pub media: PathBuf,
     /// Try individual channels when the selected track's mono mix has fewer than two measured aircraft.
-    #[arg(long, conflicts_with_all = ["audio_channel", "offset", "duration"])]
+    #[arg(long, conflicts_with = "audio_channel")]
     pub auto_channel: bool,
     /// Recover one audio source across tracks and channels when the first mix lacks two measured aircraft.
     #[arg(
         long,
-        conflicts_with_all = ["audio_stream", "audio_channel", "auto_channel", "offset", "duration"]
+        conflicts_with_all = ["audio_stream", "audio_channel", "auto_channel"]
     )]
     pub auto_audio: bool,
     /// Local date(s) of the recording: YYYY-MM-DD, or a range YYYY-MM-DD..YYYY-MM-DD (also "D0 to D1" or "D0,D1"; YYYY/MM/DD and YYYYMMDD work too). At most 15 days.
@@ -1234,19 +1234,44 @@ mod tests {
                     );
                 }
             }
-            let incompatible = if command == "locate" {
+            let modes = if command == "locate" {
                 ["--auto-audio", "--auto-channel"]
             } else {
                 ["--all-audio", "--fail-on-findings"]
             };
-            for mode in incompatible {
-                for (flag, value) in [("--offset", "1"), ("--duration", "30")] {
-                    let mut invalid = args.clone();
-                    invalid.extend([flag, value, mode]);
-                    assert!(
-                        Cli::try_parse_from(invalid).is_err(),
-                        "{command} {flag} {mode}"
-                    );
+            for mode in modes {
+                for (flags, expected) in [
+                    (
+                        &["--offset", "1"][..],
+                        AnalysisWindow {
+                            offset_s: 1.0,
+                            ..AnalysisWindow::default()
+                        },
+                    ),
+                    (
+                        &["--duration", "30"][..],
+                        AnalysisWindow {
+                            duration_s: Some(30.0),
+                            ..AnalysisWindow::default()
+                        },
+                    ),
+                    (
+                        &["--offset", "3600.000125", "--duration", "600"][..],
+                        AnalysisWindow {
+                            offset_s: 3600.000125,
+                            duration_s: Some(600.0),
+                        },
+                    ),
+                ] {
+                    let mut selected = args.clone();
+                    selected.extend_from_slice(flags);
+                    selected.push(mode);
+                    let parsed = Cli::try_parse_from(selected);
+                    if command == "locate" {
+                        assert_eq!(window(parsed.unwrap()), expected, "{mode} {flags:?}");
+                    } else {
+                        assert!(parsed.is_err(), "{command} {flags:?} {mode}");
+                    }
                 }
             }
         }

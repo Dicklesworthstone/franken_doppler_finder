@@ -90,7 +90,7 @@ pub struct AudioProbe<'a> {
     path: &'a Path,
     complete: serde_json::Value,
     ordinary: OnceCell<Option<serde_json::Value>>,
-    // Input channel counts observed during whole-file audits.
+    // Input channel counts observed during audit or recovery downmix decoding.
     audit_widths: Vec<Cell<u32>>,
     access: InputAccess,
 }
@@ -142,7 +142,7 @@ impl<'a> AudioProbe<'a> {
         let streams = self.complete["streams"]
             .as_array()
             .ok_or("ffprobe returned no stream inventory")?;
-        // Unknown widths belong to individual source trials. A full downmix observes
+        // Unknown widths belong to individual source trials. A downmix observes
         // its actual layouts; a broken unrelated stream cannot suppress a healthy one.
         self.audit_widths = streams
             .iter()
@@ -755,7 +755,7 @@ fn decode_command(
         return Err(format!("ffmpeg decode failed ({status}): {errors}"));
     }
     if observe_layouts && width == 0 {
-        return Err("FFmpeg reported no decoded audio channel layout for the whole-file audit".into());
+        return Err("FFmpeg reported no decoded audio channel layout for the selected audio interval".into());
     }
     Ok((samples, width))
 }
@@ -847,7 +847,7 @@ pub fn decode_probed(
     // Shift timestamps before normalization to preserve compressed-audio priming.
     // Observe one original frame at each format change before downmixing.
     let audit_width = probe.audit_widths.get(selection.stream)
-        .filter(|_| selection.channel.is_none() && start == 0.0 && dur.is_none());
+        .filter(|_| selection.channel.is_none());
     let input = if audit_width.is_some() {
         format!("[{stream}]asplit[fdop_src][fdop_layout];[fdop_layout]aselect='eq(n,0)',ashowinfo@fdop_layout,anullsink;[fdop_src]")
     } else {
@@ -1912,6 +1912,29 @@ mod tests {
                 clip,
                 pcm[lo..hi],
                 "selected channel seek {start} changed timestamps"
+            );
+
+            let (probe, _) = AudioProbe::for_offline_recovery(&path).unwrap();
+            // A recovery source may lack a declared width. Partial downmix decoding
+            // must discover its real channels before individual channel trials.
+            probe.audit_widths[selection.stream].set(0);
+            assert!(probe.selected_info(left).is_err());
+            let mixed = decode_probed(&probe, start, Some(duration), SR, selection).unwrap();
+            assert_eq!(mixed.len(), hi - lo);
+            assert!(mixed.iter().all(|&sample| sample == 0.0));
+            assert_eq!(probe.selected_info(selection).unwrap().channels, 2);
+            assert_eq!(
+                decode_probed(&probe, start, Some(duration), SR, left).unwrap(),
+                pcm[lo..hi],
+                "recovered channel seek {start} changed the selected interval"
+            );
+            assert!(
+                decode_probed(
+                    &probe, start, Some(duration), SR,
+                    AudioSelection { channel: Some(2), ..selection },
+                )
+                .unwrap_err()
+                .contains("out of range")
             );
         }
     }

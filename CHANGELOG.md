@@ -19,6 +19,32 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+### Recover audio tracks and channels inside a selected analysis interval
+
+Allow `locate --offset/--duration` with `--auto-channel` and `--auto-audio`. Pass the
+same analysis window through every source trial before acoustic measurement, so a
+usable aircraft outside the requested interval cannot select the wrong source.
+Empty partial decodes remain failed trials, including individual channels, and
+automatic recovery can continue to a later track. Partial downmix decoding now
+observes real channel layouts before channel selection. Existing whole-file defaults,
+source order, tie behavior and whole-file publication-audit restrictions are retained.
+
+The selected waveform, measurements and source metadata still travel together through
+both searches, metadata retries and decoy controls. Recording-start clocks retain their
+original-file meaning; acoustic event seconds remain relative to the selected interval.
+
+Physical regressions cover fractional windows in antiphase stereo, a delayed second
+track behind otherwise usable aircraft outside the window, exact selected PCM,
+source-specific timestamps and all-source EOF rejection. Core decoding controls cover
+unknown channel widths, packet gaps and invalid channel selection. CLI coverage accepts
+both recovery modes with each interval form while retaining full-audit conflicts; an
+offline location regression checks the original recording clock and all decoy reuse.
+
+Independent source review and `git diff --check` completed. The new Rust regressions,
+formatting, Clippy, workspace tests and release selftest have not run: after repeated
+execution-environment outages, the restored host lacks the Rust toolchain and RCH.
+Reference and field recordings have not been replayed, so no accuracy claim is made.
+
 ### Import requested offline archives beside unfinished unrelated downloads
 
 Select the requested UTC days and enabled feeds before validating local archive
