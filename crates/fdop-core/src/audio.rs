@@ -849,7 +849,10 @@ pub fn decode_probed(
     let audit_width = probe.audit_widths.get(selection.stream)
         .filter(|_| selection.channel.is_none());
     let input = if audit_width.is_some() {
-        format!("[{stream}]asplit[fdop_src][fdop_layout];[fdop_layout]aselect='eq(n,0)',ashowinfo@fdop_layout,anullsink;[fdop_src]")
+        // Give the observer and analysis independent input pads on the same decoded
+        // source. A shared asplit can negotiate mono before the observer; forcing a
+        // converter instead can change fractional-seek resampling phase.
+        format!("[{stream}]aselect='eq(n,0)',ashowinfo@fdop_layout,anullsink;[{stream}]")
     } else {
         format!("[{stream}]")
     };
@@ -1904,10 +1907,16 @@ mod tests {
             );
         }
         assert!(pcm.iter().zip(&inverse).all(|(&a, &b)| a == -b));
-        for (start, duration) in [(0.5, 1.0), (2.5, 3.0), (3.5, 1.0), (5.5, 1.0)] {
-            let clip = decode_with_selection(&path, start, Some(duration), SR, left).unwrap();
+        for (start, duration) in [
+            (0.0, None),
+            (0.5, Some(1.0)),
+            (2.5, Some(3.0)),
+            (3.5, Some(1.0)),
+            (5.5, Some(1.0)),
+        ] {
+            let clip = decode_with_selection(&path, start, duration, SR, left).unwrap();
             let lo = (start * SR as f64) as usize;
-            let hi = ((start + duration) * SR as f64) as usize;
+            let hi = duration.map_or(pcm.len(), |d| ((start + d) * SR as f64) as usize);
             assert_eq!(
                 clip,
                 pcm[lo..hi],
@@ -1919,23 +1928,70 @@ mod tests {
             // must discover its real channels before individual channel trials.
             probe.audit_widths[selection.stream].set(0);
             assert!(probe.selected_info(left).is_err());
-            let mixed = decode_probed(&probe, start, Some(duration), SR, selection).unwrap();
+            let mixed = decode_probed(&probe, start, duration, SR, selection).unwrap();
             assert_eq!(mixed.len(), hi - lo);
             assert!(mixed.iter().all(|&sample| sample == 0.0));
             assert_eq!(probe.selected_info(selection).unwrap().channels, 2);
             assert_eq!(
-                decode_probed(&probe, start, Some(duration), SR, left).unwrap(),
+                decode_probed(&probe, start, duration, SR, left).unwrap(),
                 pcm[lo..hi],
                 "recovered channel seek {start} changed the selected interval"
             );
             assert!(
                 decode_probed(
-                    &probe, start, Some(duration), SR,
+                    &probe, start, duration, SR,
                     AudioSelection { channel: Some(2), ..selection },
                 )
                 .unwrap_err()
                 .contains("out of range")
             );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires ffmpeg 7.1+ and ffprobe"]
+    fn audited_layouts_preserve_fractional_resampling_and_compressed_priming() {
+        let dir = std::env::temp_dir().join(format!(
+            "fdop-audio-layout-resampling-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (rate, codec, extension) in [
+            (44100, "libmp3lame", "mp3"),
+            (48000, "aac", "m4a"),
+        ] {
+            let path = dir.join(format!("asymmetric-{rate}.{extension}"));
+            let made = Command::new("ffmpeg")
+                .args(["-nostdin", "-v", "error", "-f", "lavfi", "-i"])
+                .arg(format!(
+                    "aevalsrc=0.3*sin(2*PI*440*t)|0.1*cos(2*PI*650*t):s={rate}:d=6"
+                ))
+                .args(["-c:a", codec])
+                .arg(&path)
+                .output()
+                .expect("ffmpeg must be installed to run the media integration test");
+            assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+            let ordinary = AudioProbe::open_offline(&path).unwrap();
+            let (audited, _) = AudioProbe::for_offline_recovery(&path).unwrap();
+            let selection = AudioSelection::default();
+            for (start, duration) in [(0.0, None), (2.00025, Some(1.0))] {
+                let expected = decode_probed(&ordinary, start, duration, 4000, selection).unwrap();
+                assert!(expected.iter().any(|sample| sample.abs() > 0.01));
+                audited.audit_widths[0].set(0);
+                let actual = decode_probed(&audited, start, duration, 4000, selection).unwrap();
+                assert_eq!(audited.selected_info(selection).unwrap().channels, 2);
+                if duration.is_some() {
+                    assert_eq!(actual.len(), 4000);
+                }
+                assert_eq!(
+                    actual, expected,
+                    "{extension} {rate}->4000 at {start}: layout inspection changed PCM"
+                );
+            }
         }
     }
 

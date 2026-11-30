@@ -894,8 +894,10 @@ Decoding or measurement failures are recorded and the next source remains eligib
 an error is returned if no source can be assessed. Errors from a damaged or unsupported
 ancillary track during probing do not prevent trying another usable audio track. Unknown
 channel counts are resolved by each source's decode, including when analysis is limited
-to a selected interval. If a failed mix has already revealed additional channels, those
-channels remain available for individual recovery. Publication
+to a selected interval. Layout inspection observes the decoded source independently of
+the mono mix, preserving channels that mixing would hide and leaving decoded samples
+and fractional-seek timing unchanged. If a failed mix has already revealed additional
+channels, those channels remain available for individual recovery. Publication
 audits keep their existing strict discovery and decoding requirements.
 
 This option conflicts with explicit `--audio-stream`, `--audio-channel`, and

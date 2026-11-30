@@ -19,6 +19,31 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+### Observe original audio layouts without changing the decoded waveform
+
+Decoder checks of selected-window recovery exposed an existing layout-observation
+problem: FFmpeg could negotiate mono ahead of the shared split and report one channel
+for stereo input. Channel recovery and whole-file audits could then miss real source
+channels. Give layout inspection and audio analysis independent input pads on the same
+decoded source, retaining the existing normalization and clock-resampling path. Do not
+force a converter into that path: doing so changes fractional-seek resampling phase.
+
+Extend the real-media core regression to inspect unknown widths for whole-file and
+partial decodes. Add an asymmetric stereo MP3/AAC regression comparing audited and
+ordinary PCM exactly at full duration and a fractional offset, while requiring the
+actual two-channel layout.
+
+Direct FFmpeg command checks passed for all four delayed/gapped stereo windows, exact
+260,000-sample fractional windows in padded and delayed antiphase sources, empty-source
+and all-source EOF controls, and a 56,000-sample whole-file stereo decode. Asymmetric
+44.1 kHz MP3 and 48 kHz AAC decodes to 4 kHz matched the unchanged ordinary PCM exactly,
+including fractional clips; full decodes also matched an independent priming reference.
+Dynamic mono-to-stereo and sample-rate-change recordings retained exact PCM, gap/overlap
+timing and observed layouts. These executed checks exercise the production FFmpeg graph,
+not the Rust application or its test harness. Native Rust tests, workspace checks,
+selftest and reference/field replays remain unrun because the Rust toolchain and RCH
+are unavailable. Independent source review and diff checks completed.
+
 ### Recover audio tracks and channels inside a selected analysis interval
 
 Allow `locate --offset/--duration` with `--auto-channel` and `--auto-audio`. Pass the
