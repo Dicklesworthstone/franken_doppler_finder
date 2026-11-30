@@ -19,6 +19,34 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+### Recover corroborated steady-turn tangents at flight-track endpoints
+
+A missing endpoint speed or heading can leave the Hermite model with a one-sided
+position secant even when four fresh positions independently establish a steady turn.
+Expose the tangents already checked by the circular-motion validator and use one only
+after the existing acceleration recovery declines. The original acceleration body and
+chain-coverage results are unchanged.
+
+Require resolved turning in the first three positions, independent fourth-position
+support, and all existing timing, altitude, report and finite-difference gates. The
+actual transformed endpoint tangent must remain subsonic and consistent with the
+old secant and any available endpoint report. Accepted complete velocities, interior
+derivatives, local vertical motion and reported-velocity credit are preserved.
+
+The physical regression covers 48 combinations of missing speed/heading, equal or
+unequal sample spacing, turn direction, closest approach near either edge, local or
+Unix clocks, and climbing/descending motion. It checks analytic position and received
+Doppler, explicitly verifies that the old acceleration recovery declines, and preserves
+interior reports and vertical motion. Negative controls reject stale or insufficient
+support, long cadence, conflicting telemetry, straight motion and an independently
+inconsistent fourth position.
+
+Independent source review completed and existing regressions remain intact. Rust
+compilation, the added tests, formatting, Clippy, workspace tests, release selftest and
+reference/field replays have not run because the restored environment lacks the Rust
+toolchain and RCH. No native-test, performance or real-recording accuracy improvement
+is claimed.
+
 ### Observe original audio layouts without changing the decoded waveform
 
 Decoder checks of selected-window recovery exposed an existing layout-observation

@@ -322,6 +322,19 @@ fn resolved_turn_speed(
     bp: &BuildParams,
     allow_missing_speed: bool,
 ) -> Option<f64> {
+    resolved_turn_motion(pts, xy, enu, bp, allow_missing_speed).map(|(speed, _)| speed)
+}
+
+/// Maximum interval speed and the independently checked circular tangents, in the
+/// supplied horizontal ENU frame. The same fourth-position, report and derivative
+/// checks certify both chain coverage and a missing endpoint's interpolation.
+fn resolved_turn_motion(
+    pts: &[fdop_types::store::TrackPoint],
+    xy: &[[f64; 2]],
+    enu: &Enu,
+    bp: &BuildParams,
+    allow_missing_speed: bool,
+) -> Option<(f64, [[f64; 2]; 4])> {
     if pts.len() != 4
         || xy.len() != 4
         || pts.iter().any(|p| {
@@ -435,7 +448,7 @@ fn resolved_turn_speed(
     // A few widely separated points can describe a circle while supplying poor
     // finite-difference tangents. Retain the existing two-sided derivative check;
     // absent scalar speeds also require the one-sided endpoint derivatives.
-    // A circle fit cannot supply its own unobserved endpoint velocity.
+    // The circle fit alone cannot excuse an unsupported endpoint derivative.
     for k in 0..4 {
         if !allow_missing_speed && (k == 0 || k == 3) {
             continue;
@@ -459,7 +472,8 @@ fn resolved_turn_speed(
             return None;
         }
     }
-    Some(speeds.into_iter().fold(0.0, f64::max))
+    let tangents = direction.map(|d| [radius * rate.abs() * d[0], radius * rate.abs() * d[1]]);
+    Some((speeds.into_iter().fold(0.0, f64::max), tangents))
 }
 
 /// Four positions can corroborate a missing heading during resolved acceleration.
@@ -1123,10 +1137,27 @@ fn recover_velocity_component(
 }
 
 /// A missing endpoint heading/speed leaves a one-sided secant in the Hermite model.
-/// Recover its horizontal tangent only when four fresh positions independently support
+/// Keep the established acceleration recovery first. Only a declined recovery may
+/// use a separately corroborated steady turn; reported motion and vertical components
+/// retain their original treatment.
+fn recover_endpoint_horizontal(
+    pts: &[fdop_types::store::TrackPoint],
+    pos: &[V3],
+    k: usize,
+    fallback: V3,
+    bp: &BuildParams,
+) -> V3 {
+    let accelerated = recover_accelerating_endpoint_horizontal(pts, pos, k, fallback, bp);
+    if accelerated != fallback {
+        return accelerated;
+    }
+    recover_turning_endpoint_horizontal(pts, k, fallback, bp).unwrap_or(fallback)
+}
+
+/// Recover a horizontal tangent only when four fresh positions independently support
 /// resolved acceleration under the existing motion checks. Accepted reports, interior
 /// derivatives, unresolved motion and the separately supported vertical component stay intact.
-fn recover_endpoint_horizontal(
+fn recover_accelerating_endpoint_horizontal(
     pts: &[fdop_types::store::TrackPoint],
     pos: &[V3],
     k: usize,
@@ -1194,6 +1225,62 @@ fn recover_endpoint_horizontal(
         return fallback;
     }
     local.vec_to_ecef([new[0], new[1], old[2]])
+}
+
+/// A resolved turn can fail the constant-acceleration check while its one-sided
+/// endpoint chord still satisfies the existing motion resolution. Reuse the
+/// circle's independently checked tangent without counting it as reported velocity.
+fn recover_turning_endpoint_horizontal(
+    pts: &[fdop_types::store::TrackPoint],
+    k: usize,
+    fallback: V3,
+    bp: &BuildParams,
+) -> Option<V3> {
+    let n = pts.len();
+    if n < 4 || (k != 0 && k + 1 != n) || !(pts[k].gs_mps.is_nan() || pts[k].track_deg.is_nan()) {
+        return None;
+    }
+    let start = if k == 0 { 0 } else { n - 4 };
+    let support = &pts[start..start + 4];
+    let enu = Enu::new(support[0].lat, support[0].lon, 0.0);
+    let xy: Vec<_> = support
+        .iter()
+        .map(|p| {
+            let position = enu.from_ecef(geodetic_to_ecef(p.lat, p.lon, 0.0));
+            [position[0], position[1]]
+        })
+        .collect();
+    let (_, tangents) = resolved_turn_motion(support, &xy, &enu, bp, true)?;
+    // The first three positions must resolve a change in direction, independently
+    // of the fourth-position check. A later outlier or projection roundoff cannot
+    // turn a straight acceleration into evidence for a circular tangent.
+    if (tangents[2][0] - tangents[0][0]).hypot(tangents[2][1] - tangents[0][1])
+        <= bp.vel_consistency_mps
+    {
+        return None;
+    }
+    let tangent = tangents[k - start];
+    let local = Enu::new(pts[k].lat, pts[k].lon, 0.0);
+    let old = local.vec_from_ecef(fallback);
+    let new = local.vec_from_ecef(enu.vec_to_ecef([tangent[0], tangent[1], 0.0]));
+    let speed = new[0].hypot(new[1]);
+    // Check the actual transformed tangent too. Available endpoint components
+    // remain constraints even when the other horizontal component is missing.
+    if !speed.is_finite()
+        || speed <= 0.0
+        || speed > fdop_types::C_SOUND
+        || (new[0] - old[0]).hypot(new[1] - old[1]) > bp.vel_consistency_mps
+        || (pts[k].gs_mps.is_finite()
+            && (speed - pts[k].gs_mps as f64).abs() > bp.vel_consistency_mps)
+        || (pts[k].track_deg.is_finite() && {
+            let heading = (pts[k].track_deg as f64).to_radians();
+            (new[0] - speed * heading.sin()).hypot(new[1] - speed * heading.cos())
+                > bp.vel_consistency_mps
+        })
+    {
+        return None;
+    }
+    Some(local.vec_to_ecef([new[0], new[1], old[2]]))
 }
 
 /// Missing speed reports must not reinstate a slower envelope between models whose
@@ -3280,6 +3367,173 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn missing_endpoint_motion_recovers_turning_track_edges() {
+        let enu = Enu::new(40.876466, -73.524951, 0.0);
+        let observer = enu.to_ecef([0.0; 3]);
+        let bp = BuildParams::default();
+        let mut maximum_error = (0.0_f64, 0.0_f64);
+        for times in [[0.0, 10.0, 20.0, 30.0], [0.0, 9.0, 20.0, 30.0]] {
+            for direction in [-1.0, 1.0] {
+                for cpa in [5.0, 25.0] {
+                    let state = |t: f64| {
+                        let angle = direction * 0.045 * (t - cpa);
+                        (
+                            enu.to_ecef([
+                                2000.0 * angle.sin(),
+                                600.0 + 2000.0 * (1.0 - angle.cos()),
+                                800.0 + direction * 4.0 * t,
+                            ]),
+                            enu.vec_to_ecef([
+                                direction * 90.0 * angle.cos(),
+                                direction * 90.0 * angle.sin(),
+                                direction * 4.0,
+                            ]),
+                        )
+                    };
+                    for epoch in [1000.0, 1_788_895_000.0] {
+                        let mut complete = leg_from_states(&times, state);
+                        for p in &mut complete.points {
+                            p.t += epoch - 1000.0;
+                        }
+                        let reported = build(&complete, &bp);
+                        assert_eq!(reported.len(), 1);
+                        for missing in 1..=3 {
+                            let mut leg = complete.clone();
+                            for k in [0, 3] {
+                                if missing & 1 != 0 {
+                                    leg.points[k].gs_mps = f32::NAN;
+                                }
+                                if missing & 2 != 0 {
+                                    leg.points[k].track_deg = f32::NAN;
+                                }
+                            }
+                            let models = build(&leg, &bp);
+                            assert_eq!(models.len(), 1);
+                            let model = &models[0];
+                            assert_eq!(model.t.len(), times.len());
+                            assert_eq!(model.reported_vel_frac, 0.5);
+                            for k in [1, 2] {
+                                assert_eq!(model.vel[k], reported[0].vel[k]);
+                            }
+                            let fd = fd_velocity(&model.t, &model.pos);
+                            let mut legacy = model.clone();
+                            for k in [0, 3] {
+                                let fallback = recover_velocity_component(
+                                    &leg.points,
+                                    &model.pos,
+                                    k,
+                                    fd[k],
+                                    bp.vel_consistency_mps,
+                                );
+                                // This turn fails the pre-existing acceleration recovery.
+                                // The improvement must come from independent circular support.
+                                assert_eq!(
+                                    recover_accelerating_endpoint_horizontal(
+                                        &leg.points,
+                                        &model.pos,
+                                        k,
+                                        fallback,
+                                        &bp,
+                                    ),
+                                    fallback
+                                );
+                                legacy.vel[k] = fallback;
+                                let local = Enu::new(leg.points[k].lat, leg.points[k].lon, 0.0);
+                                let got = local.vec_from_ecef(model.vel[k]);
+                                let old = local.vec_from_ecef(fallback);
+                                assert!((got[2] - old[2]).abs() < 1e-9);
+                            }
+                            let actual = |t| state(t - (epoch - 1000.0));
+                            let recovered = analytic_flight_errors(model, observer, actual);
+                            let old = analytic_flight_errors(&legacy, observer, actual);
+                            assert!(recovered.0 < 1.0, "position {recovered:?}");
+                            assert!(recovered.1 < 0.1, "Doppler {recovered:?}");
+                            assert!(old.0 > 20.0, "legacy position {old:?}");
+                            assert!(old.1 > 2.0, "legacy Doppler {old:?}");
+                            maximum_error.0 = maximum_error.0.max(recovered.0);
+                            maximum_error.1 = maximum_error.1.max(recovered.1);
+                        }
+                    }
+                }
+            }
+        }
+        eprintln!("turn endpoint recovery [position m, frequency Hz]: {maximum_error:?}");
+    }
+
+    #[test]
+    fn turning_endpoint_recovery_requires_fresh_independent_motion_support() {
+        let enu = Enu::new(40.876466, -73.524951, 0.0);
+        let bp = BuildParams::default();
+        let state = |t: f64| {
+            let angle = 0.045 * (t - 5.0);
+            (
+                enu.to_ecef([
+                    2000.0 * angle.sin(),
+                    600.0 + 2000.0 * (1.0 - angle.cos()),
+                    800.0,
+                ]),
+                enu.vec_to_ecef([90.0 * angle.cos(), 90.0 * angle.sin(), 0.0]),
+            )
+        };
+        let complete = leg_from_states(&[0.0, 10.0, 20.0, 30.0], state);
+        let missing = |mut leg: FlightLeg| {
+            for p in &mut leg.points {
+                p.gs_mps = f32::NAN;
+                p.track_deg = f32::NAN;
+            }
+            leg
+        };
+        let base = missing(complete.clone());
+        let check = |leg: &FlightLeg| {
+            let t: Vec<_> = leg.points.iter().map(|p| p.t).collect();
+            let pos: Vec<_> = leg
+                .points
+                .iter()
+                .map(|p| geodetic_to_ecef(p.lat, p.lon, p.alt_m as f64))
+                .collect();
+            let fd = fd_velocity(&t, &pos);
+            for k in [0, t.len() - 1] {
+                assert!(
+                    recover_turning_endpoint_horizontal(&leg.points, k, fd[k], &bp).is_none()
+                );
+            }
+        };
+        check(&complete);
+        check(&missing(straight_leg(&enu, &[0.0, 10.0, 20.0, 30.0])));
+        check(&missing(leg_from_states(&[0.0, 10.0, 20.0], state)));
+        check(&missing(leg_from_states(&[0.0, 30.0, 60.0, 90.0], state)));
+        for k in 0..4 {
+            let mut stale = base.clone();
+            stale.points[k].flags |= pt_flags::STALE;
+            check(&stale);
+            for speed in [0.0, f32::INFINITY, 300.0] {
+                let mut contradictory = base.clone();
+                contradictory.points[k].gs_mps = speed;
+                check(&contradictory);
+            }
+            for heading in [
+                f32::INFINITY,
+                (complete.points[k].track_deg + 180.0).rem_euclid(360.0),
+            ] {
+                let mut contradictory = base.clone();
+                contradictory.points[k].track_deg = heading;
+                check(&contradictory);
+            }
+        }
+        let mut uncorroborated = base.clone();
+        let p = &mut uncorroborated.points[3];
+        let displaced = add(
+            geodetic_to_ecef(p.lat, p.lon, p.alt_m as f64),
+            enu.vec_to_ecef([0.0, 1500.0, 0.0]),
+        );
+        let (lat, lon, alt) = ecef_to_geodetic(displaced);
+        p.lat = lat;
+        p.lon = lon;
+        p.alt_m = alt as f32;
+        check(&uncorroborated);
     }
 
     #[test]

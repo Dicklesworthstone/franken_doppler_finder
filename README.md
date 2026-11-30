@@ -2818,7 +2818,7 @@ second weather wait; a larger footprint can require another archive download.
 
 ## Testing
 
-### Recover acceleration at the edges of a flight track
+### Recover acceleration and turns at the edges of a flight track
 
 When an endpoint lacks speed or heading telemetry, four fresh, mutually consistent
 positions can supply its horizontal tangent. This prevents a one-sided position
@@ -2827,11 +2827,22 @@ flight. The correction uses the existing motion limits, checks the recovered tan
 against available endpoint reports, and preserves accepted complete velocities,
 interior derivatives and supported vertical motion.
 
-`missing_endpoint_motion_recovers_accelerating_track_edges` compares positions and
-received frequencies with analytic accelerating sources across both edges, directions,
-sampling grids and clock epochs. The `endpoint_motion_recovery_*` controls retain the
-old fallback for unsupported motion and conflicting telemetry. These are synthetic
-interpolation checks; they do not establish real-recording accuracy or confidence.
+When that acceleration recovery declines, a separately supported steady turn can
+supply its circular tangent. The first three positions must resolve a direction change
+and independently predict the fourth. Existing timing, stale-report, vertical,
+subsonic and velocity-consistency limits still apply. The recovered endpoint remains
+within the existing velocity tolerance of the observed secant and any remaining speed
+or heading report. It retains its supported vertical velocity and gains no reported-
+velocity credit.
+
+`missing_endpoint_motion_recovers_accelerating_track_edges` and
+`missing_endpoint_motion_recovers_turning_track_edges` compare positions and received
+frequencies with analytic sources across both edges, directions, sampling grids and
+clock epochs. The turn regression includes climbing and descending flight and checks
+that accepted interior reports remain unchanged. Negative controls retain the old
+fallback for unsupported motion and conflicting telemetry. The new turn tests have
+not run natively; these synthetic interpolation checks do not establish real-recording
+accuracy or confidence.
 
 ### Preserve direct curve matching through digital silence
 
