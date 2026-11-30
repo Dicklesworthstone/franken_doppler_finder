@@ -277,6 +277,8 @@ retain their original results.
 
 ### The gates
 
+A trace comparison with documented unreadable ADS-B trace members can report at most low confidence. Those members could contain competing flights. The shifted-clock check skips incomplete control catalogues and tries replacement clocks. A curve match with unreadable catalogue members keeps its scores in `curvematch.json`, records `catalogue_parse_errors`, and cannot certify the location. Older catalogues with no recorded error count retain their existing behavior.
+
 | Gate | Passes when |
 |---|---|
 | core matches | At least two matches must qualify. Each needs chi ≤ 4 and its own best clock within 4 s. A calibrated trace must beat chance by ≥ 2 nats. With fewer than 20 chance samples or no calibration, the stricter chi ≤ 2 fit can qualify instead. Each match’s `core_basis` records which rule it met, including whether calibrated evidence came from the empirical sample or its fitted tail. Older reports retain an unspecified basis. |

@@ -999,6 +999,7 @@ struct AnswerAssessment {
     evidence: Option<ClockEvidence>,
     curve_support: Option<(bool, String)>,
     decoy_gate: Option<(bool, String)>,
+    archive_gate: Option<String>,
 }
 
 impl AnswerAssessment {
@@ -1025,6 +1026,7 @@ impl AnswerAssessment {
             evidence: None,
             curve_support: None,
             decoy_gate: None,
+            archive_gate: None,
         };
         let trace_at = res.candidates.first().map(|top| {
             if let Some(r) = &res.refine {
@@ -1107,6 +1109,15 @@ impl AnswerAssessment {
             _ => answer.trace_confidence,
         };
         answer
+    }
+
+    fn check_archive(&mut self, trace_errors: u64, curve_errors: u64) {
+        if (trace_errors > 0 || curve_errors > 0) && self.confidence != "none" {
+            self.confidence = "low";
+            self.archive_gate = Some(format!(
+                "unreadable ADS-B trace members (trace catalogue: {trace_errors}, curve catalogue: {curve_errors}); candidate flights or chance competitors may be missing"
+            ));
+        }
     }
 
     fn apply_decoys(&mut self, gate: (bool, String)) {
@@ -1201,6 +1212,21 @@ fn curve_catalog_span(
     curvematch::catalog_span(p, clock.0, clock.1, duration, limits)
 }
 
+/// Failed archive members can contain aircraft anywhere in the requested footprint.
+fn catalogue_parse_errors(stats: &serde_json::Value) -> u64 {
+    stats["day_stores"].as_array().into_iter().flatten()
+        .filter_map(|day| day["stats"]["parse_errors"].as_u64())
+        .fold(0, u64::saturating_add)
+}
+
+fn require_decoy_catalogue(parse_errors: u64) -> Result<(), String> {
+    if parse_errors == 0 {
+        Ok(())
+    } else {
+        Err(format!("shifted ADS-B catalogue has {parse_errors} unreadable trace members; its chance evidence is incomplete"))
+    }
+}
+
 struct CurveRun {
     result: curvematch::MatchResult,
     trace_check: Option<curvematch::MatchMode>,
@@ -1260,6 +1286,7 @@ fn run_curve_match(
                 .map(|n| format!("curve match ADS-B {n}")),
         );
     }
+    let parse_errors = catalogue_parse_errors(&store.meta.stats);
     let tracks = build_track_models(&store, a.include_jets);
     drop(store);
     let inp = curvematch::MatchInputs {
@@ -1275,8 +1302,9 @@ fn run_curve_match(
         atmo,
     };
     let lg = log.clone();
-    let (result, trace_check) =
+    let (mut result, trace_check) =
         curvematch::run_with_check(&inp, p, &move |s: &str| lg.say(s), trace_at);
+    result.catalogue_parse_errors = parse_errors;
     Ok(Some(CurveRun {
         result,
         trace_check,
@@ -2606,6 +2634,10 @@ fn locate_with_clock(
             );
         }
         let t = Instant::now();
+        let trace_errors = catalogue_parse_errors(&store.meta.stats);
+        if decoy {
+            require_decoy_catalogue(trace_errors)?;
+        }
         let tracks = build_track_models(&store, a.include_jets);
         let n_jets = store.legs.iter().filter(|l| !l.engine.tonal()).count();
         log.say(&format!(
@@ -2700,7 +2732,8 @@ fn locate_with_clock(
         let verdict = curve.as_ref().and_then(curvematch::verdict);
         let curve_judged = curve
             .as_ref()
-            .is_some_and(|r| curve_judges_window(curve_clock, archive.clock, r.decoys.len()));
+            .is_some_and(|r| r.catalogue_parse_errors == 0
+                && curve_judges_window(curve_clock, archive.clock, r.decoys.len()));
         let mut assessment = AnswerAssessment::new(
             &res,
             &sevs,
@@ -2709,6 +2742,10 @@ fn locate_with_clock(
             curve_judged,
             added,
         );
+        let curve_errors = curve.as_ref()
+            .filter(|r| curve_judges_window(curve_clock, archive.clock, r.decoys.len()))
+            .map_or(0, |r| r.catalogue_parse_errors);
+        assessment.check_archive(trace_errors, curve_errors);
         if let Some((false, why)) = &assessment.curve_support {
             let warning = format!("the curve match does not corroborate the trace answer: {why}");
             log.say(&warning);
@@ -2832,7 +2869,8 @@ fn locate_with_clock(
     // Its narrow clock test says nothing about a trace answer found only after widening.
     let curve_judged = curve
         .as_ref()
-        .is_some_and(|r| curve_judges_window(curve_clock, (s_lo, s_hi), r.decoys.len()));
+        .is_some_and(|r| r.catalogue_parse_errors == 0
+            && curve_judges_window(curve_clock, (s_lo, s_hi), r.decoys.len()));
     let curve_source = if a.start.is_some() {
         ClockSource::Start
     } else if curve_from_metadata {
@@ -3123,6 +3161,9 @@ fn locate_with_clock(
             .as_ref()
             .filter(|v| v.stands && curve_clock == archive.clock);
         let mut gates = gates;
+        if let Some(reason) = &assessment.archive_gate {
+            gates.push(("ADS-B archive completeness".into(), false, reason.clone()));
+        }
         if let Some(v) = standing.filter(|_| on_trace) {
             let apart = fdop_types::geo::haversine_m(lat, lon, v.lat, v.lon);
             gates.push((
@@ -4822,6 +4863,39 @@ mod tests {
             );
             assert!(!pass && why.contains("vs 2.00") && why.contains("+3 h 2.00"), "{why}");
             assert!(!judge_scalar_decoys(invalid, std::iter::once_with(|| panic!("no finite primary evidence"))).0);
+        }
+    }
+
+    #[test]
+    fn missing_archive_members_prevent_assertion_and_do_not_change_a_refusal() {
+        let stats = json!({"day_stores": [
+            {"stats": {"parse_errors": 2}}, {"stats": {"parse_errors": 3}}, {"stats": {}}
+        ]});
+        assert_eq!(catalogue_parse_errors(&stats), 5);
+        assert_eq!(catalogue_parse_errors(&json!({"day_stores": [{"stats": {}}]})), 0);
+        let attempts = [(1.0, 0), (2.0, 5), (3.0, 0), (4.0, 0)]
+            .map(|(shift, errors)| (shift * 3600.0, require_decoy_catalogue(errors).map(|()| None)));
+        let (passed, reason) = judge_scalar_decoys(15.0, attempts.clone().into_iter());
+        assert!(!passed && reason.contains("only 3 of 4") && reason.contains("unreadable trace members"));
+        let replacement = (18000.0, Ok(Some(14.0)));
+        let (passed, reason) = judge_scalar_decoys(15.0, attempts.into_iter().chain([replacement]));
+        assert!(!passed && reason.contains("vs 14.00"));
+        let empty = search::SearchResult {
+            funnel: Default::default(), nulls: vec![], candidates: vec![],
+            refine: None, margin: json!({}), warnings: vec![],
+        };
+        for (trace, curve) in [(5, 0), (0, 5), (5, 5)] {
+            let mut assessment = AnswerAssessment::new(&empty, &[], None, None, false, &Default::default());
+            assessment.check_archive(trace, curve);
+            assert_eq!(assessment.confidence, "none");
+            for prior in ["medium", "high"] {
+                assessment.confidence = prior;
+                assessment.check_archive(0, 0);
+                assert_eq!(assessment.confidence, prior);
+                assessment.check_archive(trace, curve);
+                assert_eq!(assessment.confidence, "low");
+                assert!(assessment.archive_gate.as_deref().unwrap().contains("unreadable ADS-B"));
+            }
         }
     }
 

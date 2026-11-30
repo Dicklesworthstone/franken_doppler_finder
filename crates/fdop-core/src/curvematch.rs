@@ -1004,6 +1004,8 @@ pub struct DecoyWindow {
 
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct MatchResult {
+    /// Recorded unreadable aircraft trace members across the real and control catalogue.
+    pub catalogue_parse_errors: u64,
     pub modes: Vec<MatchMode>,
     pub decoys: Vec<DecoyWindow>,
     /// Best evidence less the best decoy's.
@@ -2869,8 +2871,13 @@ pub fn verdict(r: &MatchResult) -> Option<CurveVerdict> {
             "; at least two independent flyovers are required"
         },
     );
+    let why = if r.catalogue_parse_errors > 0 {
+        format!("{why}; {} ADS-B trace members could not be read, so the decoy comparison cannot certify this result", r.catalogue_parse_errors)
+    } else {
+        why
+    };
     Some(CurveVerdict {
-        stands: enough && enough_passes && clears && tight,
+        stands: enough && enough_passes && clears && tight && r.catalogue_parse_errors == 0,
         lat: top.lat,
         lon: top.lon,
         clock_unix: top.clock_unix,
@@ -3426,6 +3433,7 @@ pub fn run_with_check(
     });
     let mode_margin = modes.get(1).map(|m| modes[0].evidence - m.evidence);
     let result = MatchResult {
+        catalogue_parse_errors: 0,
         modes,
         decoys,
         decoy_margin,
@@ -7141,6 +7149,7 @@ mod tests {
             modes.push(mode(40.0 + km / 111.2, 30.0 - nats));
         }
         MatchResult {
+            catalogue_parse_errors: 0,
             modes,
             decoys: vec![
                 DecoyWindow {
@@ -7168,6 +7177,17 @@ mod tests {
 
     /// An along-track alias counts toward the radius exactly as another mode does, and one that
     /// scores better than the best place counts too.
+    #[test]
+    fn partial_curve_catalogue_preserves_diagnostics_without_certifying_a_clock() {
+        let mut result = fake_result(5.0, MIN_DECOYS, None);
+        assert!(verdict(&result).unwrap().stands);
+        result.catalogue_parse_errors = 1;
+        let incomplete = verdict(&result).unwrap();
+        assert!(!incomplete.stands);
+        assert_eq!(incomplete.margin, 5.0);
+        assert!(incomplete.why.contains("decoy comparison cannot certify"));
+    }
+
     #[test]
     fn a_tied_alias_widens_the_radius_like_a_mode() {
         let m = ASSERT_MARGIN_NATS;

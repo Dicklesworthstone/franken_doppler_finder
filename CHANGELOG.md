@@ -19,6 +19,10 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+### Exclude known-incomplete aircraft catalogues from confidence checks
+
+A missing competitor can make the leading candidate look stronger, especially when a shifted-clock control appears empty. The trace assessment now limits a candidate to low confidence when its catalogue records lost trace members and skips incomplete shifted-clock controls. The independent curve comparison retains its diagnostic scores and records the number of unreadable members.
+
 ### Prefer complete cached flight coverage
 
 A narrow day cache with lost aircraft traces could hide a fully parsed catalogue covering the same request. Fetch and locate now check wider caches and compatible regional unions before falling back to the partial data.
