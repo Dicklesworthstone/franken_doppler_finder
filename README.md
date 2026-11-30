@@ -1239,9 +1239,10 @@ its first sample at the beginning of the export. A short track is padded with si
 a long one ends with the video. FFprobe verifies the completed file has one non-cover video
 track, the requested number of audio tracks (zero or one), zero chapters, no other streams
 and no recognized location tags. An occupied output path is an error.
+If FFmpeg reports a decoding error or says it skipped an unreadable HLS segment while producing the export, `mute` withholds the destination. This covers the input recording and any replacement soundtrack read during the export, including cases where FFmpeg exits successfully.
 The destination directory must already exist. MP4 output requires a video stream that
 FFmpeg can copy into the container. M4A output requires an audio track and one of
-`--keep-audio`, `--silence-range` or `--silence-detected`.
+`--keep-audio`, `--keep-range`, `--silence-range` or `--silence-detected`.
 
 Camera video can carry captions or private user data inside the encoded picture stream
 even after its other tracks and container tags have been removed. For H.264 or HEVC

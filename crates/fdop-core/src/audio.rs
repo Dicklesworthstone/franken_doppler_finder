@@ -420,7 +420,7 @@ fn probe_document(
         ));
     }
     if require_clean_probe {
-        let (errors, _) = read_audit_log(out.stderr.as_slice())
+        let errors = read_publication_errors(out.stderr.as_slice())
             .map_err(|e| format!("ffprobe diagnostics: {e}"))?;
         if !errors.is_empty() {
             return Err(format!("incomplete ffprobe inspection of {}: {errors}", path.display()));
@@ -688,6 +688,12 @@ fn incomplete_decode_line(mut line: &str) -> bool {
         }
     }
     false
+}
+
+/// Drain FFmpeg's `repeat+level+warning` diagnostics. Return bounded evidence of
+/// errors or skipped media, even when FFmpeg reports successful completion.
+pub fn read_publication_errors(input: impl Read) -> io::Result<String> {
+    read_audit_log(input).map(|(errors, _)| errors)
 }
 
 // Drain every record, retaining only the widest decoded frame layout and bounded errors.

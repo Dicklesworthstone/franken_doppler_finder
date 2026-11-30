@@ -301,6 +301,7 @@ pub(crate) fn export(
     // final range can designate the actual end of the retained stream.
     let through_end = keep || silence_ranges.last().is_some_and(|r| r.through_end);
     let mut cmd = Command::new("ffmpeg");
+    cmd.env("AV_LOG_FORCE_NOCOLOR", "1");
     if retain_original_audio {
         let probe = audio::AudioProbe::open_offline(&media)?;
         let stream = audio_stream.unwrap_or(0);
@@ -330,7 +331,7 @@ pub(crate) fn export(
     cmd.args([
         "-nostdin",
         "-v",
-        "error",
+        "repeat+level+warning",
         "-xerror",
         "-abort_on",
         "empty_output_stream",
@@ -385,7 +386,7 @@ pub(crate) fn export(
     } else {
         cmd.arg("-an");
     }
-    let result = cmd
+    let mut child = cmd
         .args([
             "-sn",
             "-dn",
@@ -404,14 +405,21 @@ pub(crate) fn export(
             "-y",
         ])
         .arg(staged.path())
-        .output()
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|e| format!("ffmpeg not runnable ({e}); install ffmpeg"))?;
-    if !result.status.success() || !result.stderr.is_empty() {
-        return Err(format!(
-            "media export failed ({}): {}",
-            result.status,
-            String::from_utf8_lossy(&result.stderr).trim()
-        ));
+    // The staged file can be perfectly decodable even if the demuxer skipped
+    // part of an input. Drain the producer's diagnostics before accepting it.
+    let stderr = child.stderr.take().expect("piped FFmpeg export diagnostics");
+    let errors = audio::read_publication_errors(stderr);
+    if errors.is_err() {
+        let _ = child.kill();
+    }
+    let status = child.wait().map_err(|e| format!("waiting for media export: {e}"))?;
+    let errors = errors.map_err(|e| format!("reading media export diagnostics: {e}"))?;
+    if !status.success() || !errors.is_empty() {
+        return Err(format!("media export failed ({status}): {errors}"));
     }
     if let Some(codec) = video_codec {
         codec.scrub_configuration(staged.as_file())?;
@@ -646,6 +654,29 @@ mod tests {
         let mut cmd = Command::new("ffmpeg");
         cmd.args(["-nostdin", "-v", "error"]);
         cmd
+    }
+
+    #[test]
+    #[ignore = "requires ffmpeg and ffprobe"]
+    fn skipped_input_segment_prevents_publication_of_an_otherwise_valid_export() {
+        let dir = tempfile::tempdir().unwrap();
+        let playlist = dir.path().join("recording.m3u8");
+        let generated = ffmpeg().current_dir(dir.path()).args([
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=16000:duration=7",
+            "-c:a", "aac", "-f", "hls", "-hls_time", "2", "-hls_list_size", "0",
+            "-hls_segment_filename", "part-%02d.ts", "recording.m3u8",
+        ]).output().unwrap();
+        assert!(generated.status.success(), "{}", String::from_utf8_lossy(&generated.stderr));
+
+        let keep_track = || ExportChecks { keep_audio: true, ..Default::default() };
+        let complete = dir.path().join("complete.m4a");
+        export(&playlist, &complete, None, &[], None, None, keep_track()).unwrap();
+        // Leave the first and last segment playable. The HLS demuxer may skip
+        // the missing middle segment and still report a successful remux.
+        std::fs::rename(dir.path().join("part-01.ts"), dir.path().join("held.ts")).unwrap();
+        let incomplete = dir.path().join("incomplete.m4a");
+        assert!(export(&playlist, &incomplete, None, &[], None, None, keep_track()).is_err());
+        assert!(!incomplete.exists());
     }
 
     fn decoded_video_hash(path: &Path) -> Vec<u8> {

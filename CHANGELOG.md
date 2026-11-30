@@ -19,6 +19,8 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+- `fdop mute` now checks the FFmpeg process that reads the source and produces the staged export for explicitly skipped HLS segments as well as decoder errors. A structurally valid MP4 or M4A produced from a damaged input is withheld when FFmpeg reports the loss.
+
 - `locate` now caps confidence at low if archive publication or offline availability removes otherwise permitted recording starts. Results identify the requested and searched clocks and distinguish missing start times from shortened catalogue padding.
 
 - `fdop mute --keep-range START..END` can retain multiple reviewed excerpts on the recording clock. The exporter verifies silence across every retained channel outside those intervals through EOF before publishing the MP4 or M4A.
