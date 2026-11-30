@@ -242,6 +242,8 @@ impl ReportInput {
     fn candidate_headings(&self) -> (&'static str, &'static str) {
         if self.adopted_curve() {
             ("Matches at the leading trace candidate", "Ranked trace candidates")
+        } else if self.answer.confidence == "low" {
+            ("Matches at the unconfirmed trace candidate", "Ranked trace candidates")
         } else {
             ("Winning matches", "Ranked candidates")
         }
@@ -421,6 +423,28 @@ pub fn candidates_frame(inp: &ReportInput) -> Result<DataFrame, GeoError> {
     let n = |g: &dyn Fn(&CandidateRow, &MatchRow) -> Scalar| {
         rows.iter().map(|(c, m)| g(c, m)).collect::<Vec<_>>()
     };
+    // Rows always describe the trace search, including when the reported location
+    // comes from an independent curve match and none of these rows supports it.
+    let answer_source = if inp.answer.confidence == "none" {
+        "none"
+    } else if inp.adopted_curve() {
+        "curve_match"
+    } else {
+        match inp.extra.get("curve_match") {
+            Some(serde_json::Value::Null) => "trace_search",
+            Some(curve)
+                if matches!(
+                    curve["call"].as_str(),
+                    Some("Silent" | "Agrees" | "Confirms" | "Conflicts" | "Unsupported")
+                ) => "trace_search",
+            _ => "unspecified",
+        }
+    };
+    let trace_comparison = match inp.funnel["truncated"].as_array() {
+        Some(cuts) if cuts.is_empty() => "no_recorded_cut",
+        Some(_) => "truncated",
+        None => "unspecified",
+    };
     frame(vec![
         ("rank", n(&|c, _| Scalar::Int64(c.rank as i64))),
         ("lat", n(&|c, _| num(c.lat))),
@@ -453,10 +477,13 @@ pub fn candidates_frame(inp: &ReportInput) -> Result<DataFrame, GeoError> {
         ("f0", n(&|_, m| num(m.f0))),
         ("f0_after", n(&|_, m| numo(m.f0_after))),
         ("core_basis", n(&|_, m| txt(m.core_basis.label()))),
+        ("answer_source", n(&|_, _| txt(answer_source))),
+        ("answer_confidence", n(&|_, _| txt(&inp.answer.confidence))),
+        ("trace_comparison", n(&|_, _| txt(trace_comparison))),
     ])
 }
 
-const CANDIDATES_CSV_HEADER: &str = "rank,lat,lon,km_from_top,evidence_nats,n_explained,unheard,recording_start_utc,event,role,flight,reg,type,chi,nats,d_m,speed_mps,alt_m,dt_free_s,cpa_heard_utc,c_path,wind_along,f0,f0_after,core_basis\n";
+const CANDIDATES_CSV_HEADER: &str = "rank,lat,lon,km_from_top,evidence_nats,n_explained,unheard,recording_start_utc,event,role,flight,reg,type,chi,nats,d_m,speed_mps,alt_m,dt_free_s,cpa_heard_utc,c_path,wind_along,f0,f0_after,core_basis,answer_source,answer_confidence,trace_comparison\n";
 
 pub fn events_display_frame(inp: &ReportInput) -> Result<DataFrame, GeoError> {
     let e = &inp.events;
@@ -1485,6 +1512,44 @@ pub(crate) mod tests {
         }
         assert!(!html.contains("load-map"));
         assert!(!markdown.contains("mlat="));
+    }
+
+    #[test]
+    fn candidate_csv_keeps_the_reported_answer_and_trace_comparison_distinct() {
+        let dir = std::env::temp_dir().join(format!("fdop-geo-csv-evidence-{}", std::process::id()));
+        let path = dir.join("candidates.csv");
+        let mut input = sample();
+        let cases = [
+            ("high", "Silent", serde_json::json!([]), "trace_search,high,no_recorded_cut"),
+            ("high", "Agrees", serde_json::json!([]), "trace_search,high,no_recorded_cut"),
+            ("low", "Adopts", serde_json::json!(["fine budget"]), "curve_match,low,truncated"),
+            ("low", "Conflicts", serde_json::json!([]), "trace_search,low,no_recorded_cut"),
+            ("medium", "Confirms", serde_json::Value::Null, "trace_search,medium,unspecified"),
+        ];
+        for (grade, call, cuts, expected) in cases {
+            input.answer.confidence = grade.into();
+            input.extra = serde_json::json!({"curve_match": {"call": call}});
+            input.funnel = serde_json::json!({"truncated": cuts});
+            write_candidates_csv(&input, &path).unwrap();
+            let csv = std::fs::read_to_string(&path).unwrap();
+            let mut lines = csv.lines();
+            assert_eq!(lines.next(), Some(CANDIDATES_CSV_HEADER.trim_end()));
+            let rows: Vec<_> = lines.collect();
+            assert_eq!(rows.len(), 3);
+            assert!(rows.iter().all(|row| row.ends_with(expected)), "{csv}");
+        }
+        input.answer.confidence = "low".into();
+        input.extra = serde_json::Value::Null;
+        input.funnel = serde_json::Value::Null;
+        write_candidates_csv(&input, &path).unwrap();
+        let legacy = std::fs::read_to_string(&path).unwrap();
+        assert!(legacy.lines().skip(1).all(|row| row.ends_with("unspecified,low,unspecified")));
+        let markdown = render_markdown(&input);
+        let html = std::fs::read_to_string(render_html(&input, &dir).unwrap()).unwrap();
+        for report in [markdown, html] {
+            assert!(report.contains("Matches at the unconfirmed trace candidate"));
+            assert!(!report.contains("Winning matches"));
+        }
     }
 
     #[test]

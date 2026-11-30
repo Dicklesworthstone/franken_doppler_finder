@@ -1394,7 +1394,7 @@ returns an error and the directory contains partial outputs.
 | `report.md` | The same report in Markdown: answer, gates, ranked candidates, events, funnel, margin, timings, warnings, data attribution |
 | `map.png`, `map.svg` | Static 1024² map on USGS Topo tiles with the radius ring and runner-up markers |
 | `result.json` | Everything: answer and gates, place, top 25 candidates, events, chance-match calibration, atmosphere, funnel, margin, warnings, heat map, figures, timings |
-| `candidates.csv` | The top 25 candidates, one row per (candidate, matched event) |
+| `candidates.csv` | Up to 25 trace candidates, one row per matched event. The final three columns give the source of the reported answer, its confidence, and whether a recorded budget limit cut the trace comparison short. Older results can have unspecified provenance. |
 | `survey.png` | Log-frequency spectrogram of the analyzed audio, with detections and traces marked |
 | `analysis_window.json` | Present for partial analyses: original-media offset, requested and decoded duration, and time-origin conventions |
 | `e<N>.png`, `e<N>_trace.csv` | Per-event spectrogram with the fitted curve, and the traced points |

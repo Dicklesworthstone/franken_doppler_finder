@@ -19,6 +19,11 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+### Distinguish the reported answer from ranked trace candidates
+
+Candidate CSV rows now carry `answer_source`, `answer_confidence` and `trace_comparison`. A reader can identify a curve-only answer whose discarded trace candidate still ranks first in the CSV. HTML and Markdown label matches at a low-confidence trace candidate as unconfirmed.
+
+
 ### Continue observed steep aircraft ridges through spectral broadening
 
 A free trace with enough observations for its existing local slope fit can now
