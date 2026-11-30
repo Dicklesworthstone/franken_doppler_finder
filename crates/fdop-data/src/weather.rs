@@ -493,7 +493,7 @@ fn om_grid(
     Ok(source)
 }
 
-/// Spatially supported hourly slices, used only when no whole cell covers the window.
+/// Spatially supported hourly slices retain useful profiles from incomplete cells.
 /// Interpolate slowness and wind after spatial interpolation, never extend a cell's
 /// last valid sounding through its missing hours. The default unknown bounds keep
 /// search pruning conservative for this provider.
@@ -539,6 +539,7 @@ fn pressure_grid_by_hour(
     t_start: f64,
     t_end: f64,
     missing: &[String],
+    complete_cells: usize,
 ) -> Option<WeatherSource> {
     if !t_start.is_finite() || !t_end.is_finite() || t_start > t_end {
         return None;
@@ -571,6 +572,7 @@ fn pressure_grid_by_hour(
         return None;
     }
     let expected = needed.len() * locs.len();
+    let complete_profiles = needed.len() * complete_cells;
     let mut retained = 0;
     let mut recoveries = [0; 3];
     let mut slices = Vec::with_capacity(needed.len());
@@ -594,9 +596,22 @@ fn pressure_grid_by_hour(
             ScatteredAtmosphere::new(stations, String::new()).ok()?,
         ));
     }
+    // If incomplete cells added no observations, keep the original complete-column
+    // interpolation, bounds and time support rather than changing providers.
+    if complete_cells > 0 && retained <= complete_profiles {
+        return None;
+    }
     let source = "Open-Meteo historical forecast (pressure levels), partial hourly grid";
+    let coverage = if complete_cells == 0 {
+        "no complete spatial cell covers the requested window".to_string()
+    } else {
+        format!(
+            "only {complete_cells} of {} grid cells cover the requested window; retaining additional observed hours from incomplete cells",
+            locs.len()
+        )
+    };
     let mut warnings = vec![format!(
-        "{source}: no complete spatial cell covers the requested window; using {retained} of {expected} observed cell-hours with inverse-distance interpolation at each hour and slowness/wind interpolation between adjacent supported hours ({})",
+        "{source}: {coverage}; using {retained} of {expected} observed cell-hours with inverse-distance interpolation at each hour and slowness/wind interpolation between adjacent supported hours ({})",
         missing.join("; ")
     )];
     warnings.extend(wind_recovery_warnings(source, recoveries));
@@ -606,7 +621,7 @@ fn pressure_grid_by_hour(
             source: source.into(),
         }),
         warnings,
-        partial_cells: Some(0),
+        partial_cells: Some(complete_cells),
     })
 }
 
@@ -683,12 +698,24 @@ fn parse_om_grid(
             Err(e) => missing.push(format!("cell {}: {e}", index + 1)),
         }
     }
+    // A complete far-away cell must not hide valid local weather merely because
+    // that local cell is missing a different hour. Incompatible hourly phases or
+    // no additional profiles retain the existing complete-column fallback below.
+    if levels
+        && !missing.is_empty()
+        && let Some(source) = pressure_grid_by_hour(
+            &locs,
+            lats,
+            lons,
+            t_start,
+            t_end,
+            &missing,
+            per_loc.len(),
+        )
+    {
+        return Ok(source);
+    }
     if per_loc.is_empty() {
-        if levels
-            && let Some(source) = pressure_grid_by_hour(&locs, lats, lons, t_start, t_end, &missing)
-        {
-            return Ok(source);
-        }
         return Err(DataError::new(format!(
             "open-meteo: no usable grid cells ({})",
             missing.join("; ")
@@ -1768,6 +1795,18 @@ mod tests {
                     );
                 }
             }
+            let cell = |index: usize| {
+                GriddedAtmosphere::new(
+                    vec![0.0],
+                    vec![index as f64],
+                    day + 4.0 * 3600.0,
+                    3600.0,
+                    &columns[index],
+                    "cell".into(),
+                )
+                .unwrap()
+            };
+            let (a, middle, b) = (cell(0), cell(1), cell(2));
             let mut partial = complete.clone();
             partial[1]["hourly"]["temperature_2m"][5] = serde_json::Value::Null;
             let recovered = parse(partial.clone()).unwrap();
@@ -1775,9 +1814,14 @@ mod tests {
             assert_eq!(recovered.warnings.len(), 1);
             assert!(recovered.warnings[0].contains("2 of 3 grid cells"));
             assert!(recovered.warnings[0].contains("cell 2"));
-            assert!(recovered.describe().contains("partial grid: 2 of 3 cells"));
-            // A valid hourly axis can still lack either requested interpolation
-            // endpoint. It must drop only that cell, just like a missing profile.
+            if levels {
+                assert!(recovered.describe().contains("partial hourly grid"));
+                assert!(recovered.warnings[0].contains("8 of 9 observed cell-hours"));
+            } else {
+                assert!(recovered.describe().contains("partial grid: 2 of 3 cells"));
+            }
+            // A cell missing either endpoint can still contribute its observed
+            // pressure hours. Surface-only weather retains the complete cells.
             for rows in [0..6, 5..24, 12..24] {
                 let mut cropped = complete.clone();
                 for values in cropped[1]["hourly"].as_object_mut().unwrap().values_mut() {
@@ -1788,11 +1832,43 @@ mod tests {
                 assert!(usable.warnings[0].contains("cell 2"));
                 assert!(usable.warnings[0].contains("do not cover the requested window"));
                 for lon in [0.0, 0.5, 1.0, 2.0] {
-                    for t in [t0, day + 5.0 * 3600.0, t1] {
-                        assert_eq!(
-                            usable.medium(0.0, lon, t, 30.0, 5000.0),
-                            recovered.medium(0.0, lon, t, 30.0, 5000.0)
-                        );
+                    if levels {
+                        for hour in 4..=6 {
+                            let t = day + hour as f64 * 3600.0;
+                            let mut weight = 0.0;
+                            let mut slowness = 0.0;
+                            let mut wind_e = 0.0;
+                            let mut wind_n = 0.0;
+                            for (index, cell) in [&a, &middle, &b].into_iter().enumerate() {
+                                if index == 1 && !rows.contains(&hour) {
+                                    continue;
+                                }
+                                let w = fdop_types::geo::haversine_m(
+                                    0.0,
+                                    lon,
+                                    0.0,
+                                    index as f64,
+                                )
+                                .max(5000.0)
+                                .powi(-2);
+                                let m = cell.medium(0.0, lon, t, 30.0, 5000.0);
+                                weight += w;
+                                slowness += w / m.c;
+                                wind_e += w * m.wind_e;
+                                wind_n += w * m.wind_n;
+                            }
+                            let got = usable.medium(0.0, lon, t, 30.0, 5000.0);
+                            assert!((got.c - weight / slowness).abs() < 1e-10);
+                            assert!((got.wind_e - wind_e / weight).abs() < 1e-10);
+                            assert!((got.wind_n - wind_n / weight).abs() < 1e-10);
+                        }
+                    } else {
+                        for t in [t0, day + 5.0 * 3600.0, t1] {
+                            assert_eq!(
+                                usable.medium(0.0, lon, t, 30.0, 5000.0),
+                                recovered.medium(0.0, lon, t, 30.0, 5000.0)
+                            );
+                        }
                     }
                 }
             }
@@ -1815,22 +1891,16 @@ mod tests {
                     );
                 }
             }
-            let cell = |index: usize| {
-                GriddedAtmosphere::new(
-                    vec![0.0],
-                    vec![index as f64],
-                    day + 4.0 * 3600.0,
-                    3600.0,
-                    &columns[index],
-                    "cell".into(),
-                )
-                .unwrap()
-            };
-            let (a, b) = (cell(0), cell(2));
             // At the equator these distances are 1:3 or 1:1. Check the existing
             // inverse-square spatial weights and harmonic sound speed independently.
+            // Pressure recovery omits the middle cell only at its missing hour.
+            let times = if levels {
+                vec![day + 5.0 * 3600.0]
+            } else {
+                vec![t0, day + 5.5 * 3600.0, t1]
+            };
             for (lon, wa) in [(0.5, 0.9), (1.0, 0.5)] {
-                for t in [t0, day + 5.5 * 3600.0, t1] {
+                for &t in &times {
                     let (a, b) = (
                         a.medium(0.0, lon, t, 30.0, 5000.0),
                         b.medium(0.0, lon, t, 30.0, 5000.0),
@@ -1841,8 +1911,8 @@ mod tests {
                     assert!((got.wind_n - (wa * a.wind_n + (1.0 - wa) * b.wind_n)).abs() < 1e-10);
                 }
             }
-            // A complete column retains priority. Without one, complementary
-            // pressure-level cell-hours can still cover the whole interval.
+            // Cache quality counts complete columns even when recovery uses
+            // additional pressure hours. Complementary hours can also stand alone.
             partial[2]["hourly"]["temperature_2m"][6] = serde_json::Value::Null;
             assert_eq!(parse(partial.clone()).unwrap().partial_cells, Some(1));
             partial[0]["hourly"]["temperature_2m"][4] = serde_json::Value::Null;
@@ -1877,6 +1947,109 @@ mod tests {
                 );
                 let provisional = rx.try_iter().find(|w| !w.winds_aloft).unwrap();
                 assert!(provisional.warnings.contains(&warning));
+            }
+        }
+    }
+
+    fn constant_pressure_cell(day: i64, temperature: f64, wind: f64) -> serde_json::Value {
+        let mut cell = open_meteo_fixture(day, 3);
+        cell["hourly"]["relative_humidity_2m"] = serde_json::json!(vec![30.0; 3]);
+        cell["hourly"]["temperature_2m"] = serde_json::json!(vec![temperature; 3]);
+        for p in LEVELS_HPA {
+            cell["hourly"][format!("temperature_{p}hPa")] =
+                serde_json::json!(vec![temperature; 3]);
+        }
+        for suffix in std::iter::once("10m".to_string())
+            .chain(LEVELS_HPA.into_iter().map(|p| format!("{p}hPa")))
+        {
+            cell["hourly"][format!("wind_speed_{suffix}")] = serde_json::json!(vec![wind; 3]);
+            cell["hourly"][format!("wind_direction_{suffix}")] =
+                serde_json::json!(vec![270.0; 3]);
+        }
+        cell
+    }
+
+    #[test]
+    fn partial_pressure_grid_retains_observed_hours_beside_complete_cells() {
+        let day = fdop_types::time::unix_from_utc(2026, 9, 8, 0, 0, 0.0);
+        let mut near = constant_pressure_cell(day as i64, 30.0, 20.0);
+        near["hourly"]["temperature_2m"][1] = serde_json::Value::Null;
+        let far = constant_pressure_cell(day as i64, 10.0, 5.0);
+        let parse = |cells, lons: &[f64]| {
+            parse_om_grid(cells, &[0.0], lons, day + 900.0, day + 6300.0, true).unwrap()
+        };
+        let source = parse(serde_json::json!([near, far]), &[0.0, 1.0]);
+        let reordered = parse(serde_json::json!([far, near]), &[1.0, 0.0]);
+        assert_eq!(source.partial_cells, Some(1));
+        assert_eq!(source.warnings.len(), 1);
+        assert!(source.warnings[0].contains("1 of 2 grid cells"));
+        assert!(source.warnings[0].contains("5 of 6 observed cell-hours"));
+        assert!(source.describe().contains("partial hourly grid"));
+        assert!(source.atmo.medium_bounds().is_none());
+        // At 0.25 degrees the two equatorial distances are 1:3, above the
+        // provider's 5 km floor. The independent inverse-square weights are 9:1.
+        // A missing middle hour must use the far cell's observation, without
+        // extrapolating the nearby wind or erasing its two good hours.
+        let c_near = fdop_types::atmo::sound_speed(30.0, 0.3);
+        let c_far = fdop_types::atmo::sound_speed(10.0, 0.3);
+        for hour in [0.0_f64, 0.25, 0.5, 1.0, 1.5, 1.75, 2.0] {
+            let near_weight = 0.9 * (hour - 1.0).abs();
+            let c = 1.0 / (near_weight / c_near + (1.0 - near_weight) / c_far);
+            let wind = 20.0 * near_weight + 5.0 * (1.0 - near_weight);
+            for (za, zb) in [(30.0, 30.0), (30.0, 5000.0), (5000.0, 30.0)] {
+                let t = day + hour * 3600.0;
+                for observed in [&source, &reordered] {
+                    let got = observed.medium(0.0, 0.25, t, za, zb);
+                    assert!((got.c - c).abs() < 1e-10, "hour={hour}: {got:?}");
+                    assert!((got.wind_e - wind).abs() < 1e-10, "hour={hour}: {got:?}");
+                    assert!(got.wind_n.abs() < 1e-10, "hour={hour}: {got:?}");
+                }
+            }
+        }
+        let weather = fetch_with_fallbacks(
+            Ok(source),
+            || panic!("observed pressure weather must retain source priority"),
+            || panic!("observed pressure weather must retain source priority"),
+            |_| panic!("pressure weather is the final source"),
+        );
+        assert!(weather.winds_aloft);
+        assert!(
+            (weather.atmo.medium(0.0, 0.25, day, 30.0, 5000.0).wind_e - 18.5).abs()
+                < 1e-10
+        );
+    }
+
+    #[test]
+    fn partial_pressure_recovery_keeps_complete_columns_when_hours_cannot_combine() {
+        let day = fdop_types::time::unix_from_utc(2026, 9, 8, 0, 0, 0.0);
+        for foreign_phase in [false, true] {
+            let phase = if foreign_phase { 1800 } else { 0 };
+            let mut near = constant_pressure_cell(day as i64 + phase, 30.0, 20.0);
+            near["hourly"]["temperature_2m"] = if foreign_phase {
+                serde_json::json!([30.0, null, 30.0])
+            } else {
+                serde_json::json!([null, null, null])
+            };
+            let far = constant_pressure_cell(day as i64, 10.0, 5.0);
+            for (t0, t1) in [(day + 900.0, day + 6300.0), (day + 2700.0, day + 2700.0)] {
+                let source = parse_om_grid(
+                    serde_json::json!([near, far]),
+                    &[0.0],
+                    &[0.0, 1.0],
+                    t0,
+                    t1,
+                    true,
+                )
+                .unwrap();
+                assert_eq!(source.partial_cells, Some(1));
+                assert!(source.describe().contains("partial grid: 1 of 2 cells"));
+                assert_eq!(source.warnings.len(), 1);
+                for t in [t0, 0.5 * (t0 + t1), t1] {
+                    let got = source.medium(0.0, 0.25, t, 30.0, 5000.0);
+                    assert!((got.c - fdop_types::atmo::sound_speed(10.0, 0.3)).abs() < 1e-10);
+                    assert!((got.wind_e - 5.0).abs() < 1e-10);
+                    assert!(got.wind_n.abs() < 1e-10);
+                }
             }
         }
     }
@@ -3207,7 +3380,8 @@ mod tests {
         assert_eq!(source.partial_cells, Some(2));
         assert_eq!(source.warnings.len(), 2);
         assert!(source.warnings[0].contains("2 of 3 grid cells"));
-        assert!(source.warnings[1].contains("3 retained cell-hours"));
+        assert!(source.warnings[0].contains("8 of 9 observed cell-hours"));
+        assert!(source.warnings[1].contains("5 retained cell-hours"));
         let weather = fetch_with_fallbacks(
             Ok(source),
             || panic!("valid pressure profiles must retain source priority"),
@@ -3415,12 +3589,13 @@ mod tests {
         .unwrap();
         assert_eq!(source.partial_cells, Some(1));
         assert!(source.warnings[0].contains("1 of 2 grid cells"));
+        assert!(source.warnings[0].contains("5 of 6 observed cell-hours"));
         assert!(
             source
                 .warnings
                 .last()
                 .unwrap()
-                .contains("retained 3 observed pressure-level winds")
+                .contains("retained 5 observed pressure-level winds")
         );
         let weather = fetch_with_fallbacks(
             Ok(source),
@@ -3434,7 +3609,7 @@ mod tests {
                 .warnings
                 .last()
                 .unwrap()
-                .contains("retained 3 observed pressure-level winds")
+                .contains("retained 5 observed pressure-level winds")
         );
     }
 

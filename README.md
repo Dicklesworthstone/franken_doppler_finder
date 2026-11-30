@@ -1858,23 +1858,25 @@ values cannot corrupt a short extrapolated path. The one-metre minimum averaging
 and the existing constant extension outside the height grid remain in place.
 
 Weather profiles retain the original hourly rows that bracket the requested time window. Missing
-temperature, pressure or winds in unrelated hours no longer discard usable weather for a short recording.
-Complete grid cells keep priority: each must have all required interpolation endpoints. A cell whose
-hourly coverage misses the requested window is omitted with a warning while complete cells remain usable.
-Different leading or trailing rows are aligned by their selected UTC timestamps. Cells with matching
-selected timestamps keep regular-grid interpolation. When usable cells have different hourly phases,
-each retains its own temporal brackets and the existing inverse-distance-squared spatial interpolation
-and harmonic averaging of sound speed combine them. The report identifies that interpolation choice
-separately from missing cells; a fully covered grid remains complete for cache reuse.
+temperature, pressure or winds in unrelated hours do not discard usable weather for a short recording.
+Complete grids with matching selected UTC timestamps keep regular-grid interpolation. Different
+leading or trailing rows are aligned by those timestamps. When complete cells have different hourly
+phases, each retains its own temporal brackets and the existing inverse-distance-squared spatial
+interpolation and harmonic averaging of sound speed combine them. The report identifies that
+interpolation choice separately from missing cells; a fully covered grid remains complete for cache reuse.
 
-If no cell has a complete pressure-level series, valid observations from different cells can instead
-supply the required hours. Each hour uses the same inverse-distance-squared spatial weighting, and
-adjacent hours interpolate sound slowness and wind vectors. Every requested hourly bracket must have
-observed support: an uncovered edge or interior hour, incompatible partial time axes, or an incorrect
-location count still invokes the existing fallback sources and warnings. The recovered profile does
-not extend beyond its supported times. Reports identify this partial hourly grid and count the
-retained cell-hours. Offline runs reuse the same cached response; online repair still prefers any
-usable source with complete cells. Surface-only weather retains its existing behavior.
+A pressure-level cell with one missing hour can still contribute its other observed hours, alongside
+any complete cells. When these observations supply every required hourly bracket on a common time
+axis, each hour uses inverse-distance-squared spatial weighting, and adjacent hours interpolate sound
+slowness and wind vectors. An incomplete cell's last good sounding never extends through its missing
+hours. The same recovery works when no individual cell covers the entire window. If partial cells add
+no usable observations or their hourly phases cannot be combined, complete cells retain their existing
+interpolation. Without complete cells, an uncovered edge or interior hour or incompatible partial time
+axes still invokes the existing fallback sources and warnings. An incorrect location count is refused.
+
+Reports identify the partial hourly grid, its complete-cell count and retained cell-hours. The recovered
+profile does not extend beyond its supported times. Offline runs reuse the same cached response; online
+repair still prioritizes the number of complete cells. Surface-only weather retains its existing behavior.
 
 Pressure-level profiles distinguish missing wind observations from measured calm. A missing or
 invalid surface vector uses the nearest observed pressure-level wind through the existing height

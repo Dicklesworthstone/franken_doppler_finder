@@ -19,6 +19,24 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+### Retain local weather observations beside complete grid cells
+
+A pressure-level weather cell with one missing required hour previously lost every
+other valid hour whenever another cell covered the whole request. Recover those
+observations through the existing hourly spatial interpolation, including beside
+complete cells, so distant complete cells do not erase supported local temperature
+and wind. Keep complete regular grids unchanged; retain the original complete-column
+provider when partial cells add no observations or their hourly phases cannot align.
+Warnings count the retained observations and complete cells, and cache repair keeps
+its existing complete-cell priority.
+
+Focused synthetic regressions cover missing middle hours, independent wind/slowness
+weights, timestamp-phase fallback, complete-grid preservation and wind-recovery
+warning counts. They have not run: the execution environment disconnected before
+validation. Formatting, Clippy, workspace tests, release selftest and real-recording
+replays remain unrun for this change. No location-accuracy or timing improvement is
+claimed.
+
 ### Analyze a selected interval without losing the original recording clock
 
 Add `--offset SECONDS` and `--duration SECONDS` to `locate` and single-source `detect`.
