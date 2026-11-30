@@ -19,6 +19,30 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+### Recover a healthy audio channel after a failed downmix
+
+`locate --auto-channel` now records a failed initial mono mix and tries the
+selected stream's individual channels. Recovery discovery also tolerates diagnostics
+from unrelated streams, while publication audits retain their strict path. A corrupt
+channel can no longer abort a search before its healthy partner is assessed.
+
+The chosen source keeps its exact samples, selected interval, stream metadata and
+recording clock through both searches and all decoys. Valid silence records zero
+independent events; failed sources record no count and keep their errors. Existing
+source order, ties and the first-two-aircraft stopping rule remain intact. If every
+source fails, the command still returns an error.
+
+New regressions cover physical two-aircraft recordings with either channel corrupted,
+a fractional selected window, valid silence, all-source failure and EOF. An additional
+offline location fixture checks the recovered location, original recording clock,
+source reporting and reuse by every decoy.
+
+A real FFmpeg reproduction confirmed nonfinite mixed PCM alongside a finite healthy
+channel, and the integration fixture's corrupt-channel construction was checked with
+FFmpeg. Independent source review and diff checks passed. The native workspace build
+was killed with exit 137 before tests ran; subsequent execution-environment outages
+prevented completion of Rust validation. No real-recording accuracy claim is made.
+
 ### Retain observed surface weather across incomplete grid cells
 
 Complementary ERA5 surface hours now use the same supported-hour recovery as

@@ -1,7 +1,7 @@
 //! Choose one observed audio source before any flight or location search.
 //!
-//! A stream's downmix keeps priority. Only a downmix with fewer than two independent
-//! measured aircraft tries individual channels. Recovery applies the same rule to each
+//! A stream's downmix keeps priority. A failed downmix or one with fewer than two
+//! independent measured aircraft tries individual channels. Recovery applies this to each
 //! audio stream in order, always using the same selected interval. No observations are
 //! pooled or ranked by search results.
 
@@ -31,52 +31,83 @@ pub(crate) struct SelectedAudio {
 }
 
 /// Recover aircraft canceled or masked by a selected stream's mono downmix. The caller
-/// supplies a shared probe and its downmix already decoded over `window`, so every
+/// supplies a shared probe and its downmix decode result over `window`, so every
 /// channel uses the same interval, inventory, recording clock and offline input policy.
 ///
 /// Keep the first source with two independent aircraft. If no source reaches two, replace
 /// the incumbent only on a strictly larger independent count; ties keep the earlier view.
+/// A failed downmix still permits channel trials and is reported separately from silence.
 /// At most the incumbent and one candidate waveform/measurement set are held at once.
 pub(crate) fn recover_channels(
     probe: &AudioProbe<'_>,
-    initial: Vec<f32>,
+    initial: Result<Vec<f32>, String>,
     selection: AudioSelection,
     window: AnalysisWindow,
     sr: u32,
     log: &Arc<Log>,
 ) -> Result<SelectedAudio, String> {
     window.validate()?;
-    if window.is_partial() && initial.is_empty() {
-        return Err("the selected analysis window contains no decoded audio".into());
-    }
     if selection.channel.is_some() {
         return Err("--auto-channel cannot be combined with --audio-channel".into());
     }
     let info = probe.selected_info(selection)?;
-    let measurements = measure_recording(&initial, sr, log, None)?;
-    let initial_count = search::independent_measured_events(&measurements.events, 0.0).len();
     let channels = info.channels as usize;
-    let mut chosen = SelectedAudio {
-        pcm: initial,
-        info,
-        measurements,
-        trials: vec![AudioSourceTrial {
-            audio_stream: selection.stream,
-            audio_channel: None,
-            independent_events: Some(initial_count),
-            error: None,
-        }],
-        warnings: Vec::new(),
+    let initial = initial.and_then(|pcm| {
+        if window.is_partial() && pcm.is_empty() {
+            return Err("the selected analysis window contains no decoded audio".into());
+        }
+        let measurements = measure_recording(&pcm, sr, log, None)?;
+        Ok((pcm, measurements))
+    });
+    let mut trials = Vec::new();
+    let mut warnings = Vec::new();
+    let (mut chosen, initial_count) = match initial {
+        Ok((pcm, measurements)) => {
+            let count = search::independent_measured_events(&measurements.events, 0.0).len();
+            trials.push(AudioSourceTrial {
+                audio_stream: selection.stream,
+                audio_channel: None,
+                independent_events: Some(count),
+                error: None,
+            });
+            (
+                Some(SelectedAudio {
+                    pcm,
+                    info,
+                    measurements,
+                    trials: Vec::new(),
+                    warnings: Vec::new(),
+                }),
+                Some(count),
+            )
+        }
+        Err(error) => {
+            let warning = format!(
+                "automatic channel recovery could not assess stream {} downmix: {error}; checking its individual channels",
+                selection.stream
+            );
+            log.say(&warning);
+            warnings.push(warning);
+            trials.push(AudioSourceTrial {
+                audio_stream: selection.stream,
+                audio_channel: None,
+                independent_events: None,
+                error: Some(error),
+            });
+            (None, None)
+        }
     };
-    if initial_count >= 2 || channels <= 1 {
-        return Ok(chosen);
+    let mut best_count = initial_count.unwrap_or(0);
+    if best_count < 2 && channels > 1 {
+        log.say(&format!(
+            "automatic channel recovery: checking {channels} channels in stream {}",
+            selection.stream
+        ));
     }
-    log.say(&format!(
-        "automatic channel recovery: stream {} downmix has {initial_count} independent measured aircraft; checking {channels} channels",
-        selection.stream
-    ));
-    let mut best_count = initial_count;
     for channel in 0..channels {
+        if best_count >= 2 || channels <= 1 {
+            break;
+        }
         let source = AudioSelection {
             stream: selection.stream,
             channel: Some(channel),
@@ -86,12 +117,12 @@ pub(crate) fn recover_channels(
             Ok(candidate) => candidate,
             Err(error) => {
                 let warning = format!(
-                    "automatic channel recovery could not assess stream {} channel {channel}: {error}; retained the best completed audio view",
+                    "automatic channel recovery could not assess stream {} channel {channel}: {error}",
                     selection.stream
                 );
                 log.say(&warning);
-                chosen.warnings.push(warning);
-                chosen.trials.push(AudioSourceTrial {
+                warnings.push(warning);
+                trials.push(AudioSourceTrial {
                     audio_stream: selection.stream,
                     audio_channel: Some(channel),
                     independent_events: None,
@@ -105,25 +136,42 @@ pub(crate) fn recover_channels(
             "automatic channel recovery: stream {} channel {channel} has {count} independent measured aircraft",
             selection.stream
         ));
-        chosen.trials.push(AudioSourceTrial {
+        trials.push(AudioSourceTrial {
             audio_stream: selection.stream,
             audio_channel: Some(channel),
             independent_events: Some(count),
             error: None,
         });
-        if count > best_count {
-            chosen.pcm = pcm;
-            chosen.info = info;
-            chosen.measurements = measurements;
+        if chosen.is_none() || count > best_count {
+            chosen = Some(SelectedAudio {
+                pcm,
+                info,
+                measurements,
+                trials: Vec::new(),
+                warnings: Vec::new(),
+            });
             best_count = count;
         }
         if count >= 2 {
             break;
         }
     }
+    let mut chosen = chosen.ok_or_else(|| {
+        format!(
+            "--auto-channel could not decode and measure any source in audio stream {}: {}",
+            selection.stream,
+            warnings.join("; ")
+        )
+    })?;
+    chosen.trials = trials;
+    chosen.warnings = warnings;
     if let Some(channel) = chosen.info.audio_channel {
+        let initial_note = initial_count.map_or_else(
+            || "the downmix could not be assessed".into(),
+            |count| format!("the downmix supplied {count}"),
+        );
         let warning = format!(
-            "automatic channel recovery selected stream {} channel {channel} with {best_count} independent measured aircraft, after the downmix supplied {initial_count}; all subsequent searches use this one audio view",
+            "automatic channel recovery selected stream {} channel {channel} with {best_count} independent measured aircraft, after {initial_note}; all subsequent searches use this one audio view",
             selection.stream
         );
         log.say(&warning);
@@ -350,7 +398,7 @@ mod tests {
         );
     }
 
-    fn stereo_wav_other_channel(path: &Path, samples: &[f32], other: impl Fn(f32) -> f32) {
+    fn stereo_wav_other_channel(path: &Path, samples: &[f32], mut other: impl FnMut(f32) -> f32) {
         // IEEE float WAV preserves the established fixture exactly on channel zero.
         let bytes = u32::try_from(samples.len() * 8).unwrap();
         let mut out = std::io::BufWriter::new(std::fs::File::create(path).unwrap());
@@ -383,7 +431,15 @@ mod tests {
             .expect("ffmpeg is required by audio-source recovery");
         assert_eq!(initial.len(), samples.len());
         assert!(initial.iter().all(|x| x.abs() < 1e-7));
-        recover_channels(&probe, initial, selection, AnalysisWindow::default(), 4000, &Log::new(true)).unwrap()
+        recover_channels(
+            &probe,
+            Ok(initial),
+            selection,
+            AnalysisWindow::default(),
+            4000,
+            &Log::new(true),
+        )
+        .unwrap()
     }
 
     fn two_track_media(path: &Path, first: &Path, second: &Path, delay_s: u32) {
@@ -457,8 +513,8 @@ mod tests {
         .unwrap();
         assert_eq!(mixed.len(), samples.len());
         assert!(mixed.iter().all(|&sample| sample == 0.0));
-        let result = recover_channels(&probe, mixed, selection, window, 4000, &Log::new(true))
-            .unwrap();
+        let result =
+            recover_channels(&probe, Ok(mixed), selection, window, 4000, &Log::new(true)).unwrap();
         assert_eq!((result.info.audio_stream, result.info.audio_channel), (0, Some(0)));
         assert_eq!(result.pcm, samples, "channel recovery decoded outside the selected window");
         assert_eq!(result.trials.len(), 2);
@@ -466,6 +522,132 @@ mod tests {
         assert_eq!(result.trials[1].independent_events, Some(2));
         assert!(result.trials.iter().all(|trial| trial.error.is_none()));
         assert_clear_aircraft(&result.measurements);
+    }
+
+    #[test]
+    #[ignore = "requires ffmpeg 7.1+ and ffprobe"]
+    fn automatic_channel_recovery_restores_aircraft_after_a_failed_downmix() {
+        let dir = tempfile::tempdir().unwrap();
+        let samples = clear_two_aircraft_recording();
+        for healthy_channel in [0, 1] {
+            let path = dir
+                .path()
+                .join(format!("invalid-channel-{healthy_channel}.wav"));
+            let prefix = if healthy_channel == 0 { 0 } else { 20_001 };
+            let mut padded = vec![0.0; prefix];
+            padded.extend_from_slice(&samples);
+            let window = if prefix == 0 {
+                AnalysisWindow::default()
+            } else {
+                padded.extend_from_slice(&vec![0.0; 4000]);
+                AnalysisWindow {
+                    offset_s: prefix as f64 / 4000.0,
+                    duration_s: Some(samples.len() as f64 / 4000.0),
+                }
+            };
+            if healthy_channel == 0 {
+                stereo_wav_other_channel(&path, &padded, |_| f32::NAN);
+            } else {
+                let mut source = padded.iter().copied();
+                stereo_wav_other_channel(&path, &vec![f32::NAN; padded.len()], |_| {
+                    source.next().unwrap()
+                });
+            }
+            let (probe, _) = AudioProbe::for_offline_recovery(&path).unwrap();
+            let selection = AudioSelection::default();
+            let initial =
+                audio::decode_probed(&probe, window.offset_s, window.duration_s, 4000, selection);
+            assert!(
+                initial.is_err(),
+                "the corrupt channel must invalidate the mixed PCM"
+            );
+            let result = recover_channels(
+                &probe, initial, selection, window, 4000, &Log::new(true),
+            )
+            .unwrap();
+            assert_eq!(result.info.audio_stream, 0);
+            assert_eq!(result.info.audio_channel, Some(healthy_channel));
+            assert_eq!(
+                result.pcm, samples,
+                "recovery must preserve samples and the selected clock"
+            );
+            assert_eq!(result.trials.len(), healthy_channel + 2);
+            for trial in &result.trials[..healthy_channel + 1] {
+                assert_eq!(trial.independent_events, None);
+                assert!(trial.error.is_some());
+            }
+            let accepted = result.trials.last().unwrap();
+            assert_eq!(accepted.audio_channel, Some(healthy_channel));
+            assert_eq!(accepted.independent_events, Some(2));
+            assert!(accepted.error.is_none());
+            assert!(
+                result
+                    .warnings
+                    .iter()
+                    .any(|w| w.contains("downmix could not be assessed"))
+            );
+            assert_clear_aircraft(&result.measurements);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires ffmpeg 7.1+ and ffprobe"]
+    fn automatic_channel_recovery_distinguishes_silence_from_failed_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        let selection = AudioSelection::default();
+        let window = AnalysisWindow::default();
+        let silent = dir.path().join("silent-with-invalid-channel.wav");
+        stereo_wav_other_channel(&silent, &vec![0.0; 10 * 4000], |_| f32::NAN);
+        let (probe, _) = AudioProbe::for_offline_recovery(&silent).unwrap();
+        let initial = audio::decode_probed(&probe, 0.0, None, 4000, selection);
+        assert!(initial.is_err());
+        let result =
+            recover_channels(&probe, initial, selection, window, 4000, &Log::new(true)).unwrap();
+        assert_eq!(result.info.audio_channel, Some(0));
+        assert_eq!(result.pcm, vec![0.0; 10 * 4000]);
+        assert_eq!(result.trials.len(), 3);
+        assert_eq!(result.trials[0].independent_events, None);
+        assert_eq!(result.trials[1].independent_events, Some(0));
+        assert_eq!(result.trials[2].independent_events, None);
+        assert!(result.trials[0].error.is_some());
+        assert!(result.trials[1].error.is_none());
+        assert!(result.trials[2].error.is_some());
+
+        let invalid = dir.path().join("all-invalid.wav");
+        stereo_wav(&invalid, &vec![f32::NAN; 10 * 4000], false);
+        let (probe, _) = AudioProbe::for_offline_recovery(&invalid).unwrap();
+        let initial = audio::decode_probed(&probe, 0.0, None, 4000, selection);
+        let error = recover_channels(&probe, initial, selection, window, 4000, &Log::new(true))
+            .err()
+            .expect("no successful source must remain an error");
+        assert!(error.contains("could not decode and measure any source in audio stream 0"));
+        for label in ["downmix", "channel 0", "channel 1"] {
+            assert!(error.contains(label), "{error}");
+        }
+
+        let (probe, _) = AudioProbe::for_offline_recovery(&silent).unwrap();
+        let beyond_end = AnalysisWindow {
+            offset_s: 20.0,
+            duration_s: Some(10.0),
+        };
+        let initial = audio::decode_probed(
+            &probe,
+            beyond_end.offset_s,
+            beyond_end.duration_s,
+            4000,
+            selection,
+        );
+        assert!(
+            recover_channels(
+                &probe,
+                initial,
+                selection,
+                beyond_end,
+                4000,
+                &Log::new(true)
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -874,7 +1056,15 @@ mod tests {
         let initial = audio::decode_probed(&probe, 0.0, None, 4000, selection)
             .expect("ffmpeg is required by audio-source recovery");
         let expected = initial.clone();
-        let result = recover_channels(&probe, initial, selection, AnalysisWindow::default(), 4000, &Log::new(true)).unwrap();
+        let result = recover_channels(
+            &probe,
+            Ok(initial),
+            selection,
+            AnalysisWindow::default(),
+            4000,
+            &Log::new(true),
+        )
+        .unwrap();
         assert_eq!(result.info.audio_stream, 0);
         assert_eq!(result.info.audio_channel, None);
         assert_eq!(result.pcm, expected);

@@ -866,7 +866,11 @@ sample boundaries remain subject to the codec and output sample clock.
 
 **Automatic channel recovery is opt-in.** `--auto-channel` addresses aircraft tones canceled
 or masked by a track's mono mix. It measures the mix first and keeps it when two independent
-aircraft are already available. Otherwise it tries the original channels in order and stops
+aircraft are already available. If the mix cannot be decoded or measured, its failure is recorded
+and its known individual channels remain eligible. A corrupt channel can therefore no longer hide
+a healthy microphone behind a failed mix. Probing errors on unrelated streams do not prevent this
+selected-stream recovery; publication audits retain their separate strict checks.
+Otherwise it tries the original channels in order and stops
 at the first one with two independent measured aircraft. If none reaches two, it retains a
 channel only when its independent count improves on the previous source; ties keep the
 earlier source. It stays within the selected `--audio-stream` and conflicts with an explicit

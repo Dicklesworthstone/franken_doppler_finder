@@ -2057,19 +2057,12 @@ fn locate_with_clock(
     let (mut info, probe, audio_streams) = match recording {
         Some(r) => (r.info.clone(), None, 0),
         None => {
-            let (probe, streams) = if a.auto_audio {
+            let (probe, streams) = if a.auto_audio || a.auto_channel {
                 if a.offline {
                     audio::AudioProbe::for_offline_recovery(&a.media)
                 } else {
                     audio::AudioProbe::for_recovery(&a.media)
                 }?
-            } else if a.auto_channel {
-                let (probe, inventory) = if a.offline {
-                    audio::AudioProbe::for_offline_audit(&a.media)
-                } else {
-                    audio::AudioProbe::for_audit(&a.media)
-                }?;
-                (probe, inventory.streams.len())
             } else {
                 let probe = if a.offline {
                     audio::AudioProbe::open_offline(&a.media)
@@ -2129,10 +2122,23 @@ fn locate_with_clock(
     // missing/incorrect duration tag. Decode before publication clipping; weather still
     // overlaps detection and measurement. Metadata retains both start/end conventions.
     let t = Instant::now();
+    let mut downmix_error = None;
     let mut x = match probe.as_ref() {
-        Some(probe) if !a.auto_audio => {
-            audio::decode_probed(probe, a.analysis_window.offset_s, a.analysis_window.duration_s, a.sr, a.audio_selection)?
-        }
+        Some(probe) if !a.auto_audio => match audio::decode_probed(
+            probe,
+            a.analysis_window.offset_s,
+            a.analysis_window.duration_s,
+            a.sr,
+            a.audio_selection,
+        ) {
+            Ok(pcm) => pcm,
+            Err(error) if a.auto_channel => {
+                // The failed mix can still reveal usable microphone channels.
+                downmix_error = Some(error);
+                Vec::new()
+            }
+            Err(error) => return Err(error),
+        },
         // Automatic source recovery records decode failures and can continue to another track.
         _ => Vec::new(),
     };
@@ -2154,7 +2160,7 @@ fn locate_with_clock(
         } else {
             crate::audio_source::recover_channels(
                 probe,
-                x,
+                downmix_error.map_or(Ok(x), Err),
                 a.audio_selection,
                 a.analysis_window,
                 a.sr,
@@ -5720,31 +5726,37 @@ mod tests {
 
     #[test]
     fn offline_metadata_locates_with_only_its_archive_day() {
-        offline_location_with_selected_audio(false, false, false, false);
+        offline_location_with_selected_audio(false, false, false, false, false);
     }
 
     #[test]
     fn selected_audio_does_not_require_the_longer_videos_unpublished_day() {
-        offline_location_with_selected_audio(true, false, false, false);
+        offline_location_with_selected_audio(true, false, false, false, false);
     }
 
     #[test]
     fn offline_tonal_jets_locate_with_expanded_catalogue() {
         // Synthetic harmonic flyovers with jet-labelled tracks exercise policy wiring,
         // not a jet-specific acoustic model or evidence of real-recording performance.
-        offline_location_with_selected_audio(false, true, false, false);
+        offline_location_with_selected_audio(false, true, false, false, false);
     }
 
     #[test]
     #[ignore = "requires ffmpeg, ffprobe and the complete offline location search"]
     fn offline_selected_window_recovers_original_recording_clock() {
-        offline_location_with_selected_audio(false, false, true, false);
+        offline_location_with_selected_audio(false, false, true, false, false);
     }
 
     #[test]
     #[ignore = "requires ffmpeg, ffprobe and the complete offline location search"]
     fn offline_selected_window_with_auto_audio_recovers_original_recording_clock() {
-        offline_location_with_selected_audio(false, false, true, true);
+        offline_location_with_selected_audio(false, false, true, true, false);
+    }
+
+    #[test]
+    #[ignore = "requires ffmpeg, ffprobe and the complete offline location search"]
+    fn offline_selected_window_recovers_location_after_downmix_failure() {
+        offline_location_with_selected_audio(false, false, true, false, true);
     }
 
     fn offline_location_with_selected_audio(
@@ -5752,12 +5764,16 @@ mod tests {
         include_jets: bool,
         selected_window: bool,
         auto_audio: bool,
+        auto_channel: bool,
     ) {
         use fdop_types::geo::{Enu, ecef_to_geodetic, haversine_m};
         use fdop_types::store::{FlightLeg, TrackPoint, alt_src};
         assert!(!(long_video && selected_window));
         assert!(!auto_audio || selected_window);
-        let mut a = offline_test_args(if auto_audio {
+        assert!(!auto_channel || (selected_window && !auto_audio));
+        let mut a = offline_test_args(if auto_channel {
+            "selected-window-failed-downmix"
+        } else if auto_audio {
             "selected-window-auto-audio"
         } else if selected_window {
             "selected-window"
@@ -5770,6 +5786,7 @@ mod tests {
         });
         a.include_jets = include_jets;
         a.auto_audio = auto_audio;
+        a.auto_channel = auto_channel;
         // Generate in exactly the atmosphere an uncached offline run will use. The selftest
         // itself keeps its warm/windy atmosphere and otherwise uses this same synthesis.
         let atmo = fdop_types::atmo::StandardAtmosphere::new(15.0, 0.0, 0.5);
@@ -5813,7 +5830,18 @@ mod tests {
         if selected_window {
             // Move only the media's origin. The original physical waveforms and
             // UTC flight tracks remain unchanged, and PCM encoding is lossless.
-            mux.args(["-af", "adelay=60500:all=1", "-c:a", "pcm_s16le"]);
+            if auto_channel {
+                // Preserve the physical signal in channel zero, while a corrupt
+                // alternate channel makes every mixed sample non-finite.
+                mux.args([
+                    "-af",
+                    "adelay=60500:all=1,aeval=val(0)|0/0:c=stereo",
+                    "-c:a",
+                    "pcm_f32le",
+                ]);
+            } else {
+                mux.args(["-af", "adelay=60500:all=1", "-c:a", "pcm_s16le"]);
+            }
         } else {
             mux.args(["-c:a", "copy"]);
         }
@@ -5832,12 +5860,31 @@ mod tests {
         assert_eq!(info.creation_unix, Some(creation));
         if selected_window {
             assert!((info.duration_s - fixture.duration - 60.5).abs() < 0.001);
+            let selection = if auto_channel {
+                assert!(
+                    audio::decode_with_selection(
+                        &a.media,
+                        a.analysis_window.offset_s,
+                        a.analysis_window.duration_s,
+                        a.sr,
+                        a.audio_selection,
+                    )
+                    .is_err(),
+                    "the downmix must fail before channel recovery"
+                );
+                audio::AudioSelection {
+                    stream: 0,
+                    channel: Some(0),
+                }
+            } else {
+                a.audio_selection
+            };
             let selected = audio::decode_with_selection(
                 &a.media,
                 a.analysis_window.offset_s,
                 a.analysis_window.duration_s,
                 a.sr,
-                a.audio_selection,
+                selection,
             )
             .unwrap();
             assert_eq!(
@@ -5958,6 +6005,23 @@ mod tests {
             assert_eq!(trials[0]["error"], json!(null));
             assert!(trials[0]["independent_events"].as_u64().unwrap() >= 2);
         }
+        if auto_channel {
+            assert_eq!(outcome.report.extra["media"]["audio_stream"], json!(0));
+            assert_eq!(outcome.report.extra["media"]["audio_channel"], json!(0));
+            assert_eq!(
+                outcome.report.extra["media"]["creation_time"],
+                json!(info.creation_time)
+            );
+            let selection = &outcome.report.extra["audio_channel_selection"];
+            assert_eq!(selection["analysis_reused"], json!(false));
+            let trials = selection["trials"].as_array().unwrap();
+            assert_eq!(trials.len(), 2);
+            assert_eq!(trials[0]["independent_events"], json!(null));
+            assert!(trials[0]["error"].as_str().is_some());
+            assert!(trials[1]["independent_events"].as_u64().unwrap() >= 2);
+            assert_eq!(trials[1]["audio_channel"], json!(0));
+            assert_eq!(trials[1]["error"], json!(null));
+        }
         if selected_window {
             let summary = &outcome.report.extra["analysis_window"];
             assert_eq!(summary["offset_s"], 60.5);
@@ -6007,10 +6071,18 @@ mod tests {
                 serde_json::from_slice(&std::fs::read(dir.join("result.json")).unwrap()).unwrap();
             assert_eq!(report["extra"]["audio_analysis_reused"], json!(true));
             assert_eq!(report["extra"]["include_jets"], json!(include_jets));
-            if auto_audio {
-                let selection = &report["extra"]["audio_source_selection"];
+            if auto_audio || auto_channel {
+                let selection = &report["extra"][if auto_audio {
+                    "audio_source_selection"
+                } else {
+                    "audio_channel_selection"
+                }];
                 assert_eq!(selection["analysis_reused"], json!(true));
                 assert!(selection["trials"].as_array().unwrap().is_empty());
+                assert_eq!(
+                    report["extra"]["media"]["audio_channel"],
+                    json!(auto_channel.then_some(0))
+                );
             }
             if selected_window {
                 assert_eq!(
