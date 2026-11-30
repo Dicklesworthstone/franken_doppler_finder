@@ -277,6 +277,8 @@ retain their original results.
 
 ### The gates
 
+When archive availability cuts off part of the active recording-start window, the remaining candidates can earn at most low confidence. A missing day that only shortens the extra track padding leaves this gate open. The active window follows the explicit start, the metadata hint, or the full dates used for that attempt. In `result.json`, `extra.archive_clock_coverage` gives the requested and searched analysis-start bounds in Unix seconds and lists the pending UTC days. An audio-only refusal that skipped the flight search omits this field.
+
 A trace comparison with documented unreadable ADS-B trace members can report at most low confidence. Those members could contain competing flights. The shifted-clock check skips incomplete control catalogues and tries replacement clocks. A curve match with unreadable catalogue members keeps its scores in `curvematch.json`, records `catalogue_parse_errors`, and cannot certify the location. Older catalogues with no recorded error count retain their existing behavior.
 
 | Gate | Passes when |

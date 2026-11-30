@@ -394,6 +394,8 @@ struct PublishedWindow {
     clock: (f64, f64),
     adsb_end: f64,
     pending: Vec<String>,
+    /// (last available start, requested end], in analysis-clock UTC seconds.
+    omitted_starts: Option<(f64, f64)>,
 }
 
 impl PublishedWindow {
@@ -469,6 +471,7 @@ fn published_start_window(
             clock,
             adsb_end: f64::INFINITY,
             pending,
+            omitted_starts: None,
         });
     }
     // The last flyover needs a couple of minutes of track after the recording ends.
@@ -485,15 +488,20 @@ fn published_start_window(
             a.dates
         ));
     }
-    warnings.push(format!(
-        "{why}: only recording starts up to {} were searched; rerun after the release to cover the rest of {}",
-        iso_utc(hi),
-        a.dates
-    ));
+    let omitted_starts = (hi < clock.1).then_some((hi, clock.1));
+    if omitted_starts.is_some() {
+        warnings.push(format!(
+            "{why}: only starts through {} are available; rerun after publication to cover starts through {}",
+            iso_utc(hi), iso_utc(clock.1)
+        ));
+    } else {
+        warnings.push(format!("{why}: archive padding is shortened; all requested starts are available"));
+    }
     Ok(PublishedWindow {
         clock: (clock.0, hi),
         adsb_end: end - 1.0,
         pending,
+        omitted_starts,
     })
 }
 
@@ -1115,12 +1123,30 @@ impl AnswerAssessment {
         answer
     }
 
-    fn check_archive(&mut self, trace_errors: u64, curve_errors: u64) {
-        if (trace_errors > 0 || curve_errors > 0) && self.confidence != "none" {
-            self.confidence = "low";
-            self.archive_gate = Some(format!(
+    fn check_archive(
+        &mut self,
+        trace_errors: u64,
+        curve_errors: u64,
+        omitted_starts: Option<(f64, f64)>,
+    ) {
+        if self.confidence == "none" {
+            return;
+        }
+        let mut reasons = Vec::new();
+        if trace_errors > 0 || curve_errors > 0 {
+            reasons.push(format!(
                 "unreadable ADS-B trace members (trace catalogue: {trace_errors}, curve catalogue: {curve_errors}); candidate flights or chance competitors may be missing"
             ));
+        }
+        if let Some((last_searched, requested_end)) = omitted_starts {
+            reasons.push(format!(
+                "the archive covers analysis starts through {} but the requested interval extends through {}; later candidates could not be compared",
+                iso_utc(last_searched), iso_utc(requested_end)
+            ));
+        }
+        if !reasons.is_empty() {
+            self.confidence = "low";
+            self.archive_gate = Some(reasons.join("; "));
         }
     }
 
@@ -2308,10 +2334,12 @@ fn locate_with_clock(
             )
         };
         if !w.pending.is_empty() {
-            note.push_str(&format!(
-                "; clipped to the published ADS-B archive ({} pending)",
-                w.pending.join(", ")
-            ));
+            let clipped = if w.omitted_starts.is_some() {
+                "recording starts clipped to the published ADS-B archive"
+            } else {
+                "all requested starts available with shorter ADS-B padding"
+            };
+            note.push_str(&format!("; {clipped} ({} pending)", w.pending.join(", ")));
         }
         note
     };
@@ -2771,7 +2799,7 @@ fn locate_with_clock(
         let curve_errors = curve.as_ref()
             .filter(|r| curve_judges_window(curve_clock, archive.clock, r.decoys.len()))
             .map_or(0, |r| r.catalogue_parse_errors);
-        assessment.check_archive(trace_errors, curve_errors);
+        assessment.check_archive(trace_errors, curve_errors, archive.omitted_starts);
         if let Some((false, why)) = &assessment.curve_support {
             let warning = format!("the curve match does not corroborate the trace answer: {why}");
             log.say(&warning);
@@ -3530,6 +3558,9 @@ fn locate_with_clock(
         };
         log.say(&report.answer.verdict);
     }
+    if curve_used == CurveCall::Adopts && let Some(reason) = &assessment.archive_gate {
+        report.answer.gates.push(("ADS-B archive completeness".into(), false, reason.clone()));
+    }
     if extras {
         report.figures.insert(
             0,
@@ -3598,6 +3629,14 @@ fn locate_with_clock(
         })),
         "log": log.lines(),
     });
+    if !audio_refusal {
+        report.extra["archive_clock_coverage"] = json!({
+            "requested_start_unix_s": [archive.clock.0, archive.omitted_starts.map_or(archive.clock.1, |(_, end)| end)],
+            "searched_start_unix_s": archive.clock,
+            "complete": archive.omitted_starts.is_none(),
+            "pending_utc_days": &archive.pending,
+        });
+    }
     if a.analysis_window.is_partial() {
         report.extra["analysis_window"] = a.analysis_window.summary(dur);
     }
@@ -4920,15 +4959,39 @@ mod tests {
         };
         for (trace, curve) in [(5, 0), (0, 5), (5, 5)] {
             let mut assessment = AnswerAssessment::new(&empty, &[], None, None, false, &Default::default());
-            assessment.check_archive(trace, curve);
+            assessment.check_archive(trace, curve, None);
             assert_eq!(assessment.confidence, "none");
             for prior in ["medium", "high"] {
                 assessment.confidence = prior;
-                assessment.check_archive(0, 0);
+                assessment.check_archive(0, 0, None);
                 assert_eq!(assessment.confidence, prior);
-                assessment.check_archive(trace, curve);
+                assessment.check_archive(trace, curve, None);
                 assert_eq!(assessment.confidence, "low");
                 assert!(assessment.archive_gate.as_deref().unwrap().contains("unreadable ADS-B"));
+            }
+        }
+    }
+
+    #[test]
+    fn omitted_clock_tail_limits_candidates_and_preserves_both_archive_reasons() {
+        let empty = search::SearchResult {
+            funnel: Default::default(), nulls: vec![], candidates: vec![],
+            refine: None, margin: json!({}), warnings: vec![],
+        };
+        for prior in ["none", "low", "medium", "high"] {
+            for errors in [0, 2] {
+                let mut assessment = AnswerAssessment::new(&empty, &[], None, None, false, &Default::default());
+                assessment.confidence = prior;
+                assessment.check_archive(errors, 0, Some((1000.0, 2000.0)));
+                if prior == "none" {
+                    assert_eq!(assessment.confidence, "none");
+                    assert!(assessment.archive_gate.is_none());
+                } else {
+                    assert_eq!(assessment.confidence, "low");
+                    let reason = assessment.archive_gate.unwrap();
+                    assert!(reason.contains(&iso_utc(2000.0)));
+                    assert_eq!(reason.contains("unreadable ADS-B"), errors > 0);
+                }
             }
         }
     }
@@ -5442,6 +5505,7 @@ mod tests {
             clock: (start, start),
             adsb_end: f64::INFINITY,
             pending: Vec::new(),
+            omitted_starts: None,
         };
         let spec = window.track_spec(
             bbox,
@@ -5784,6 +5848,7 @@ mod tests {
                 clock: (start, start),
                 adsb_end: day + 86_400.0,
                 pending: Vec::new(),
+                omitted_starts: None,
             };
             let spec = window.track_spec(
                 fetch_box,
@@ -6054,6 +6119,7 @@ mod tests {
             clock: start_window(d0, d1, region.utc_offset_h),
             adsb_end: f64::INFINITY,
             pending: Vec::new(),
+            omitted_starts: None,
         };
         // Prove that the old eager full-date request really cannot run from this cache.
         let full_error = fdop_data::fetch_window(
@@ -6374,12 +6440,19 @@ mod tests {
             assert!(!uses_hint);
             assert_eq!(actual.clock, (full.0, midnight - duration - 300.0));
             assert_eq!(actual.adsb_end, midnight - 1.0);
+            assert_eq!(actual.omitted_starts, Some((actual.clock.1, full.1)));
             assert!(require_decoy_window(full, actual.clock).is_err());
             assert!(curve_match_skip_reason(&curvematch::MatchParams::default(), small, actual.clock).is_none());
             assert!(recheck_published_window(
                 &actual, &a, large, full, None, duration, now, &mut warnings,
             ).unwrap().is_none());
         }
+        // Only the extra catalogue padding extends into the missing day.
+        let before_cutoff = (full.0, midnight - duration - 301.0);
+        let padded = published_start_window(&a, large, before_cutoff, duration, now, &mut warnings).unwrap();
+        assert!(!padded.pending.is_empty());
+        assert_eq!(padded.clock, before_cutoff);
+        assert_eq!(padded.omitted_starts, None);
         assert!(warnings.iter().any(|w| w.contains("creation_time window could not be searched")));
         let (explicit, _) = first_published_window(&a, small, metadata, None, duration, now, &mut warnings).unwrap();
         assert!(recheck_published_window(
@@ -6442,6 +6515,7 @@ mod tests {
             clock: (late - 60.0, late + 60.0),
             adsb_end: f64::INFINITY,
             pending: Vec::new(),
+            omitted_starts: None,
         };
         let error = fdop_data::fetch_window(
             &w.track_spec(bbox, 3600.0, -30.0, false, &[]),
@@ -7245,6 +7319,7 @@ mod tests {
             clock,
             adsb_end: f64::INFINITY,
             pending: Vec::new(),
+            omitted_starts: None,
         };
         let catalog = curve_catalog_span(&p, clock, duration, w.adsb_end);
         assert_eq!(
@@ -7270,6 +7345,7 @@ mod tests {
             clock: (clock.0, clock.0 + 1801.0),
             adsb_end: w.adsb_end,
             pending: Vec::new(),
+            omitted_starts: None,
         };
         assert_eq!(
             wide.weather_span(bbox, duration, Some(&p)),
@@ -7305,6 +7381,7 @@ mod tests {
                 clock,
                 adsb_end: end,
                 pending: Vec::new(),
+                omitted_starts: None,
             };
             let catalog = curve_catalog_span(&p, clock, 120.0, end);
             assert_eq!(catalog, expected);
