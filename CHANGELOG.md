@@ -19,6 +19,10 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+### Finish an acoustically determined refusal without loading flight archives
+
+When no trace pair can form and the independent curve search cannot run at any clock in the region, the pipeline skips flight catalogue loading, the geoid lookup and terrain prefetch. It preserves the observations, standard search dump, report files and refusal exit code. A regression exercises an empty cache for trace-only and statewide requests, and retains the full-date retry when a local curve search could still supply evidence.
+
 ### Repair an incomplete ADS-B import from corrected local archives
 
 `fdop fetch --archive` retries raw inputs with recorded parse failures and reuses fully parsed inputs. A replacement must pass the release-identity, tar integrity and member parsing checks. A damaged replacement leaves the previously published day usable.

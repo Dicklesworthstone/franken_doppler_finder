@@ -2435,6 +2435,22 @@ pub struct SearchDump<'a> {
 }
 
 impl SearchResult {
+    /// Produce the same refusal before loading tracks when the trace search cannot form a pair.
+    pub fn insufficient_events(funnel: Funnel) -> Self {
+        let warning = format!(
+            "only {} usable event(s): a single flyover constrains the observer to a line, not a point; record longer or include more flyovers",
+            funnel.events_used
+        );
+        Self {
+            funnel,
+            nulls: Vec::new(),
+            candidates: Vec::new(),
+            refine: None,
+            margin: serde_json::json!({}),
+            warnings: vec![warning],
+        }
+    }
+
     pub fn dump(&self) -> SearchDump<'_> {
         SearchDump {
             funnel: &self.funnel,
@@ -4174,18 +4190,7 @@ pub fn run(inp: &SearchInputs, p: &SearchParams, progress: &(dyn Fn(&str) + Sync
     let evs = independent_events(inp.events.clone(), p.cap_sigma);
     funnel.events_used = evs.len();
     if evs.len() < 2 {
-        warnings.push(format!(
-            "only {} usable event(s): a single flyover constrains the observer to a line, not a point; record longer or include more flyovers",
-            evs.len()
-        ));
-        return SearchResult {
-            funnel,
-            nulls: Vec::new(),
-            candidates: Vec::new(),
-            refine: None,
-            margin: serde_json::json!({}),
-            warnings,
-        };
+        return SearchResult::insufficient_events(funnel);
     }
     // hypotheses per event (clean events first, so they win the budget); an event whose cloud
     // exceeds the cap constrains too little to drive the join and is used only as a confirmer

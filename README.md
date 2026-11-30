@@ -810,6 +810,8 @@ much later than the video. Ordinary compressed audio retains its original decode
 
 ### `fdop locate <MEDIA>`: the full pipeline
 
+If measurement finds fewer than two independent flyovers, and the independent curve search is disabled or the region exceeds its grid limit, `locate` writes a no-location report without loading flight archives or prefetching terrain. The report keeps the audio measurements and identifies the skipped comparison in `extra.flight_search_skipped`. The usual date and publication checks still apply. A narrow, eligible curve search can run even when trace measurement finds no pair.
+
 | Option | Default | Meaning |
 |---|---|---|
 | `<MEDIA>` | required | Audio or video file, anything ffmpeg reads |

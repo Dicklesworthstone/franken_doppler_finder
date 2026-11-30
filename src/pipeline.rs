@@ -755,6 +755,10 @@ fn curve_match_skip_reason(
             "the recording clock is known to {width:.0} s, and it needs {CURVE_MAX_CLOCK_S:.0} s or better"
         ));
     }
+    curve_region_skip_reason(p, bbox)
+}
+
+fn curve_region_skip_reason(p: &curvematch::MatchParams, bbox: BBox) -> Option<String> {
     let Some(cells) = curvematch::grid_cell_count(p, &bbox) else {
         return Some("the requested region cannot form a finite local curve grid".into());
     };
@@ -2441,19 +2445,26 @@ fn locate_with_clock(
         weather_rx = start_weather(a, region.bbox, &archive, dur, &curve_params, &base_events);
     }
     let heard: Vec<f64> = dets.iter().map(|d| d.t0r).collect();
+    // No clock can supply a second measured trace. Keep clock-dependent curve eligibility
+    // out of this shortcut: publication clipping can make a broad clock searchable later.
+    let audio_refusal = !decoy && base_events.len() < 2
+        && (!a.curve_match || curve_region_skip_reason(&curve_params, region.bbox).is_some());
     let t = Instant::now();
-    let (geoid_n, geoid_src) =
-        fdop_data::geoid_height_with_options(&a.cache, region.center.0, region.center.1, a.offline);
-    if geoid_src != "ngs" {
-        warnings.push(format!(
-            "geoid height N = {geoid_n:.0} m is a default ({}); across CONUS N runs from about -10 to -35 m, so ADS-B GNSS altitudes can be off by up to about 20 m",
-            if a.offline {
-                "--offline and no valid cached NGS height"
-            } else {
-                "the NGS GEOID lookup failed"
-            }
-        ));
-    }
+    let geoid = (!audio_refusal).then(|| {
+        let (geoid_n, geoid_src) =
+            fdop_data::geoid_height_with_options(&a.cache, region.center.0, region.center.1, a.offline);
+        if geoid_src != "ngs" {
+            warnings.push(format!(
+                "geoid height N = {geoid_n:.0} m is a default ({}); across CONUS N runs from about -10 to -35 m, so ADS-B GNSS altitudes can be off by up to about 20 m",
+                if a.offline {
+                    "--offline and no valid cached NGS height"
+                } else {
+                    "the NGS GEOID lookup failed"
+                }
+            ));
+        }
+        (geoid_n, geoid_src)
+    });
     let mut adsb_s = t.elapsed().as_secs_f64();
     let lg = log.clone();
     let opts = fdop_data::FetchOptions {
@@ -2482,6 +2493,21 @@ fn locate_with_clock(
         let (mut wx, mut fetch_s) =
             wait_for_weather(&weather_rx, fdop_data::weather::FETCH_WAIT_TIMEOUT);
         weather_wait_s += t.elapsed().as_secs_f64();
+        let Some((geoid_n, geoid_src)) = geoid else {
+            weather_fetch_s += fetch_s;
+            warnings.extend(wx.warnings);
+            let sevs = search::independent_measured_events(
+                events,
+                if wx.winds_aloft { 3.0 } else { MAX_WIND_GATE_ALLOWANCE_MPS },
+            );
+            let res = search::SearchResult::insufficient_events(search::Funnel {
+                events_used: sevs.len(),
+                ..Default::default()
+            });
+            let assessment = AnswerAssessment::new(&res, &sevs, None, None, false, added);
+            log.say("skipping flight archives and terrain: too few independent flyovers for a trace pair and no eligible curve search in this region");
+            break (Vec::new(), wx.atmo, wx.winds_aloft, sevs, res, assessment);
+        };
         let (mut d_max, mut fetch_box) = search_data_bounds(
             region.bbox,
             &base_events,
@@ -2836,7 +2862,12 @@ fn locate_with_clock(
     drop(curve_image);
     let curve_verdict = curve.as_ref().and_then(curvematch::verdict);
     let (s_lo, s_hi) = archive.clock;
-    let window_note = describe_window(&archive, meta_window, metadata_fallback);
+    let window_note = if audio_refusal {
+        format!("no flight comparison attempted for recording starts {} through {}",
+            iso_utc(s_lo), iso_utc(s_hi))
+    } else {
+        describe_window(&archive, meta_window, metadata_fallback)
+    };
     let mid = 0.5 * (s_lo + s_hi) + 0.5 * dur;
     let (clat, clon) = region.center;
     let m1 = atmo.medium(clat, clon, mid, 10.0, 1500.0);
@@ -3569,6 +3600,9 @@ fn locate_with_clock(
     });
     if a.analysis_window.is_partial() {
         report.extra["analysis_window"] = a.analysis_window.summary(dur);
+    }
+    if audio_refusal {
+        report.extra["flight_search_skipped"] = json!("insufficient independent flyovers and no eligible curve search");
     }
     if let Some(diagnostic) = discarded_trace {
         report.extra["discarded_trace"] = diagnostic;
@@ -6423,8 +6457,8 @@ mod tests {
     }
 
     #[test]
-    fn empty_metadata_search_fetches_the_wider_dates() {
-        let a = offline_test_args("metadata-empty");
+    fn empty_audio_skips_archives_only_when_an_independent_curve_search_is_impossible() {
+        let mut a = offline_test_args("metadata-empty");
         std::fs::create_dir_all(a.media.parent().unwrap()).unwrap();
         let mux = std::process::Command::new("ffmpeg")
             .args([
@@ -6450,6 +6484,29 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&mux.stderr)
         );
+        // An old, published date with an empty cache would fail if we requested any flights.
+        let original_out = a.out.clone();
+        let root = a.media.parent().unwrap().to_path_buf();
+        let near = a.near.clone();
+        for (curve_match, region, output) in [(false, near.as_str(), "trace-only"), (true, "NY", "state")] {
+            a.curve_match = curve_match;
+            a.near = region.into();
+            a.out = Some(root.join(output));
+            let outcome = locate(&a, &Log::new(true)).unwrap();
+            assert!(!outcome.found);
+            assert_eq!(outcome.report.answer.confidence, "none");
+            assert_eq!(outcome.report.funnel["events_used"], 0);
+            assert!(outcome.report.extra["flight_search_skipped"].is_string());
+            for file in ["result.json", "search.json", "report.md", "report.html", "candidates.csv"] {
+                assert!(outcome.run_dir.join(file).is_file(), "{file}");
+            }
+        }
+
+        // A small region can still locate from the spectrogram without a measured trace pair.
+        // Retain the metadata trial and full-date fallback when that search is enabled.
+        a.curve_match = true;
+        a.near = near;
+        a.out = original_out;
         let region = parse_region(&a.near, &RegionContext::new(a.cache.clone(), false)).unwrap();
         cache_test_day(&a, region.bbox.padded_km(30.0), (2026, 9, 8), Vec::new());
         let log = Log::new(true);
