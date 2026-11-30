@@ -19,6 +19,23 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+### Adopt richer partial weather responses during cache repair
+
+Online repair previously kept a cached partial response whenever the fresh response
+had the same number of complete grid cells, even if it restored missing hourly
+observations. Rank partial responses by complete cells first and retained cell-hours
+second. A richer response now reaches the current run and subsequent offline runs;
+equal or poorer responses preserve the previous bytes. Complete-source preference,
+failure recovery, retry cooldowns and cache formats are unchanged.
+
+`partial_model_cache_prefers_more_observed_hours_after_complete_cell_count` exercises
+the real cache/loopback-HTTP path with synthetic responses. It covers a four-to-five
+cell-hour improvement, equal and reduced support preserving the cache, complete-cell
+priority in both directions, and reuse of the selected weather offline. Independent
+source review completed; the test and native workspace checks have not run because
+the execution environment remains unavailable. No live-service or location-accuracy
+claim is made.
+
 ### Recover supported ridges when fitted clocks miss a tight recording prior
 
 A dense measured ridge can have enough archived flight support while its time-uniform

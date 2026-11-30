@@ -87,14 +87,16 @@ fn get_cached_validated<T>(
 }
 
 /// A partial response can still be useful while an online refresh attempts to repair it.
-/// `quality` is `None` for complete data, otherwise the number of usable grid cells.
+/// `quality` is `None` for complete data; partial data rank by complete grid cells,
+/// then retained cell-hours. More observations break ties without replacing complete
+/// columns by a larger but less continuous collection of partial profiles.
 fn get_cached_recoverable<T>(
     url: &str,
     cache: &Path,
     offline: bool,
     (timeout_s, max_age_s, retries): (u64, Option<f64>, u32),
     validate: impl Fn(serde_json::Value) -> Result<T, DataError>,
-    quality: impl Fn(&T) -> Option<usize>,
+    quality: impl Fn(&T) -> Option<(usize, usize)>,
     warnings: &mut Vec<String>,
 ) -> Result<T, DataError> {
     let dir = cache.join("weather");
@@ -188,6 +190,7 @@ struct WeatherSource {
     atmo: Arc<dyn Atmosphere>,
     warnings: Vec<String>,
     partial_cells: Option<usize>,
+    retained_cell_hours: usize,
 }
 
 impl WeatherSource {
@@ -196,7 +199,13 @@ impl WeatherSource {
             atmo: Arc::new(atmo),
             warnings: Vec::new(),
             partial_cells: None,
+            retained_cell_hours: 0,
         }
+    }
+
+    fn partial_quality(&self) -> Option<(usize, usize)> {
+        self.partial_cells
+            .map(|cells| (cells, self.retained_cell_hours))
     }
 }
 
@@ -486,7 +495,7 @@ fn om_grid(
             if levels { 0 } else { 1 },
         ),
         |v| parse_om_grid(v, &lats, &lons, t_start, t_end, levels),
-        |a| a.partial_cells,
+        WeatherSource::partial_quality,
         &mut cache_warnings,
     )?;
     source.warnings.extend(cache_warnings);
@@ -622,6 +631,7 @@ fn pressure_grid_by_hour(
         }),
         warnings,
         partial_cells: Some(complete_cells),
+        retained_cell_hours: retained,
     })
 }
 
@@ -738,6 +748,7 @@ fn parse_om_grid(
     let aligned = per_loc.windows(2).all(|p| p[0].1 == p[1].1);
     if partial || !aligned {
         let usable = per_loc.len();
+        let retained_cell_hours = per_loc.iter().map(|(_, times, _)| times.len()).sum();
         let stations = per_loc
             .into_iter()
             .map(|(index, times, profiles)| {
@@ -772,6 +783,7 @@ fn parse_om_grid(
             atmo: Arc::new(atmo),
             warnings,
             partial_cells: partial.then_some(usable),
+            retained_cell_hours,
         });
     }
     let times = &per_loc[0].1;
@@ -2329,7 +2341,7 @@ mod tests {
                     offline,
                     (2, None, 0),
                     parse,
-                    |a| a.partial_cells,
+                    WeatherSource::partial_quality,
                     &mut Vec::new(),
                 )
             };
@@ -2380,7 +2392,7 @@ mod tests {
                 offline,
                 (2, None, 0),
                 parse,
-                |a| a.partial_cells,
+                WeatherSource::partial_quality,
                 &mut Vec::new(),
             )
         };
@@ -2391,6 +2403,109 @@ mod tests {
             serde_json::to_vec(&partial).unwrap()
         );
         assert_eq!(read(true).unwrap().partial_cells, Some(1));
+    }
+
+    #[test]
+    fn partial_model_cache_prefers_more_observed_hours_after_complete_cell_count() {
+        let day = fdop_types::time::unix_from_utc(2026, 9, 8, 0, 0, 0.0);
+        let full = constant_pressure_cell(day as i64, 10.0, 5.0);
+        let mut one_hour = constant_pressure_cell(day as i64, 30.0, 20.0);
+        one_hour["hourly"]["temperature_2m"] = serde_json::json!([30.0, null, null]);
+        let mut two_hours = one_hour.clone();
+        two_hours["hourly"]["temperature_2m"][2] = serde_json::json!(30.0);
+        let mut same_count = two_hours.clone();
+        for suffix in std::iter::once("10m".to_string())
+            .chain(LEVELS_HPA.into_iter().map(|p| format!("{p}hPa")))
+        {
+            same_count["hourly"][format!("wind_speed_{suffix}")] =
+                serde_json::json!(vec![40.0; 3]);
+        }
+        let mut empty = two_hours.clone();
+        empty["hourly"]["temperature_2m"] = serde_json::json!([null, null, null]);
+        let few_hours = serde_json::json!([one_hour, full]);
+        let more_hours = serde_json::json!([two_hours, full]);
+        let more_partial = serde_json::json!([full, two_hours, two_hours]);
+        let more_complete = serde_json::json!([full, full, empty]);
+        for (label, prior, refresh, quality, adopt, wind) in [
+            (
+                "additional-hours",
+                few_hours.clone(),
+                more_hours.clone(),
+                (1, 5),
+                true,
+                18.5,
+            ),
+            (
+                "lost-hours",
+                more_hours.clone(),
+                few_hours,
+                (1, 5),
+                false,
+                18.5,
+            ),
+            (
+                "equal-hours",
+                more_hours,
+                serde_json::json!([same_count, full]),
+                (1, 5),
+                false,
+                18.5,
+            ),
+            (
+                "more-complete",
+                more_partial.clone(),
+                more_complete.clone(),
+                (2, 6),
+                true,
+                5.0,
+            ),
+            (
+                "less-complete",
+                more_complete,
+                more_partial,
+                (2, 6),
+                false,
+                5.0,
+            ),
+        ] {
+            let (url, server) = serve_weather_once(&refresh);
+            let (dir, path) = weather_test_cache(&url, label);
+            let prior_bytes = serde_json::to_vec(&prior).unwrap();
+            std::fs::write(&path, &prior_bytes).unwrap();
+            let lons: Vec<_> = (0..prior.as_array().unwrap().len()).map(|i| i as f64).collect();
+            let read = |offline| {
+                get_cached_recoverable(
+                    &url,
+                    &dir,
+                    offline,
+                    (2, None, 0),
+                    |v| parse_om_grid(v, &[0.0], &lons, day + 900.0, day + 6300.0, true),
+                    WeatherSource::partial_quality,
+                    &mut Vec::new(),
+                )
+            };
+            let before = read(true).unwrap();
+            let chosen = read(false).unwrap();
+            server.join().unwrap();
+            assert_eq!(chosen.partial_quality(), Some(quality), "{label}");
+            let expected_bytes = if adopt {
+                serde_json::to_vec(&refresh).unwrap()
+            } else {
+                prior_bytes
+            };
+            assert_eq!(std::fs::read(&path).unwrap(), expected_bytes, "{label}");
+            let offline = read(true).unwrap();
+            assert_eq!(offline.partial_quality(), Some(quality), "{label}");
+            for source in [&chosen, &offline] {
+                let got = source.medium(0.0, 0.25, day + 7200.0, 30.0, 5000.0);
+                assert!((got.wind_e - wind).abs() < 1e-10, "{label}: {got:?}");
+            }
+            if label == "additional-hours" {
+                let old = before.medium(0.0, 0.25, day + 7200.0, 30.0, 5000.0);
+                assert!((old.wind_e - 5.0).abs() < 1e-10);
+                assert_eq!(before.partial_quality(), Some((1, 4)));
+            }
+        }
     }
 
     fn serve_weather_once(value: &serde_json::Value) -> (String, std::thread::JoinHandle<()>) {

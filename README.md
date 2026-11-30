@@ -1875,8 +1875,11 @@ interpolation. Without complete cells, an uncovered edge or interior hour or inc
 axes still invokes the existing fallback sources and warnings. An incorrect location count is refused.
 
 Reports identify the partial hourly grid, its complete-cell count and retained cell-hours. The recovered
-profile does not extend beyond its supported times. Offline runs reuse the same cached response; online
-repair still prioritizes the number of complete cells. Surface-only weather retains its existing behavior.
+profile does not extend beyond its supported times. Offline runs reuse the same cached response. Online
+repair compares complete-cell counts first, then retained cell-hours: a refresh can restore additional
+observations without completing another cell. Equal or poorer responses preserve the existing cache;
+more complete cells retain priority over a larger collection of partial observations. Surface-only
+weather retains its existing interpolation behavior.
 
 Pressure-level profiles distinguish missing wind observations from measured calm. A missing or
 invalid surface vector uses the nearest observed pressure-level wind through the existing height
