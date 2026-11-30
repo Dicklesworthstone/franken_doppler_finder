@@ -1264,12 +1264,16 @@ it. Repeat the flag for separate files or directories. The importer streams the
 pieces in order without extracting or writing a concatenated copy. It requires a
 complete tar, consecutive nonempty parts with consistent sizes, and an embedded
 adsb.lol README whose release, UTC date and originating feed match the filenames.
-Keep the original filenames and README; renamed, ambiguous or incomplete families
-fail before they can certify day coverage.
+Keep the original filenames and README; renamed, ambiguous or incomplete selected
+families fail before they can certify day coverage.
 
 Dates still refer to the recording's local dates, while release filenames name
 **UTC days**. Supply every UTC day needed by the padded request, usually two for
-one local date. Only matching days and enabled feeds are imported. With
+one local date. Only matching days and enabled feeds are imported. The importer
+selects those days and feeds before checking split parts, copies and revisions,
+so incomplete downloads for other days or a disabled MLAT feed can share the same
+directory. Malformed archive filenames still fail; every selected family must
+remain complete and unambiguous. With
 `--offline`, remaining uncached days fail normally and missing MLAT-only coverage
 keeps its usual warning. Omit `--offline` to let ordinary fetch download missing
 data. Place names and other offline services still need their normal caches;

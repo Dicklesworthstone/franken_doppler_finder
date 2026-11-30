@@ -151,12 +151,8 @@ pub fn import_archives(
     }
     let days = utc_days(spec.t_start, spec.t_end);
     let mut groups: BTreeMap<_, Vec<_>> = BTreeMap::new();
-    for archive in crate::archive::local_releases(paths)? {
-        if days.contains(&archive.day)
-            && (opts.include_mlat || archive.release.feed != Feed::Mlatonly)
-        {
-            groups.entry(archive.day).or_default().push(archive);
-        }
+    for archive in crate::archive::local_releases(paths, &days, opts.include_mlat)? {
+        groups.entry(archive.day).or_default().push(archive);
     }
     if groups.is_empty() {
         return Err(DataError(
@@ -2064,6 +2060,90 @@ mod tests {
         let missing_day = IngestSpec { t_end: T0 + 86_410.0, ..full };
         let error = fetch_window(&missing_day, &cache, &opts).unwrap_err().to_string();
         assert!(error.contains("2026-09-09") && error.contains("offline, not cached"));
+    }
+
+    #[test]
+    fn local_import_ignores_unrequested_incomplete_days_and_disabled_feeds() {
+        use crate::ingest::tests::{T0, pc12_json, spec};
+        let dir = local_archive_fixture_dir("selected-archives");
+        let unrelated = local_archive_fixture_dir("unrequested-revisions");
+        let cache = dir.join("cache");
+        let day = (2026, 9, 8);
+        let spec = spec();
+        let opts = FetchOptions {
+            offline: true,
+            include_mlat: false,
+            ..Default::default()
+        };
+        let bytes = local_archive_tar(day, Feed::Prod, &[("trace_full_a1b2c3.json", pc12_json())]);
+        let tag = crate::adsblol::tag_for(day.0, day.1, day.2, Feed::Prod, 0);
+        std::fs::write(dir.join(format!("{tag}.tar")), &bytes).unwrap();
+        // Both incomplete families lack their first split part. Neither is needed
+        // by this request, and a different day's ambiguous revisions are irrelevant.
+        for name in [
+            "v2026.09.08-planes-readsb-mlatonly-0.tar.ab",
+            "v2026.09.09-planes-readsb-prod-0.tar.ab",
+        ] {
+            std::fs::write(dir.join(name), b"incomplete unrequested download").unwrap();
+        }
+        let unrelated_file = unrelated.join("v2026.09.07-planes-readsb-prod-0.tar");
+        std::fs::write(&unrelated_file, b"unrequested revision zero").unwrap();
+        std::fs::write(
+            unrelated.join("v2026.09.07-planes-readsb-prod-1.tar"),
+            b"unrequested revision one",
+        )
+        .unwrap();
+        let paths = [dir.clone(), unrelated, unrelated_file.clone()];
+        assert_eq!(import_archives(&paths, &spec, &cache, &opts).unwrap(), 1);
+        let actual = fetch_window(&spec, &cache, &opts).unwrap();
+        let context = day_context(day);
+        let sp = IngestSpec {
+            t_start: T0 - DAY_CACHE_PAD_S,
+            t_end: T0 + 86_400.0 + DAY_CACHE_PAD_S,
+            ..spec
+        };
+        let direct = ingest_day_reader(bytes.as_slice(), "prod", &sp, &|_| {}, context).unwrap();
+        let expected = merge_stores(
+            vec![build_day_store(vec![direct], &sp, vec![tag.clone()], context)],
+            DAY_JOIN_GAP_S,
+        )
+        .into_filtered(&spec.bbox, spec.t_start, spec.t_end);
+        assert!(!expected.legs.is_empty());
+        assert_same_legs(&actual.legs, &expected.legs);
+        assert_eq!(actual.meta.sources, vec![tag]);
+        assert_eq!(actual.meta.stats["cache_hits"], 1);
+        assert!(!day_dir(&cache, (2026, 9, 7)).exists());
+        assert!(!day_dir(&cache, (2026, 9, 9)).exists());
+
+        // Selecting those same feeds or days restores all family checks before
+        // importing anything, even when a different selected family is complete.
+        for (label, requested, selected_opts, message) in [
+            (
+                "selected-mlat",
+                spec,
+                FetchOptions { include_mlat: true, ..opts.clone() },
+                "incomplete local archive family v2026.09.08-planes-readsb-mlatonly-0",
+            ),
+            (
+                "selected-next-day",
+                IngestSpec { t_end: T0 + 86_410.0, ..spec },
+                opts.clone(),
+                "incomplete local archive family v2026.09.09-planes-readsb-prod-0",
+            ),
+            (
+                "selected-revisions",
+                IngestSpec { t_start: T0 - 1.0, ..spec },
+                opts.clone(),
+                "multiple local release revisions",
+            ),
+        ] {
+            let destination = cache.join(label);
+            let error = import_archives(&paths, &requested, &destination, &selected_opts).unwrap_err();
+            assert!(error.0.contains(message), "{label}: {error}");
+            assert!(!destination.exists(), "{label} published selected incomplete data");
+        }
+        let error = import_archives(&[unrelated_file], &spec, &cache, &opts).unwrap_err();
+        assert!(error.0.contains("no local archives match the requested UTC days and enabled feeds"));
     }
 
     #[test]

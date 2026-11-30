@@ -103,9 +103,14 @@ fn archive_candidate(name: &str) -> bool {
 }
 
 /// A file selects its complete sibling family; a directory selects all canonical
-/// families immediately inside it. Repeated paths are harmless, but different
-/// copies or revisions of a day's same feed require an unambiguous selection.
-pub(crate) fn local_releases(paths: &[PathBuf]) -> Result<Vec<LocalRelease>, DataError> {
+/// families immediately inside it for the requested UTC days and enabled feeds.
+/// Repeated paths are harmless, but different copies or revisions of a selected
+/// day's same feed require an unambiguous selection.
+pub(crate) fn local_releases(
+    paths: &[PathBuf],
+    days: &[(i64, u32, u32)],
+    include_mlat: bool,
+) -> Result<Vec<LocalRelease>, DataError> {
     let mut families: BTreeMap<String, (ArchiveName, BTreeMap<String, PathBuf>)> = BTreeMap::new();
     for input in paths {
         let metadata = fs::metadata(input)
@@ -142,6 +147,13 @@ pub(crate) fn local_releases(paths: &[PathBuf]) -> Result<Vec<LocalRelease>, Dat
                 continue;
             }
             let parsed = archive_name(name)?;
+            found = true;
+            // A different day or disabled feed must not require complete local
+            // downloads. Parse the name first: malformed candidates cannot hide
+            // behind the filter, and every selected family remains strict.
+            if !days.contains(&parsed.day) || (!include_mlat && parsed.feed == Feed::Mlatonly) {
+                continue;
+            }
             let path = fs::canonicalize(entry.path())?;
             if !fs::metadata(&path)?.is_file() {
                 return Err(DataError(format!("archive part is not a file: {}", path.display())));
@@ -152,7 +164,6 @@ pub(crate) fn local_releases(paths: &[PathBuf]) -> Result<Vec<LocalRelease>, Dat
             {
                 return Err(DataError(format!("multiple local copies of archive part {name}")));
             }
-            found = true;
         }
         if !found {
             return Err(DataError(format!("no adsb.lol archives found in {}", input.display())));
@@ -315,6 +326,7 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     const TAG: &str = "v2026.09.08-planes-readsb-prod-0";
+    const DAYS: &[(i64, u32, u32)] = &[(2026, 9, 8)];
 
     fn directory() -> PathBuf {
         static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -358,8 +370,8 @@ mod tests {
         let split_dir = directory();
         // Cross tar headers, compressed trace data and both end-marker blocks.
         let paths = write_parts(&split_dir, &bytes, 713);
-        let full = local_releases(&[full]).unwrap().remove(0);
-        let split = local_releases(&[paths.last().unwrap().clone(), paths[0].clone(), split_dir]).unwrap().remove(0);
+        let full = local_releases(&[full], DAYS, true).unwrap().remove(0);
+        let split = local_releases(&[paths.last().unwrap().clone(), paths[0].clone(), split_dir], DAYS, true).unwrap().remove(0);
         assert_eq!(split.release.parts.len(), paths.len());
         assert_eq!(split.day, (2026, 9, 8));
         assert_eq!(split.release.repo, "adsblol/globe_history_2026");
@@ -419,15 +431,30 @@ mod tests {
                 let suffix = if suffix.is_empty() { String::new() } else { format!(".{suffix}") };
                 fs::write(dir.join(format!("{TAG}.tar{suffix}")), vec![0; size]).unwrap();
             }
-            assert!(local_releases(&[dir]).is_err());
+            assert!(local_releases(&[dir], DAYS, true).is_err());
         }
         let a = directory();
         let b = directory();
         fs::write(a.join(format!("{TAG}.tar")), archive()).unwrap();
         fs::write(b.join(format!("{TAG}.tar")), archive()).unwrap();
-        assert!(local_releases(&[a.clone(), b]).unwrap_err().0.contains("multiple local copies"));
+        assert!(local_releases(&[a.clone(), b], DAYS, true).unwrap_err().0.contains("multiple local copies"));
         fs::write(a.join("v2026.09.08-planes-readsb-prod-1.tar"), archive()).unwrap();
-        assert!(local_releases(&[a]).unwrap_err().0.contains("multiple local release revisions"));
+        assert!(local_releases(&[a], DAYS, true).unwrap_err().0.contains("multiple local release revisions"));
+    }
+
+    #[test]
+    fn requested_archive_selection_keeps_malformed_names_fatal() {
+        for name in [
+            "v2026.09.08-planes-readsb-prod-4.tar",
+            "v2026.9.08-planes-readsb-prod-0.tar",
+            "v2026.09.08-planes-readsb-mlat-0.tar",
+        ] {
+            let dir = directory();
+            fs::write(dir.join(format!("{TAG}.tar")), archive()).unwrap();
+            fs::write(dir.join(name), b"malformed candidate").unwrap();
+            let error = local_releases(&[dir], DAYS, false).unwrap_err();
+            assert!(error.0.contains("not a canonical adsb.lol archive filename"));
+        }
     }
 
     #[test]
@@ -442,13 +469,13 @@ mod tests {
             // A missing .ab can still leave complete member padding or one zero
             // block in .aa; neither establishes a complete archive.
             fs::write(dir.join(format!("{TAG}.tar.aa")), &bytes[..end]).unwrap();
-            let local = local_releases(&[dir]).unwrap().remove(0);
+            let local = local_releases(&[dir], DAYS, true).unwrap().remove(0);
             assert!(local.ingest(&spec(), context(), &|_| {}).is_err(), "accepted {end} of {} bytes", bytes.len());
         }
         let dir = directory();
         fs::write(dir.join(format!("{TAG}.tar.aa")), &bytes).unwrap();
         fs::write(dir.join(format!("{TAG}.tar.ab")), b"unconsumed later part").unwrap();
-        let local = local_releases(&[dir]).unwrap().remove(0);
+        let local = local_releases(&[dir], DAYS, true).unwrap().remove(0);
         assert!(local.ingest(&spec(), context(), &|_| {}).unwrap_err().0.contains("nonzero data after its end marker"));
     }
 
@@ -457,7 +484,7 @@ mod tests {
         let dir = directory();
         let path = dir.join(format!("{TAG}.tar"));
         fs::write(&path, archive()).unwrap();
-        let local = local_releases(std::slice::from_ref(&path)).unwrap().remove(0);
+        let local = local_releases(std::slice::from_ref(&path), DAYS, true).unwrap().remove(0);
         File::options().append(true).open(&path).unwrap().write_all(b"growth").unwrap();
         assert!(local.ingest(&spec(), context(), &|_| {}).unwrap_err().0.contains("size changed"));
 
@@ -484,12 +511,12 @@ mod tests {
             members.push(("trace_full_a1b2c3.json", gz(&pc12_json())));
             let path = directory().join(format!("{TAG}.tar"));
             fs::write(&path, tar_of(&members)).unwrap();
-            let local = local_releases(&[path]).unwrap().remove(0);
+            let local = local_releases(&[path], DAYS, true).unwrap().remove(0);
             assert!(local.ingest(&spec(), context(), &|_| {}).is_err());
         }
         let path = directory().join(format!("{TAG}.tar"));
         fs::write(&path, tar_of(&[("README.txt", readme().into_bytes())])).unwrap();
-        let local = local_releases(&[path]).unwrap().remove(0);
+        let local = local_releases(&[path], DAYS, true).unwrap().remove(0);
         assert!(local.ingest(&spec(), context(), &|_| {}).unwrap_err().0.contains("no trace members"));
     }
 }

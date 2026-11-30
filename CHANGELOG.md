@@ -19,6 +19,24 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+### Import requested offline archives beside unfinished unrelated downloads
+
+Select the requested UTC days and enabled feeds before validating local archive
+families. A complete requested main-feed archive can now be imported from a directory
+that also contains incomplete downloads for other days, a disabled MLAT-only feed,
+or conflicting revisions of an unrequested day. Canonical filename parsing still
+precedes selection, and all selected families retain their strict completeness,
+copy, size and revision checks. Cache formats and normal offline coverage rules
+are unchanged.
+
+The synthetic tar-to-cache regression compares exact aircraft legs from the ordinary
+offline fetch path with direct ingestion, verifies that unrelated days are not
+cached, and restores strict failures before cache publication when those days or
+feeds become selected. A malformed-name control and the existing strict family
+tests cover rejection behavior. Independent source review completed; native tests,
+formatting, Clippy and workspace checks could not run after the execution environment
+became unavailable again. No live archive or location-accuracy result is claimed.
+
 ### Adopt richer partial weather responses during cache repair
 
 Online repair previously kept a cached partial response whenever the fresh response
