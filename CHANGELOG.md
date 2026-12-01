@@ -27,6 +27,20 @@ at that commit, not per-change commits.
 
 - ADS-B release discovery now records whether GitHub was queried after the publication window closed. A copied early listing can no longer hide a later feed because its file modification time changed. Existing listings remain readable offline and refresh on their next online lookup.
 
+### Recover weather from complementary omitted hourly rows
+
+Hourly weather recovery now retains valid sparse rows and single-hour contributors when neighboring
+cells jointly supply every required hour. Previously each cell had to contain at least two consecutive
+hourly rows before its observations could contribute, even though the same weather already worked
+when absent rows were represented by null values. Complete-column interpolation retains its strict
+contiguous axis; per-hour recovery still rejects missing combined brackets, duplicate or reversed rows,
+nonintegral timestamps and incompatible hourly phases.
+
+Pressure and surface regressions compare the physical profiles and certified envelopes of equivalent
+dense and sparse payloads. The public offline-cache regression now covers both encodings and retains
+its independent known-wind checks. Source review, an independent row-selection reproduction and
+`git diff --check` passed; native Rust execution remains unavailable in this environment.
+
 ### Preserve physical flight support after hourly weather recovery
 
 Weather reconstructed from complementary partial grid cells now certifies its complete sound-speed

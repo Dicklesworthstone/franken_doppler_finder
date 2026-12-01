@@ -1923,6 +1923,12 @@ no usable observations or their hourly phases cannot be combined, complete cells
 interpolation. Without complete cells, an uncovered edge or interior hour or incompatible partial time
 axes still invokes the existing fallback sources and warnings. An incorrect location count is refused.
 
+This recovery also accepts omitted hourly rows, including a cell with only one observed hour.
+Sparse rows must remain ordered on a whole-hour cadence, and their combined observations must
+supply every required interpolation bracket. Complete-column interpolation still requires its
+original contiguous axis. Omitting unavailable rows therefore retains the same measured weather
+as keeping those rows with missing values, without interpolating across an uncovered hour.
+
 Reports identify the partial hourly grid, its complete-cell count and retained cell-hours. The recovered
 profile does not extend beyond its supported times. It also retains certified sound-speed and wind
 bounds from every contributing hourly slice, including the rounding allowance for temporal interpolation.

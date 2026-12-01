@@ -240,7 +240,9 @@ fn pressure_wind(speed: f64, direction: f64) -> Option<(f64, f64)> {
     }
 }
 
-fn times_of(h: &serde_json::Value) -> Result<Vec<f64>, DataError> {
+/// Present hourly rows may omit unavailable observations. Only per-hour recovery
+/// can combine these sparse axes; complete-column interpolation still needs `times_of`.
+fn observed_times_of(h: &serde_json::Value) -> Result<Vec<f64>, DataError> {
     let times: Vec<f64> = h
         .get("time")
         .and_then(|t| t.as_array())
@@ -252,6 +254,17 @@ fn times_of(h: &serde_json::Value) -> Result<Vec<f64>, DataError> {
                 .ok_or_else(|| DataError::new("open-meteo: invalid hourly timestamp"))
         })
         .collect::<Result<_, _>>()?;
+    if times.windows(2).any(|p| {
+        let gap = p[1] - p[0];
+        gap <= 0.0 || gap % 3600.0 != 0.0
+    }) {
+        return Err(DataError::new("open-meteo: non-hourly time axis"));
+    }
+    Ok(times)
+}
+
+fn times_of(h: &serde_json::Value) -> Result<Vec<f64>, DataError> {
+    let times = observed_times_of(h)?;
     if times.len() < 2 {
         return Err(DataError::new("open-meteo: fewer than two hours"));
     }
@@ -564,7 +577,7 @@ fn model_grid_by_hour(
     }
     let mut hours: BTreeMap<i64, Vec<(usize, LocationProfiles)>> = BTreeMap::new();
     for (cell, loc) in locs.iter().enumerate() {
-        let Ok(times) = times_of(&loc["hourly"]) else {
+        let Ok(times) = observed_times_of(&loc["hourly"]) else {
             continue;
         };
         for (i, &t) in times.iter().enumerate() {
@@ -2016,6 +2029,101 @@ mod tests {
         cell
     }
 
+    fn retain_hourly_rows(cell: &mut serde_json::Value, rows: &[usize]) {
+        for values in cell["hourly"].as_object_mut().unwrap().values_mut() {
+            let original = values.as_array().unwrap();
+            let selected = rows.iter().map(|&i| original[i].clone()).collect();
+            *values = serde_json::Value::Array(selected);
+        }
+    }
+
+    fn complementary_row_grid(day: i64, sparse: bool) -> serde_json::Value {
+        let mut near = constant_pressure_cell(day, 30.0, 20.0);
+        let mut far = constant_pressure_cell(day, 10.0, 5.0);
+        near["hourly"]["temperature_2m"][1] = serde_json::Value::Null;
+        for hour in [0, 2] {
+            far["hourly"]["temperature_2m"][hour] = serde_json::Value::Null;
+        }
+        if sparse {
+            retain_hourly_rows(&mut near, &[0, 2]);
+            retain_hourly_rows(&mut far, &[1]);
+        }
+        serde_json::json!([near, far])
+    }
+
+    #[test]
+    fn complementary_omitted_rows_preserve_observed_pressure_and_surface_weather() {
+        let day = fdop_types::time::unix_from_utc(2026, 9, 8, 0, 0, 0.0);
+        for levels in [false, true] {
+            let parse = |sparse| {
+                parse_om_grid(
+                    complementary_row_grid(day as i64, sparse),
+                    &[0.0],
+                    &[0.0, 1.0],
+                    day + 900.0,
+                    day + 6300.0,
+                    levels,
+                )
+                .unwrap()
+            };
+            let (dense, sparse) = (parse(false), parse(true));
+            // No complete cell exists: the single middle row from the far cell
+            // supplies the only safe bridge between the near cell's observations.
+            assert_eq!(sparse.partial_quality(), Some((0, 3)));
+            assert!(sparse.warnings[0].contains("3 of 6 observed cell-hours"));
+            let bounds = sparse.atmo.medium_bounds().unwrap();
+            assert_eq!(Some(bounds), dense.atmo.medium_bounds());
+            for hour in [0.0, 0.25, 0.5, 1.0, 1.75, 2.0] {
+                for (za, zb) in [(30.0, 30.0), (30.0, 5000.0), (5000.0, 30.0)] {
+                    let t = day + hour * 3600.0;
+                    let actual = sparse.medium(0.0, 0.25, t, za, zb);
+                    assert_eq!(actual, dense.medium(0.0, 0.25, t, za, zb));
+                    assert_enclosed(bounds, actual);
+                }
+            }
+            for t in [day.next_down(), (day + 7200.0).next_up()] {
+                assert!(sparse.medium(0.0, 0.25, t, 30.0, 5000.0).c.is_nan());
+            }
+        }
+    }
+
+    #[test]
+    fn omitted_rows_still_require_every_bracket_and_valid_hourly_axes() {
+        let day = fdop_types::time::unix_from_utc(2026, 9, 8, 0, 0, 0.0) as i64;
+        for levels in [false, true] {
+            let parse = |cells| {
+                parse_om_grid(
+                    cells,
+                    &[0.0],
+                    &[0.0, 1.0],
+                    day as f64 + 900.0,
+                    day as f64 + 6300.0,
+                    levels,
+                )
+            };
+            for missing in 0..3 {
+                let mut cells = complementary_row_grid(day, true);
+                match missing {
+                    0 => retain_hourly_rows(&mut cells[0], &[1]),
+                    1 => retain_hourly_rows(&mut cells[1], &[]),
+                    _ => retain_hourly_rows(&mut cells[0], &[0]),
+                }
+                assert!(parse(cells).is_err(), "missing bracket {missing}");
+            }
+            for (cell, times) in [
+                (0, serde_json::json!([day, day])),
+                (0, serde_json::json!([day + 7200, day])),
+                (0, serde_json::json!([day, day + 7201])),
+                (1, serde_json::json!([day as f64 + 3600.5])),
+                (1, serde_json::json!([day + 5400])),
+            ] {
+                let mut cells = complementary_row_grid(day, true);
+                cells[cell]["hourly"]["time"] = times;
+                assert!(parse(cells).is_err(), "invalid axis in cell {cell}");
+            }
+        }
+    }
+
     #[test]
     fn partial_pressure_grid_retains_observed_hours_beside_complete_cells() {
         let day = fdop_types::time::unix_from_utc(2026, 9, 8, 0, 0, 0.0);
@@ -2249,24 +2357,32 @@ mod tests {
         let url = format!(
             "{OM_HIST_FORECAST}?latitude=0.000,0.000,0.000&longitude=0.000,1.000,2.000&start_date=2026-09-08&end_date=2026-09-08&hourly={vars}&wind_speed_unit=ms&timeformat=unixtime&timezone=GMT"
         );
-        let (dir, path) = weather_test_cache(&url, "complementary-hours");
-        let bytes = serde_json::to_vec(&staggered_pressure_grid(day as i64)).unwrap();
-        std::fs::write(&path, &bytes).unwrap();
-        let weather = fetch_atmosphere(
-            &BBox::new(0.0, 0.0, 0.0, 2.0),
-            day + 900.0,
-            day + 6300.0,
-            &dir,
-            true,
-        );
-        assert!(weather.winds_aloft);
-        assert!(weather.atmo.describe().contains("partial hourly grid"));
-        assert_eq!(weather.warnings.len(), 1);
-        let m = weather.atmo.medium(0.0, 0.5, day + 900.0, 30.0, 5000.0);
-        assert_enclosed(weather.atmo.medium_bounds().unwrap(), m);
-        assert!((m.wind_e - 13.95).abs() < 1e-10);
-        assert!((m.wind_n - 4.05).abs() < 1e-10);
-        assert_eq!(std::fs::read(path).unwrap(), bytes);
+        for sparse in [false, true] {
+            let (dir, path) = weather_test_cache(&url, "complementary-hours");
+            let mut cells = staggered_pressure_grid(day as i64);
+            if sparse {
+                for (i, cell) in cells.as_array_mut().unwrap().iter_mut().enumerate() {
+                    retain_hourly_rows(cell, &(0..3).filter(|&row| row != i).collect::<Vec<_>>());
+                }
+            }
+            let bytes = serde_json::to_vec(&cells).unwrap();
+            std::fs::write(&path, &bytes).unwrap();
+            let weather = fetch_atmosphere(
+                &BBox::new(0.0, 0.0, 0.0, 2.0),
+                day + 900.0,
+                day + 6300.0,
+                &dir,
+                true,
+            );
+            assert!(weather.winds_aloft);
+            assert!(weather.atmo.describe().contains("partial hourly grid"));
+            assert_eq!(weather.warnings.len(), 1);
+            let m = weather.atmo.medium(0.0, 0.5, day + 900.0, 30.0, 5000.0);
+            assert_enclosed(weather.atmo.medium_bounds().unwrap(), m);
+            assert!((m.wind_e - 13.95).abs() < 1e-10);
+            assert!((m.wind_n - 4.05).abs() < 1e-10);
+            assert_eq!(std::fs::read(path).unwrap(), bytes);
+        }
     }
 
     fn staggered_surface_grid(day: i64) -> serde_json::Value {
