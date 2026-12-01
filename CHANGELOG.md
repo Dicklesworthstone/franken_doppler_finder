@@ -27,6 +27,23 @@ at that commit, not per-change commits.
 
 - ADS-B release discovery now records whether GitHub was queried after the publication window closed. A copied early listing can no longer hide a later feed because its file modification time changed. Existing listings remain readable offline and refresh on their next online lookup.
 
+### Recover a flight crossing overlapping regional caches
+
+A wider offline search can now reconnect a flight that left and returned to one cached region
+when another original cached leg supplies the whole missing span. Previously the generic
+same-store separation rule retained overlapping models and aborted the fetch despite complete
+observations. Regional unions now require explicit clipping markers, fresh matching endpoint
+positions and one original uninterrupted donor; conflicting identities and eligible flight
+boundaries remain protected. Ordinary cross-day merging is unchanged, and unresolved overlaps
+still fail rather than supplying duplicate aircraft evidence.
+
+An offline tar-to-cache-to-fetch regression compares all 15 recovered observations with a
+full-region ingest and preserves distinct flights. Additional cases cover three visits, source
+order, incomplete donor spans, stale or conflicting endpoints, identities and flight boundaries.
+Independent source review and `git diff --check` passed. Native tests, Clippy and release selftest
+remain unverified after the build environment disconnected; no real-recording accuracy or
+end-to-end timing improvement is claimed.
+
 ### Recover broadened aircraft tones within the original slope scan
 
 A longer measurement window can spread an ordinary chirp into the tracer's noise reference,

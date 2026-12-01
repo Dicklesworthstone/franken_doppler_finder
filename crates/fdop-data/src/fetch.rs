@@ -15,7 +15,7 @@ use crate::DataError;
 use crate::adsblol::{
     DayRelease, Feed, find_day_releases_for_fetch_cached, find_staging_release_for_fetch_cached,
 };
-use crate::build::{build_day_store, merge_stores};
+use crate::build::{build_day_store, merge_regional_stores, merge_stores};
 use crate::ingest::{
     DayContext, IngestProgress, IngestSpec, IngestStats, RawAircraft, ingest_day_reader,
 };
@@ -494,12 +494,10 @@ impl CachedDay {
                         Ok(store)
                     })
                     .collect::<std::io::Result<Vec<_>>>()?;
-                let mut merged = merge_stores(stores, DAY_JOIN_GAP_S);
-                // The day merger deliberately keeps separate legs from the same
-                // input store. A regional visit split around an excursion can
-                // therefore survive beside another region's continuous copy.
+                let mut merged = merge_regional_stores(stores, DAY_JOIN_GAP_S);
+                // Independently witnessed spans may reconnect clipped visits.
                 // Search treats separate models as independent aircraft: refuse
-                // any overlap the existing merger could not safely reconcile.
+                // every overlap whose provenance could not prove that connection.
                 let mut ends = HashMap::new();
                 for leg in &merged.legs {
                     if let Some(end) = ends.insert(leg.icao.as_str(), leg.t1())
@@ -7494,7 +7492,7 @@ mod tests {
     }
 
     #[test]
-    fn regional_cache_union_refuses_overlapping_visits_but_keeps_distinct_flights() {
+    fn regional_cache_union_recovers_bridged_visits_but_keeps_distinct_flights() {
         use crate::ingest::tests::{T0, gz, tar_of};
         for new_flight in [false, true] {
             let cache = local_archive_fixture_dir("regional-visits");
@@ -7560,18 +7558,16 @@ mod tests {
                     ..Default::default()
                 },
             );
+            let got = result.unwrap();
+            let expected = build(want.bbox).filtered(&want.bbox, want.t_start, want.t_end);
+            assert_eq!(got.legs.len(), if new_flight { 2 } else { 1 });
+            assert_eq!(got.n_points(), 15);
+            assert_eq!(got.legs.len(), expected.legs.len());
+            for (actual, expected) in got.legs.iter().zip(&expected.legs) {
+                assert_eq!(actual.points, expected.points);
+            }
             if new_flight {
-                let got = result.unwrap();
-                assert_eq!(got.legs.len(), 2);
-                assert_eq!(got.n_points(), 15);
                 assert!(got.legs[0].t1() < got.legs[1].t0());
-            } else {
-                let error = result.unwrap_err().to_string();
-                assert!(
-                    error.contains("regional cache union")
-                        && error.contains("overlapping flight legs for aircraft 000005"),
-                    "{error}"
-                );
             }
         }
     }

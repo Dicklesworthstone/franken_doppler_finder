@@ -754,6 +754,82 @@ struct StoreMerge {
     feed_ranks: Vec<Option<u8>>,
 }
 
+/// Original retained legs, before duplicate selection removes their clipping hints.
+/// Only regional unions need these: a donor's complete span can prove coverage
+/// through another region's excursion, while a merged envelope alone cannot.
+struct RegionalSpan {
+    store: usize,
+    points: std::ops::Range<usize>,
+}
+
+struct StoreGroup {
+    stores: Vec<usize>,
+    leg: FlightLeg,
+    merge: Option<StoreMerge>,
+    regional_spans: Vec<RegionalSpan>,
+}
+
+fn regional_identity_agrees(a: &FlightLeg, b: &FlightLeg) -> bool {
+    (a.reg.is_empty() || b.reg.is_empty() || a.reg == b.reg)
+        && (a.engine == EngineClass::Unknown || b.engine == EngineClass::Unknown || a.typ == b.typ)
+}
+
+fn regional_rejoin(
+    store: usize,
+    incoming: &FlightLeg,
+    group: &FlightLeg,
+    spans: &[RegionalSpan],
+    boundaries: &BoundaryEvents,
+) -> bool {
+    let Some(previous) = spans.iter().rev().find(|span| span.store == store) else {
+        return false;
+    };
+    let (Some(before), Some(after)) = (
+        group.points[previous.points.clone()].last(),
+        incoming.points.first(),
+    ) else {
+        return false;
+    };
+    let gap = after.t - before.t;
+    if !gap.is_finite()
+        || gap <= 0.0
+        || ![before.lat, before.lon, after.lat, after.lon]
+            .into_iter()
+            .all(f64::is_finite)
+        || before.flags & pt_flags::CLIPPED_AFTER == 0
+        || after.flags & pt_flags::CLIPPED_BEFORE == 0
+        || (gap >= NEW_LEG_MIN_GAP_S && boundaries.between(before.t, after.t))
+    {
+        return false;
+    }
+    let witnessed = |points: &[TrackPoint], point: &TrackPoint| {
+        if point.flags & pt_flags::STALE != 0 {
+            return false;
+        }
+        let start = points.partition_point(|p| p.t < point.t - DEDUPE_S);
+        points[start..]
+            .iter()
+            .take_while(|p| p.t - point.t < DEDUPE_S)
+            .any(|p| {
+                (p.t - point.t).abs() < DEDUPE_S
+                    && p.flags & pt_flags::STALE == 0
+                    && p.lat == point.lat
+                    && p.lon == point.lon
+            })
+    };
+    spans.iter().filter(|span| span.store != store).any(|span| {
+        let points = &group.points[span.points.clone()];
+        points
+            .first()
+            .is_some_and(|p| p.t.is_finite() && p.t <= before.t)
+            && points
+                .last()
+                .is_some_and(|p| p.t.is_finite() && p.t >= after.t)
+            && witnessed(points, before)
+            && witnessed(points, after)
+    })
+}
+
 /// Prefer fresh reports inside the surviving original duplicate intervals, then non-MLAT
 /// positions and the established feed preference when both origins are known. A mixed/unknown origin supplies
 /// no feed tie-break. Keep the exact legacy representative when quality ties: a report
@@ -869,6 +945,16 @@ fn dedupe_store_points(
 /// prefer fresh over stale/estimated positions, then non-MLAT points, then prod/staging over
 /// mlat when both original feeds are unambiguous. Keys are re-assigned `{icao}_{YYYYMMDD}_{n}`.
 pub fn merge_stores(stores: Vec<TrackStore>, join_gap_s: f64) -> TrackStore {
+    merge_stores_inner(stores, join_gap_s, false)
+}
+
+/// Reconcile certified views of the same release. Only independently witnessed
+/// retained coverage can bridge repeated visits from one input region.
+pub(crate) fn merge_regional_stores(stores: Vec<TrackStore>, join_gap_s: f64) -> TrackStore {
+    merge_stores_inner(stores, join_gap_s, true)
+}
+
+fn merge_stores_inner(stores: Vec<TrackStore>, join_gap_s: f64, regional: bool) -> TrackStore {
     let mut meta = match stores.first() {
         Some(s) => s.meta.clone(),
         None => {
@@ -938,13 +1024,18 @@ pub fn merge_stores(stores: Vec<TrackStore>, join_gap_s: f64) -> TrackStore {
     for (icao, mut legs) in by_icao {
         let boundaries = leg_boundaries.get_mut(&icao).unwrap();
         legs.sort_by(|a, b| a.1.t0().total_cmp(&b.1.t0()));
-        // groups: (set of store ids, leg, original representatives and point origins).
         // Allocate bookkeeping only for an actual join. It preserves the old join boundaries,
         // duplicate groups and exact-timestamp payloads while raw points stay available for
         // quality selection. An unjoined leg keeps its original allocation and skips this pass.
-        let mut groups: Vec<(Vec<usize>, FlightLeg, Option<StoreMerge>)> = Vec::new();
+        let mut groups: Vec<StoreGroup> = Vec::new();
         for (si, l) in legs {
-            if let Some((ids, g, merge)) = groups.last_mut() {
+            if let Some(StoreGroup {
+                stores: ids,
+                leg: g,
+                merge,
+                regional_spans: spans,
+            }) = groups.last_mut()
+            {
                 let last_t = merge.as_ref().map_or_else(
                     || g.t1(),
                     |m| m.anchors.last().map_or(f64::NAN, |&i| g.points[i].t),
@@ -976,10 +1067,26 @@ pub fn merge_stores(stores: Vec<TrackStore>, join_gap_s: f64) -> TrackStore {
                         }
                         _ => false,
                     };
-                if overlap_or_close && !new_leg && covered_gap && !ids.contains(&si) {
+                let seen = ids.contains(&si);
+                let can_rejoin =
+                    regional && seen && gap <= 0.0 && regional_rejoin(si, &l, g, spans, boundaries);
+                if overlap_or_close
+                    && !new_leg
+                    && covered_gap
+                    && (!regional || regional_identity_agrees(g, &l))
+                    && (!seen || can_rejoin)
+                {
                     joins += 1;
-                    ids.push(si);
+                    if !seen {
+                        ids.push(si);
+                    }
                     let previous_len = g.points.len();
+                    if regional {
+                        spans.push(RegionalSpan {
+                            store: si,
+                            points: previous_len..previous_len + l.points.len(),
+                        });
+                    }
                     let merge = merge.get_or_insert_with(|| StoreMerge {
                         anchors: (0..previous_len).collect(),
                         feed_ranks: vec![Feed::from_label(&g.source).map(Feed::rank); previous_len],
@@ -1018,10 +1125,26 @@ pub fn merge_stores(stores: Vec<TrackStore>, join_gap_s: f64) -> TrackStore {
                     continue;
                 }
             }
-            groups.push((vec![si], l, None));
+            let spans = if regional {
+                vec![RegionalSpan {
+                    store: si,
+                    points: 0..l.points.len(),
+                }]
+            } else {
+                Vec::new()
+            };
+            groups.push(StoreGroup {
+                stores: vec![si],
+                leg: l,
+                merge: None,
+                regional_spans: spans,
+            });
         }
         let mut n = 0;
-        for (_, mut g, merge) in groups {
+        for StoreGroup {
+            leg: mut g, merge, ..
+        } in groups
+        {
             if let Some(merge) = merge {
                 let mut duplicate_times = HashMap::new();
                 g.points =
@@ -2951,6 +3074,135 @@ mod tests {
                 engine: EngineClass::Turboprop,
                 points,
             }],
+        }
+    }
+
+    fn regional_visit_stores() -> (TrackStore, TrackStore) {
+        let points: Vec<_> = (0..13)
+            .map(|i| {
+                let mut p = merge_test_point(i as f64 * 10.0, 0);
+                p.lat = 0.1;
+                p.lon = 0.1 + p.t * 90.0 / 111_320.0;
+                p
+            })
+            .collect();
+        let full = merge_test_store(points, "continuous");
+        let mut visits = full.clone();
+        visits.legs.clear();
+        for (i, start) in [0, 5, 10].into_iter().enumerate() {
+            let mut leg = full.legs[0].clone();
+            leg.key = format!("visit{i}");
+            leg.points = leg.points[start..start + 3].to_vec();
+            if i > 0 {
+                leg.points[0].flags |= pt_flags::CLIPPED_BEFORE;
+            }
+            if i < 2 {
+                leg.points[2].flags |= pt_flags::CLIPPED_AFTER;
+            }
+            visits.legs.push(leg);
+        }
+        (visits, full)
+    }
+
+    #[test]
+    fn regional_merge_recovers_three_witnessed_visits_in_either_order() {
+        for reverse in [false, true] {
+            let (visits, full) = regional_visit_stores();
+            let expected = full.legs[0].points.clone();
+            let mut stores = vec![visits, full];
+            if reverse {
+                stores.reverse();
+            }
+            assert_eq!(merge_stores(stores.clone(), 300.0).legs.len(), 3);
+            let merged = merge_regional_stores(stores, 300.0);
+            assert_eq!(merged.legs.len(), 1);
+            assert_eq!(merged.legs[0].points, expected);
+            assert_eq!(merged.meta.stats["cross_store_joins"], 3);
+        }
+    }
+
+    #[test]
+    fn regional_rejoin_requires_original_span_and_fresh_matching_positions() {
+        for problem in [
+            "stitched_span",
+            "position",
+            "stale",
+            "unclipped",
+            "ground",
+            "new_leg",
+        ] {
+            for reverse in [false, true] {
+                let (mut visits, mut full) = regional_visit_stores();
+                let mut extra = Vec::new();
+                match problem {
+                    "stitched_span" => {
+                        // These two donors merge into a continuous envelope, but
+                        // neither original leg spans the first clipped excursion.
+                        let mut tail = full.clone();
+                        tail.legs[0].points = tail.legs[0].points[4..].to_vec();
+                        full.legs[0].points.truncate(5);
+                        extra.push(tail);
+                    }
+                    "position" => full.legs[0].points[5].lon += 0.01,
+                    "stale" => full.legs[0].points[5].flags |= pt_flags::STALE,
+                    "unclipped" => visits.legs[1].points[0].flags &= !pt_flags::CLIPPED_BEFORE,
+                    "ground" | "new_leg" => {
+                        // Exact boundary metadata survives even without a
+                        // retained report at its time, inside the cropped gap.
+                        let mut boundaries = BoundaryEvents::default();
+                        boundaries.push(35.0, problem == "ground");
+                        visits.meta.stats["leg_boundaries"] =
+                            serde_json::json!({"abc123": boundaries});
+                    }
+                    _ => unreachable!(),
+                }
+                let mut stores = vec![visits, full];
+                stores.extend(extra);
+                if reverse {
+                    stores.reverse();
+                }
+                let merged = merge_regional_stores(stores, 300.0);
+                assert!(
+                    merged.legs.len() > 1,
+                    "{problem}, reverse={reverse}: unproved visits must stay separate"
+                );
+                assert!(
+                    merged
+                        .legs
+                        .windows(2)
+                        .any(|pair| pair[1].t0() <= pair[0].t1()),
+                    "{problem}, reverse={reverse}: fetch must still see the ambiguous overlap"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn regional_merge_preserves_disjoint_flights_and_refuses_conflicting_identity() {
+        for problem in ["registration", "type", "disjoint"] {
+            for reverse in [false, true] {
+                let (visits, mut full) = regional_visit_stores();
+                match problem {
+                    "registration" => full.legs[0].reg = "DIFFERENT".into(),
+                    "type" => {
+                        full.legs[0].typ = "C172".into();
+                        full.legs[0].engine = EngineClass::Piston;
+                    }
+                    "disjoint" => {
+                        for p in &mut full.legs[0].points {
+                            p.t += 1000.0;
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+                let mut stores = vec![visits, full];
+                if reverse {
+                    stores.reverse();
+                }
+                let merged = merge_regional_stores(stores, 300.0);
+                assert_eq!(merged.legs.len(), 4, "{problem}, reverse={reverse}");
+                assert_eq!(merged.n_points(), 22, "no input leg may be discarded");
+            }
         }
     }
 

@@ -1720,8 +1720,12 @@ If no single cache covers the request, compatible completed regional `.fdtrk` st
 together, including offline without raw checkpoints or release listings. Their recorded rectangles must
 cover the entire request, and each store must cover its whole time interval with matching release tags,
 feed/jet policy and verified boundary support. Existing merge rules reconcile observations after geoid
-adjustment; unresolved overlapping legs of one aircraft cause an error. This reuse does not rewrite the
-source files. A request without sufficient compatible cached coverage still needs archive data.
+adjustment. A flight split into separate visits to one cached region can be reconnected when one
+original leg from another region spans the excursion and supplies fresh matching observations at
+both endpoints. The visits must retain their clipping markers, compatible aircraft identities and
+no eligible ground or new-flight boundary. Several partial donors cannot establish that connection
+merely through their combined time span. Unresolved overlapping legs of one aircraft still cause an
+error. This reuse does not rewrite the source files. A request without sufficient compatible cached coverage still needs archive data.
 
 Cached day stores are scanned one leg at a time to summarize each aircraft across all requested days,
 then rewound on the same open files to retain every leg of aircraft that may intersect the requested
