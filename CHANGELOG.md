@@ -27,6 +27,20 @@ at that commit, not per-change commits.
 
 - ADS-B release discovery now records whether GitHub was queried after the publication window closed. A copied early listing can no longer hide a later feed because its file modification time changed. Existing listings remain readable offline and refresh on their next online lookup.
 
+### Recover through staging when an archive contains no aircraft traces
+
+A structurally valid tar with no recognized trace members no longer certifies an empty ADS-B feed.
+The shared ingest validator now rejects it before checkpoint publication and when loading known-zero
+raw or processed caches. This lets the existing prod-to-staging recovery run. A parsed empty trace
+or an archive with no aircraft selected for the requested region remains valid; legacy caches without
+source counters retain their existing handling.
+
+The existing staging-recovery regression now includes README-only prod archives for ordinary and
+jet-inclusive catalogues, checking restored geometry, no invalid prod checkpoint, offline reuse and
+a successful later prod retry. Ingest and cache regressions cover zero-member sources and valid empty
+selections. Independent source review and `git diff --check` passed; native execution remains unverified
+because the execution environment repeatedly disconnected.
+
 ### Recover a flight crossing overlapping regional caches
 
 A wider offline search can now reconnect a flight that left and returned to one cached region

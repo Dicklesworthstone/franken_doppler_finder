@@ -1809,6 +1809,13 @@ bypass that lookup, and settled whole-tar metadata remains reusable. Archive par
 tar or a contiguous split sequence; checksum sidecars are ignored, and missing, duplicate, empty or
 unfinished parts are rejected. Offline runs use valid cached listings and retain missing-feed warnings.
 
+A complete archive must also contain at least one recognized aircraft trace member. An empty tar,
+a README-only archive or unrelated JSON cannot establish aircraft coverage. A readable trace with no
+aircraft selected in the requested region remains valid. A failed prod archive can use the existing
+staging recovery instead of publishing a false empty catalogue. Raw and processed caches that explicitly
+record zero source trace members are rejected; legacy caches without those counters keep their existing
+handling.
+
 An ingested archive is complete only after both tar end blocks and the entire transport have been
 read. Each downloaded part must deliver exactly the byte count in the release listing, including
 any resumed transfer and zero padding. A size mismatch prevents publication of the raw feed checkpoint

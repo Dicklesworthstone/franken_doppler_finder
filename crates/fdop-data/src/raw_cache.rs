@@ -1089,11 +1089,12 @@ pub(crate) mod tests {
         );
         assert_eq!(leg_bits(&a.leg_boundaries), leg_bits(&b.leg_boundaries));
 
-        // Missing data and a completely ingested empty feed are distinct states.
+        // A parsed trace with no selected aircraft remains a completed ingest.
         let empty = (
             Vec::new(),
             IngestStats {
                 bytes: 1024,
+                members: 1,
                 ..Default::default()
             },
         );
@@ -1163,6 +1164,7 @@ pub(crate) mod tests {
             "aircraft shape",
             "stats shape",
             "all traces unreadable",
+            "no trace members",
             "truncated",
             "trailing",
             "temporary",
@@ -1209,6 +1211,11 @@ pub(crate) mod tests {
                     payload["aircraft"] = serde_json::json!([]);
                     payload["stats"]["parse_errors"] = payload["stats"]["members"].clone();
                 }
+                "no trace members" => {
+                    payload["aircraft"] = serde_json::json!([]);
+                    payload["stats"]["members"] = serde_json::json!(0);
+                    payload["stats"]["parse_errors"] = serde_json::json!(0);
+                }
                 _ => {}
             }
             let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
@@ -1232,7 +1239,7 @@ pub(crate) mod tests {
                 };
                 std::fs::write(path, bytes).unwrap();
             }
-            if problem == "all traces unreadable" {
+            if matches!(problem, "all traces unreadable" | "no trace members") {
                 assert!(load(&f.dir, &f.releases[0], &f.spec, f.context).is_err());
             }
             let recovered = recovery_releases(&f.dir, &[], f.context, true);

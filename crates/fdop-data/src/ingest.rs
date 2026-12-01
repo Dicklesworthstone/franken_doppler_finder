@@ -199,9 +199,12 @@ pub struct IngestStats {
     pub points_kept: u64,
 }
 
-/// A readable trace can lie entirely outside the requested window. A feed whose
-/// every trace failed parsing supplies no evidence about aircraft in that window.
+/// A readable trace can lie entirely outside the requested window. A feed with no
+/// trace members, or whose every trace failed parsing, supplies no aircraft coverage.
 pub(crate) fn validate_trace_counts(members: u64, parse_errors: u64) -> Result<(), DataError> {
+    if members == 0 {
+        return Err(DataError("ADS-B trace archive contains no trace members".into()));
+    }
     if parse_errors > 0 && parse_errors >= members {
         return Err(DataError(format!(
             "unreadable ADS-B trace archive: {parse_errors} parse errors for {members} trace members"
@@ -1168,10 +1171,39 @@ pub(crate) mod tests {
             assert_eq!(stats.members, 1);
             assert_eq!(stats.bytes, bytes.len() as u64);
         }
-        let empty = tar_of(&[]);
+        let empty = tar_of(&[("trace_full_~123456.json", gz(r#"{"trace":[]}"#))]);
         let (aircraft, stats) = ingest_reader(empty.as_slice(), "prod", &spec(), &|_| {}).unwrap();
         assert!(aircraft.is_empty());
+        assert_eq!((stats.members, stats.parse_errors), (1, 0));
         assert_eq!(stats.bytes, empty.len() as u64);
+    }
+
+    #[test]
+    fn tar_without_aircraft_trace_members_cannot_establish_a_feed() {
+        for members in [
+            vec![],
+            vec![("README.txt", b"A structurally complete archive".to_vec())],
+            vec![("status.json", br#"{"trace":[]}"#.to_vec())],
+        ] {
+            let bytes = tar_of(&members);
+            for day_cache in [false, true] {
+                let result = if day_cache {
+                    ingest_day_reader(
+                        bytes.as_slice(),
+                        "prod",
+                        &spec(),
+                        &|_| {},
+                        DayContext::new(T0, 300.0, 3600.0),
+                    )
+                } else {
+                    ingest_reader(bytes.as_slice(), "prod", &spec(), &|_| {})
+                };
+                assert!(
+                    result.unwrap_err().to_string().contains("contains no trace members"),
+                    "day_cache={day_cache}"
+                );
+            }
+        }
     }
 
     #[test]

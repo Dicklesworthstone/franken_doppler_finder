@@ -3573,9 +3573,11 @@ mod tests {
             (false, "truncated"),
             (false, "unreadable"),
             (false, "untimed"),
+            (false, "no_traces"),
             (true, "truncated"),
             (true, "unreadable"),
             (true, "untimed"),
+            (true, "no_traces"),
         ] {
             let f = offline_raw_fixture(Feed::Staging, include_jets);
             let prod = checkpoint_release(Feed::Prod, &f.archives[0]);
@@ -3586,7 +3588,11 @@ mod tests {
             } else {
                 r#"{"error":"trace unavailable"}"#.to_string()
             };
-            let corrupt_archive = tar_of(&[("trace_full_a1b2c3.json", gz(&corrupt_trace))]);
+            let corrupt_archive = if prod_failure == "no_traces" {
+                tar_of(&[("README.txt", b"Published without aircraft traces".to_vec())])
+            } else {
+                tar_of(&[("trace_full_a1b2c3.json", gz(&corrupt_trace))])
+            };
             let releases = [prod.clone(), f.releases[1].clone()];
             let calls = std::array::from_fn::<_, 3, _>(|_| AtomicUsize::new(0));
             let lookups = AtomicUsize::new(0);
@@ -3694,7 +3700,11 @@ mod tests {
                     .iter()
                     .any(|n| n.as_str().unwrap().contains(NO_MLATONLY))
             );
-            if prod_failure != "truncated" {
+            if prod_failure == "no_traces" {
+                assert!(notes.iter().any(|n| {
+                    n.as_str().unwrap().contains("contains no trace members")
+                }));
+            } else if prod_failure != "truncated" {
                 assert!(notes.iter().any(|n| {
                     n.as_str()
                         .unwrap()
@@ -7223,10 +7233,13 @@ mod tests {
         let (_, key) = bbox_key(&sp.bbox);
         let mut store = synthetic_store(&sp);
         store.legs.clear();
-        store.meta.stats["parse_errors"] = serde_json::json!(1);
-        store.save(&dir.join(format!("prod_{key}.fdtrk"))).unwrap();
         let opts = FetchOptions { offline: true, include_mlat: false, ..Default::default() };
-        assert!(fetch_window(&sp, &cache, &opts).unwrap_err().to_string().contains("offline, not cached"));
+        for (files, errors) in [(1, 1), (0, 0)] {
+            store.meta.stats["files"] = serde_json::json!(files);
+            store.meta.stats["parse_errors"] = serde_json::json!(errors);
+            store.save(&dir.join(format!("prod_{key}.fdtrk"))).unwrap();
+            assert!(fetch_window(&sp, &cache, &opts).unwrap_err().to_string().contains("offline, not cached"));
+        }
 
         let larger = IngestSpec { bbox: BBox::new(39.0, -75.0, 42.0, -72.0), ..sp };
         let (_, wider_key) = bbox_key(&larger.bbox);
