@@ -1924,7 +1924,11 @@ interpolation. Without complete cells, an uncovered edge or interior hour or inc
 axes still invokes the existing fallback sources and warnings. An incorrect location count is refused.
 
 Reports identify the partial hourly grid, its complete-cell count and retained cell-hours. The recovered
-profile does not extend beyond its supported times. Offline runs reuse the same cached response. Online
+profile does not extend beyond its supported times. It also retains certified sound-speed and wind
+bounds from every contributing hourly slice, including the rounding allowance for temporal interpolation.
+These bounds let the archive selection retain the physical source positions needed by warm-weather
+traces and let the search use its existing conservative geometry shortcuts. An invalid or uncertified
+slice leaves the whole provider unbounded. Offline runs reuse the same cached response. Online
 repair compares complete-cell counts first, then retained cell-hours: a refresh can restore additional
 observations without completing another cell. Equal or poorer responses preserve the existing cache;
 more complete cells retain priority over a larger collection of partial observations. Recovered surface

@@ -504,8 +504,8 @@ fn om_grid(
 
 /// Spatially supported hourly slices retain useful profiles from incomplete cells.
 /// Interpolate slowness and wind after spatial interpolation, never extend a cell's
-/// last valid sounding through its missing hours. The default unknown bounds keep
-/// search pruning conservative for this provider.
+/// last valid sounding through its missing hours. Each slice's certified envelope
+/// also bounds this temporal interpolation, including its floating-point rounding.
 struct HourlyModelGrid {
     slices: Vec<(f64, ScatteredAtmosphere)>,
     source: String,
@@ -538,6 +538,15 @@ impl Atmosphere for HourlyModelGrid {
 
     fn describe(&self) -> String {
         self.source.clone()
+    }
+
+    fn medium_bounds(&self) -> Option<MediumBounds> {
+        if self.slices.iter().any(|(t, _)| !t.is_finite())
+            || self.slices.windows(2).any(|w| w[1].0 - w[0].0 != 3600.0)
+        {
+            return None;
+        }
+        MediumBounds::interpolated(self.slices.iter().map(|(_, slice)| slice.medium_bounds()))
     }
 }
 
@@ -1390,6 +1399,17 @@ fn choose_atmosphere(
 mod tests {
     use super::*;
 
+    fn assert_enclosed(bounds: MediumBounds, medium: Medium) {
+        assert!(
+            (bounds.c[0]..=bounds.c[1]).contains(&medium.c),
+            "{medium:?} outside {bounds:?}"
+        );
+        assert!(
+            medium.wind_e.hypot(medium.wind_n) <= bounds.wind_max,
+            "{medium:?} outside {bounds:?}"
+        );
+    }
+
     #[test]
     fn lazy_fallbacks_keep_previous_wait_budget() {
         // Previously all sources started together. A fallback that could arrive
@@ -1434,6 +1454,44 @@ mod tests {
             "test soundings".into(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn hourly_bounds_require_supported_times_and_every_slice_certificate() {
+        let grid = |times: &[f64]| HourlyModelGrid {
+            slices: times.iter().map(|&t| (t, test_soundings())).collect(),
+            source: "test hourly grid".into(),
+        };
+        for times in [
+            vec![],
+            vec![f64::NAN],
+            vec![0.0, f64::INFINITY],
+            vec![0.0, 0.0],
+            vec![3600.0, 0.0],
+            vec![0.0, 7200.0],
+        ] {
+            assert!(grid(&times).medium_bounds().is_none(), "{times:?}");
+        }
+        let single = grid(&[0.0]);
+        assert_enclosed(
+            single.medium_bounds().unwrap(),
+            single.medium(0.0, 0.0, 0.0, 0.0, 5000.0),
+        );
+        for t in [0.0_f64.next_down(), 0.0_f64.next_up()] {
+            assert!(single.medium(0.0, 0.0, t, 0.0, 5000.0).c.is_nan());
+        }
+        let mut invalid = grid(&[0.0, 3600.0]);
+        assert!(invalid.medium_bounds().is_some());
+        invalid.slices[1].1 = ScatteredAtmosphere::new(
+            vec![(
+                0.0,
+                0.0,
+                vec![(3600.0, standard_levels(18.0, 0.0, 0.5, f64::NAN, 0.0))],
+            )],
+            "uncertified slice".into(),
+        )
+        .unwrap();
+        assert!(invalid.medium_bounds().is_none());
     }
 
     #[test]
@@ -1974,7 +2032,8 @@ mod tests {
         assert!(source.warnings[0].contains("1 of 2 grid cells"));
         assert!(source.warnings[0].contains("5 of 6 observed cell-hours"));
         assert!(source.describe().contains("partial hourly grid"));
-        assert!(source.atmo.medium_bounds().is_none());
+        let bounds = source.atmo.medium_bounds().unwrap();
+        assert_eq!(reordered.atmo.medium_bounds(), Some(bounds));
         // At 0.25 degrees the two equatorial distances are 1:3, above the
         // provider's 5 km floor. The independent inverse-square weights are 9:1.
         // A missing middle hour must use the far cell's observation, without
@@ -1989,6 +2048,7 @@ mod tests {
                 let t = day + hour * 3600.0;
                 for observed in [&source, &reordered] {
                     let got = observed.medium(0.0, 0.25, t, za, zb);
+                    assert_enclosed(bounds, got);
                     assert!((got.c - c).abs() < 1e-10, "hour={hour}: {got:?}");
                     assert!((got.wind_e - wind).abs() < 1e-10, "hour={hour}: {got:?}");
                     assert!(got.wind_n.abs() < 1e-10, "hour={hour}: {got:?}");
@@ -2099,7 +2159,7 @@ mod tests {
         assert_eq!(source.warnings.len(), 1);
         assert!(source.warnings[0].contains("6 of 9 observed cell-hours"));
         assert!(source.warnings[0].contains("no winds aloft"));
-        assert!(source.atmo.medium_bounds().is_none());
+        let bounds = source.atmo.medium_bounds().unwrap();
         // At longitude 0.5 on the equator, the retained station distances
         // independently give 9:1, 9:1 and 1:1 inverse-square weights by hour.
         let support = [
@@ -2136,6 +2196,7 @@ mod tests {
                 (-300.0, 11000.0),
             ] {
                 let m = source.medium(0.0, 0.5, day + hour * 3600.0, za, zb);
+                assert_enclosed(bounds, m);
                 assert!((m.c - c).abs() < 1e-10, "{hour}: {m:?}, c={c}");
                 assert!((m.wind_e - wind_e).abs() < 1e-10);
                 assert!((m.wind_n - wind_n).abs() < 1e-10);
@@ -2202,6 +2263,7 @@ mod tests {
         assert!(weather.atmo.describe().contains("partial hourly grid"));
         assert_eq!(weather.warnings.len(), 1);
         let m = weather.atmo.medium(0.0, 0.5, day + 900.0, 30.0, 5000.0);
+        assert_enclosed(weather.atmo.medium_bounds().unwrap(), m);
         assert!((m.wind_e - 13.95).abs() < 1e-10);
         assert!((m.wind_n - 4.05).abs() < 1e-10);
         assert_eq!(std::fs::read(path).unwrap(), bytes);
@@ -2254,7 +2316,7 @@ mod tests {
         );
         assert_eq!(source.warnings.len(), 1);
         assert!(source.warnings[0].contains("6 of 9 observed cell-hours"));
-        assert!(source.atmo.medium_bounds().is_none());
+        let bounds = source.atmo.medium_bounds().unwrap();
         // These equatorial station distances give 9:1, 9:1 and 1:1 weights.
         // Each observed surface temperature keeps its existing lapse profile.
         let support = [
@@ -2286,6 +2348,7 @@ mod tests {
                 let weight = hour - a as f64;
                 let expected_c = 1.0 / ((1.0 - weight) / sounds[a] + weight / sounds[a + 1]);
                 let got = source.medium(0.0, 0.5, day + hour * 3600.0, za, zb);
+                assert_enclosed(bounds, got);
                 assert!((got.c - expected_c).abs() < 1e-10, "hour={hour}: {got:?}");
                 assert!(
                     (got.wind_e - ((1.0 - weight) * winds[a][0] + weight * winds[a + 1][0])).abs()

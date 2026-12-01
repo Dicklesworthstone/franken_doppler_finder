@@ -27,6 +27,21 @@ at that commit, not per-change commits.
 
 - ADS-B release discovery now records whether GitHub was queried after the publication window closed. A copied early listing can no longer hide a later feed because its file modification time changed. Existing listings remain readable offline and refresh on their next online lookup.
 
+### Preserve physical flight support after hourly weather recovery
+
+Weather reconstructed from complementary partial grid cells now certifies its complete sound-speed
+and wind envelope. The certificate covers every retained hourly slice and the extra slowness/vector
+interpolation, with outward rounding. Previously this provider returned unknown bounds even when all
+contributing profiles were bounded, so warm-weather archive selection could omit the real aircraft's
+distant emission positions. Invalid or uncertified inputs still disable bounds; supported weather
+hours, interpolation values, evidence thresholds and confidence gates are unchanged.
+
+Regressions cover pressure and surface recovery, hourly interpolation and spatial/height queries. An
+offline pipeline regression loads a partially missing pressure cache and verifies that the recovered
+certificate retains physical source points lost by the fitted-coordinate crop. Independent arithmetic
+checks confirm the envelope and that geometric counterexample. Native Rust execution remains unverified
+in this session because the toolchain disappeared during execution-environment resets.
+
 ### Recover through staging when an archive contains no aircraft traces
 
 A structurally valid tar with no recognized trace members no longer certifies an empty ADS-B feed.

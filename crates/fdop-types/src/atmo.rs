@@ -63,6 +63,17 @@ pub struct MediumBounds {
 }
 
 impl MediumBounds {
+    /// Cover profiles evaluated directly or blended two at a time in slowness and wind.
+    /// Each blend must use a weight in `0..=1`, positive sound speeds inside the input
+    /// envelopes, and wind vectors within their magnitude bounds. The harmonic mean
+    /// stays between the sound-speed extrema; a convex wind blend stays inside the
+    /// largest wind envelope. Include rounding of the blend and the resulting norm.
+    /// Missing, invalid or empty input bounds return `None`; this does not certify
+    /// extrapolation or make an unsupported profile available.
+    pub fn interpolated(bounds: impl IntoIterator<Item = Option<Self>>) -> Option<Self> {
+        Self::cover(bounds, 64)
+    }
+
     fn checked(self) -> Option<Self> {
         (self.c[0] > 0.0
             && self.c[1] >= self.c[0]
@@ -704,6 +715,77 @@ mod tests {
             medium.wind_e.hypot(medium.wind_n) <= bounds.wind_max,
             "{medium:?} outside {bounds:?}"
         );
+    }
+
+    #[test]
+    fn interpolated_bounds_cover_harmonic_sound_and_cancelling_wind() {
+        let inputs = [
+            Medium {
+                c: 290.0,
+                wind_e: 30.0,
+                wind_n: 40.0,
+            },
+            Medium {
+                c: 370.0,
+                wind_e: -45.0,
+                wind_n: -60.0,
+            },
+        ];
+        let bounds = MediumBounds::interpolated(inputs.map(MediumBounds::uniform)).unwrap();
+        assert!(bounds.c[0] < 290.0 && bounds.c[1] > 370.0);
+        assert!(bounds.wind_max > 75.0);
+        for w in [0.0, f64::from_bits(1), 0.25, 0.4, 0.5, 1.0_f64.next_down(), 1.0] {
+            let [a, b] = inputs;
+            assert_enclosed(
+                bounds,
+                Medium {
+                    c: 1.0 / ((1.0 - w) / a.c + w / b.c),
+                    wind_e: (1.0 - w) * a.wind_e + w * b.wind_e,
+                    wind_n: (1.0 - w) * a.wind_n + w * b.wind_n,
+                },
+            );
+        }
+        let calm_inputs = [290.0, 370.0].map(|c| MediumBounds::uniform(Medium::still(c)));
+        let calm = MediumBounds::interpolated(calm_inputs).unwrap();
+        assert_eq!(calm.wind_max, 0.0);
+    }
+
+    #[test]
+    fn interpolated_bounds_require_every_input_certificate() {
+        let valid = MediumBounds {
+            c: [290.0, 370.0],
+            wind_max: 75.0,
+        };
+        assert!(MediumBounds::interpolated([]).is_none());
+        assert!(MediumBounds::interpolated([Some(valid), None]).is_none());
+        for invalid in [
+            MediumBounds {
+                c: [0.0, 370.0],
+                ..valid
+            },
+            MediumBounds {
+                c: [370.0, 290.0],
+                ..valid
+            },
+            MediumBounds {
+                c: [290.0, f64::INFINITY],
+                ..valid
+            },
+            MediumBounds {
+                c: [f64::NAN, 370.0],
+                ..valid
+            },
+            MediumBounds {
+                wind_max: -1.0,
+                ..valid
+            },
+            MediumBounds {
+                wind_max: f64::INFINITY,
+                ..valid
+            },
+        ] {
+            assert!(MediumBounds::interpolated([Some(valid), Some(invalid)]).is_none());
+        }
     }
 
     fn layered_column() -> Column {

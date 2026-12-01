@@ -5660,14 +5660,75 @@ mod tests {
 
     #[test]
     fn archive_catalogue_retains_physical_sources_in_a_warmer_medium() {
+        assert_warm_catalogue_retains_sources(365.0, Some(365.0));
+    }
+
+    #[test]
+    fn recovered_hourly_weather_retains_physical_catalogue_support() {
+        let day = fdop_types::time::unix_from_utc(2026, 9, 8, 0, 0, 0.0);
+        let cache = offline_test_args("hourly-catalogue").cache;
+        std::fs::create_dir_all(cache.join("weather")).unwrap();
+        let mut vars = "temperature_2m,relative_humidity_2m,wind_speed_10m,wind_direction_10m,surface_pressure".to_string();
+        let mut hourly = json!({
+            "time": [day as i64, day as i64 + 3600],
+            "temperature_2m": [45.0, 45.0],
+            "relative_humidity_2m": [30.0, 30.0],
+            "surface_pressure": [1013.0, 1013.0],
+            "wind_speed_10m": [0.0, 0.0],
+            "wind_direction_10m": [270.0, 270.0],
+        });
+        for p in [925, 850, 700, 500, 300] {
+            vars.push_str(&format!(
+                ",temperature_{p}hPa,wind_speed_{p}hPa,wind_direction_{p}hPa"
+            ));
+            hourly[format!("temperature_{p}hPa")] = json!([45.0, 45.0]);
+            hourly[format!("wind_speed_{p}hPa")] = json!([0.0, 0.0]);
+            hourly[format!("wind_direction_{p}hPa")] = json!([270.0, 270.0]);
+        }
+        // Every cell is incomplete, but each hourly bracket has two observed
+        // columns. Constant thermodynamics give an independent physical speed.
+        let cells: Vec<_> = (0..4)
+            .map(|i| {
+                let mut cell = json!({"elevation": 0.0, "hourly": hourly.clone()});
+                cell["hourly"]["temperature_2m"][i % 2] = serde_json::Value::Null;
+                cell
+            })
+            .collect();
+        let url = format!(
+            "{}?latitude=-0.001,-0.001,0.001,0.001&longitude=-0.001,0.001,-0.001,0.001&start_date=2026-09-08&end_date=2026-09-08&hourly={vars}&wind_speed_unit=ms&timeformat=unixtime&timezone=GMT",
+            fdop_data::weather::OM_HIST_FORECAST,
+        );
+        let key = url.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+        });
+        std::fs::write(
+            cache.join("weather").join(format!("{key:016x}.json")),
+            serde_json::to_vec(&cells).unwrap(),
+        )
+        .unwrap();
+        let weather = fdop_data::fetch_atmosphere(
+            &BBox::new(-0.001, -0.001, 0.001, 0.001),
+            day + 900.0,
+            day + 2700.0,
+            &cache,
+            true,
+        );
+        assert!(weather.winds_aloft);
+        assert!(weather.atmo.describe().contains("partial hourly grid"));
+        let c = fdop_types::atmo::sound_speed(45.0, 0.3);
+        let medium = weather.atmo.medium(0.0, 0.0, day + 1800.0, 1.5, 1000.0);
+        assert!((medium.c - c).abs() < 1e-10);
+        assert_warm_catalogue_retains_sources(c, catalogue_sound_speed(&*weather.atmo));
+    }
+
+    fn assert_warm_catalogue_retains_sources(c: f64, c_max: Option<f64>) {
         use fdop_types::geo::Enu;
         use fdop_types::store::{FlightLeg, StoreMeta, TrackPoint, TrackStore, alt_src};
 
-        let (lat, lon) = (40.876466, -73.524951);
+        let (lat, lon) = (0.0, 0.0);
         let region = BBox::new(lat - 0.001, lon - 0.001, lat + 0.001, lon + 0.001);
         let enu = Enu::new(lat, lon, fdop_types::MIC_HEIGHT_M);
-        let (c, c_fit, speed, distance, height) =
-            (365.0_f64, 343.0, 200.0, 15_000.0_f64, 1000.0_f64);
+        let (c_fit, speed, distance, height) = (343.0, 200.0, 15_000.0_f64, 1000.0_f64);
         let cross_track = (distance * distance - height * height).sqrt();
         let emission_offsets = [-600.0, -300.0, -80.0, 0.0, 80.0, 300.0, 600.0];
         let mut event = search::SearchEvent {
@@ -5701,7 +5762,7 @@ mod tests {
         let (_, old_box) =
             search_data_bounds(region, std::slice::from_ref(&event), Some(c_fit));
         let (physical_cpa, warm_box) =
-            search_data_bounds(region, std::slice::from_ref(&event), Some(c));
+            search_data_bounds(region, std::slice::from_ref(&event), c_max);
         assert!((physical_cpa - distance).abs() < 1e-8);
 
         let full = TrackStore {
