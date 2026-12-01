@@ -22,6 +22,9 @@
 //!    its fitted band and original spectrogram. It completes the ordinary fitting rounds, then continues only
 //!    while the retained ridge through the CPA gains side coverage. Every gate and both sides of
 //!    that continuous ridge must pass; a failed continuation leaves the original refusal unchanged.
+//!    If coverage still fails, one final run can use a locally supported raw main-window peak
+//!    where the short window refused one. Every original gate and continuous CPA coverage must
+//!    pass before this run replaces the original measurement; successful measurements are unchanged.
 
 use crate::detect::{Detection, PRIMARY_MAX_SPEED_MPS};
 use crate::fit::{Best, FitResult, PreparedFit, Side, prepare_constant_velocity};
@@ -112,7 +115,8 @@ pub struct MeasureParams {
     /// Follow a short observed ridge or a one-sided refused fit without the model, and measure
     /// again from what that finds ([`reseeded_rounds`]). If that fails, a steep fit beyond the
     /// primary speed bank whose sole refusal is side coverage or the central drop can continue
-    /// from its fitted spectral geometry.
+    /// from its fitted spectral geometry. A remaining coverage refusal can try qualified raw
+    /// main-window observations where the short window refused a peak; every gate must pass.
     pub free_reseed: bool,
 }
 
@@ -150,7 +154,8 @@ pub struct EventQuality {
     pub ok: bool,
     /// The detection's curve was refused and this event was recovered from its observed ridge:
     /// by free tracing, or a bounded guided continuation of a fast fitted ridge with renewed
-    /// spectral support ([`MeasureParams::free_reseed`]). This remains the same detected event.
+    /// spectral support, or raw main-window observations after short-window refusals
+    /// ([`MeasureParams::free_reseed`]). This remains the same detected event.
     pub reseeded: bool,
     pub reasons: Vec<String>,
 }
@@ -313,6 +318,27 @@ fn guided_trace_with_background(
     min_z: f64,
     raw_only: bool,
 ) -> Trace {
+    guided_trace_with_recovery(
+        spec, background, steep, model, ta, tb, band, min_snr, min_z, raw_only, false,
+    )
+}
+
+/// A recovery run may supplement a refused short-window peak with an independently
+/// qualified raw main-window vertex. Ordinary traces never enable this observation mode.
+#[allow(clippy::too_many_arguments)]
+fn guided_trace_with_recovery(
+    spec: &Spec,
+    background: Option<&[f32]>,
+    steep: Option<(&Spec, Option<&[f32]>)>,
+    model: &(dyn Fn(f64) -> f64 + Sync),
+    ta: f64,
+    tb: f64,
+    band: f64,
+    min_snr: f64,
+    min_z: f64,
+    raw_only: bool,
+    recover_main: bool,
+) -> Trace {
     let nt = spec.nt();
     let hop = spec.dt();
     let half = ((1.5 / hop).round() as usize).max(1);
@@ -329,6 +355,29 @@ fn guided_trace_with_background(
                 }
                 let fp = model(t);
                 let chirp = (model(t + 0.125) - model(t - 0.125)).abs() / 0.25;
+                let main_peak = |require_raw: bool| {
+                    if require_raw && background.is_none() {
+                        return (None, band);
+                    }
+                    // Follow the full curve even when the local chirp fits the window.
+                    let along = |tk: f64| model(tk) - fp;
+                    // Exclude the whole Hann lobe and its chirp smear from the noise
+                    // reference, retaining the original narrow position tolerance.
+                    let win = spec.meta.win_s;
+                    let peak_band = band.max(2.0 / win + 0.5 * chirp * win);
+                    let reference = noise_band.max(4.0 * peak_band);
+                    let peak = match (background, raw_only || require_raw) {
+                        (Some(background), true) => guided_raw_ridge_peak(
+                            spec, j, fp, along, peak_band, peak_band, reference, half, min_snr,
+                            min_z, background, band,
+                        ),
+                        _ => guided_ridge_peak_with_exclusion(
+                            spec, j, fp, along, peak_band, peak_band, reference, half, min_snr,
+                            min_z, background, band,
+                        ),
+                    };
+                    (peak, band)
+                };
                 let (peak, allowed) = match steep.filter(|_| chirp > held_chirp) {
                     Some((short, short_background)) => {
                         // A fit made without these frames can be off here, by a time error that
@@ -372,31 +421,16 @@ fn guided_trace_with_background(
                                 band,
                             ),
                         };
-                        (peak, band)
+                        if peak.is_none() && recover_main {
+                            // Never replace a successful short-window observation. New
+                            // evidence needs the main window's own raw vertex, full-lobe
+                            // noise exclusion and original (narrower) position tolerance.
+                            main_peak(true)
+                        } else {
+                            (peak, band)
+                        }
                     }
-                    None => {
-                        // Curvature shifts a peak averaged along its tangent even when the
-                        // local chirp fits inside the STFT window. Follow the full curve here too.
-                        let along = |tk: f64| model(tk) - fp;
-                        // A narrow position tolerance is not a noise exclusion band: a Hann
-                        // main lobe extends 2 / win Hz on each side, plus half the chirp smear.
-                        // Exclude that signal from the noise estimate while the final distance
-                        // check below retains the original frequency tolerance.
-                        let win = spec.meta.win_s;
-                        let peak_band = band.max(2.0 / win + 0.5 * chirp * win);
-                        let reference = noise_band.max(4.0 * peak_band);
-                        let peak = match (background, raw_only) {
-                            (Some(background), true) => guided_raw_ridge_peak(
-                                spec, j, fp, along, peak_band, peak_band, reference, half, min_snr,
-                                min_z, background, band,
-                            ),
-                            _ => guided_ridge_peak_with_exclusion(
-                                spec, j, fp, along, peak_band, peak_band, reference, half, min_snr,
-                                min_z, background, band,
-                            ),
-                        };
-                        (peak, band)
-                    }
+                    None => main_peak(false),
                 };
                 peak.and_then(|(fh, snr, z)| {
                     (snr >= min_snr && z >= min_z && (fh - fp).abs() <= allowed)
@@ -559,6 +593,7 @@ struct Frames<'a> {
     spec: &'a Spec,
     background: &'a [f32],
     raw_only: bool,
+    recover_main: bool,
     ta: f64,
     tb: f64,
 }
@@ -709,7 +744,7 @@ fn guided_rounds(
                 fr.ca,
             )
         });
-        let tr = guided_trace_with_background(
+        let tr = guided_trace_with_recovery(
             fr.spec,
             Some(fr.background),
             steep.map(|(spec, offsets)| (spec, Some(offsets))),
@@ -720,6 +755,7 @@ fn guided_rounds(
             p.min_snr,
             p.min_z,
             fr.raw_only,
+            fr.recover_main,
         );
         if tr.len() < MIN_GUIDED_POINTS {
             if round == 0 || continuation.is_some() {
@@ -1065,6 +1101,67 @@ fn continued_rounds(
     Some((continued, spec))
 }
 
+/// Try the original detection once with raw main-window evidence for refused short frames.
+/// This is only an observation recovery: solver failures and complete ridges refused for fit
+/// or geometry remain untouched. The caller keeps its original measurement unless this whole
+/// candidate, including optional metrology, supplies a continuously observed aircraft pass.
+fn main_window_recovered_rounds(
+    fr: &Frames,
+    first: &Guided,
+    det: &Detection,
+    span: f64,
+    p: &MeasureParams,
+    fit_trace: &mut impl FnMut(&[f64], &[f64], f64, Side) -> Result<PreparedFit, String>,
+) -> Option<Guided> {
+    let partial = first.prepared.is_none()
+        && !first.trace.is_empty()
+        && first.trace.len() < MIN_GUIDED_POINTS;
+    let coverage_only = first.reasons.is_empty()
+        && first.prepared.as_ref().is_some_and(|f| {
+            let g = gate(&first.trace, f.inlier_times(), &f.best(), det.t0r, span, p);
+            let lacks_side = g.span_approach_s < p.min_side_s || g.span_recede_s < p.min_side_s;
+            let lacks_drop = g.drop_traversed < p.min_drop_traversed;
+            let failures = usize::from(lacks_side) + usize::from(lacks_drop);
+            failures > 0 && g.reasons.len() == failures
+        });
+    if !partial && !coverage_only {
+        return None;
+    }
+    let frames = Frames {
+        recover_main: true,
+        ..*fr
+    };
+    let mut recovered = guided_rounds(
+        &frames,
+        (det.f0, det.v, det.d, det.t0r),
+        (0.04 * det.f0).clamp(3.0, 12.0),
+        peak_received_chirp(det.f0, det.v, det.d.max(50.0), p.c),
+        p,
+        None,
+        fit_trace,
+    );
+    let accepted = |g: &Guided| {
+        passes(g, det.t0r, span, p)
+            && g.prepared.as_ref().is_some_and(|f| {
+                aircraft_geometry(&f.best())
+                    && contiguous_side_support(f.inlier_times(), f.best().t0r)
+                        .complete(p.min_side_s)
+            })
+    };
+    if !accepted(&recovered) {
+        return None;
+    }
+    // Calibration reads the same recovery observations. Its existing optional policy
+    // retains an already qualified candidate when calibration itself cannot qualify.
+    if let Some(calibrated) =
+        raw_calibrated_rounds(&frames, &recovered, det.t0r, span, p, fit_trace)
+        && accepted(&calibrated)
+    {
+        recovered = calibrated;
+    }
+    Some(recovered)
+}
+
 fn measurement_band(f0: f64, v: f64, sr: u32, c: f64) -> (f64, f64) {
     let v_hi = (v * 1.4).min(0.8 * c);
     (
@@ -1080,6 +1177,24 @@ fn measure_with_fit(
     id: &str,
     p: &MeasureParams,
     allow_continuation: bool,
+    fit_trace: impl FnMut(&[f64], &[f64], f64, Side) -> Result<PreparedFit, String>,
+) -> MeasuredEvent {
+    // Existing legacy controls disable both post-ordinary recovery routes. The
+    // inner switch also permits comparison against the complete preceding pipeline.
+    measure_with_recovery(
+        x, sr, det, id, p, allow_continuation, allow_continuation, fit_trace,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn measure_with_recovery(
+    x: &[f32],
+    sr: u32,
+    det: &Detection,
+    id: &str,
+    p: &MeasureParams,
+    allow_continuation: bool,
+    allow_main_recovery: bool,
     mut fit_trace: impl FnMut(&[f64], &[f64], f64, Side) -> Result<PreparedFit, String>,
 ) -> MeasuredEvent {
     let c = p.c;
@@ -1123,6 +1238,7 @@ fn measure_with_fit(
     let background = measurement_background(&mut spec, &x[s0..s1]);
     let frames = Frames {
         raw_only: false,
+        recover_main: false,
         x,
         sr,
         s0,
@@ -1180,6 +1296,7 @@ fn measure_with_fit(
     {
         chosen = calibrated;
     }
+    let mut renewed_spec = None;
     if p.free_reseed
         && !quality.reseeded
         && allow_continuation
@@ -1187,10 +1304,22 @@ fn measure_with_fit(
             continued_rounds(&frames, &chosen, det.t0r, span, p, &mut fit_trace)
     {
         chosen = continued;
-        if let Some(wide) = wide {
-            spec = wide;
-        }
+        renewed_spec = wide;
         quality.reseeded = true;
+    }
+    if p.free_reseed
+        && allow_main_recovery
+        && !passes(&chosen, det.t0r, span, p)
+        && let Some(recovered) =
+            main_window_recovered_rounds(&frames, &chosen, det, span, p, &mut fit_trace)
+    {
+        chosen = recovered;
+        quality.reseeded = true;
+    }
+    // All attempts have released the original spectrum borrow before a successful
+    // continuation's owned spectrum replaces it. A failed recovery changes neither.
+    if let Some(wide) = renewed_spec {
+        spec = wide;
     }
     let Guided {
         trace,
@@ -1497,6 +1626,224 @@ mod tests {
                 recovered > 0,
                 "fixture must reach raw vertices hidden by the old normalized band: clock offset {clock_offset}"
             );
+        }
+    }
+
+    fn faint_short_window_scene(kind: &str, amplitude: f64) -> (Vec<f32>, Detection) {
+        let (sr, c, f0, v, d, t0r) = (4000u32, 343.0, 300.0, 150.0, 1000.0_f64, 30.0);
+        let (mut phase, mut seed) = (0.0, 77u32);
+        let x = (0..sr as usize * 60)
+            .map(|i| {
+                let heard = i as f64 / sr as f64;
+                // Independently solve arrival = emission + range/c, then integrate
+                // the received frequency. No production curve synthesizes this PCM.
+                let relative = heard - (t0r - d / c);
+                let (mut lo, mut hi) = (-1000.0, relative);
+                for _ in 0..70 {
+                    let emitted = 0.5 * (lo + hi);
+                    if emitted + d.hypot(v * emitted) / c < relative {
+                        lo = emitted;
+                    } else {
+                        hi = emitted;
+                    }
+                }
+                let emitted = 0.5 * (lo + hi);
+                let frequency = if kind == "hum" {
+                    f0
+                } else {
+                    f0 * c / (c + v * v * emitted / d.hypot(v * emitted))
+                };
+                phase += std::f64::consts::TAU * frequency / sr as f64;
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                let amplitude = if kind == "noise"
+                    || (kind == "dark_drop" && (20.0..=40.0).contains(&heard))
+                {
+                    0.0
+                } else {
+                    amplitude
+                };
+                (amplitude * phase.sin() + 0.3 * (seed as f64 / u32::MAX as f64 - 0.5)) as f32
+            })
+            .collect();
+        let det = Detection {
+            id: 0,
+            t0r,
+            f0,
+            v,
+            d,
+            score: 10.0,
+            score_approach: 10.0,
+            score_recede: 10.0,
+            half_s: 30.0,
+            harmonic_of: None,
+            harmonics: Vec::new(),
+            from_contrast: false,
+        };
+        (x, det)
+    }
+
+    #[test]
+    fn short_window_recovery_keeps_observations_and_requires_main_raw_support() {
+        let (x, det) = faint_short_window_scene("pass", 0.008);
+        let p = MeasureParams::default();
+        let truth = model_fn(det.f0, det.v, det.d, det.t0r, p.c);
+        let (fmin, fmax) = measurement_band(det.f0, det.v, 4000, p.c);
+        let mut main = stft_band_db(&x, 4000, 0.5, 0.1, fmin, fmax, 0.25, 0.0).unwrap();
+        let background = measurement_background(&mut main, &x);
+        let mut short = stft_band_db(&x, 4000, 0.25, 0.1, fmin, fmax, 0.25, 0.0).unwrap();
+        let short_background = measurement_background(&mut short, &x);
+        let steep = Some((&short, Some(short_background.as_slice())));
+        let trace = |background, recover_main| {
+            guided_trace_with_recovery(
+                &main,
+                background,
+                steep,
+                &truth,
+                0.0,
+                60.0,
+                1.0,
+                p.min_snr,
+                p.min_z,
+                false,
+                recover_main,
+            )
+        };
+        let original = trace(Some(background.as_slice()), false);
+        let recovered = trace(Some(background.as_slice()), true);
+        let main_raw = guided_trace_with_background(
+            &main,
+            Some(&background),
+            None,
+            &truth,
+            0.0,
+            60.0,
+            1.0,
+            p.min_snr,
+            p.min_z,
+            true,
+        );
+        let at = |trace: &Trace, time: f64| {
+            trace
+                .t
+                .binary_search_by(|t| t.total_cmp(&time))
+                .ok()
+                .map(|i| (trace.f[i], trace.snr[i]))
+        };
+        for ((&time, &frequency), &snr) in
+            original.t.iter().zip(&original.f).zip(&original.snr)
+        {
+            assert_eq!(at(&recovered, time), Some((frequency, snr)));
+        }
+        let mut added = 0;
+        for ((&time, &frequency), &snr) in
+            recovered.t.iter().zip(&recovered.f).zip(&recovered.snr)
+        {
+            if at(&original, time).is_none() {
+                added += 1;
+                assert_eq!(at(&main_raw, time), Some((frequency, snr)));
+                assert!((frequency - truth(time)).abs() <= 1.0);
+            }
+        }
+        assert!(added > 0);
+        assert!(contiguous_side_support(&original.t, det.t0r).approach_s < p.min_side_s);
+        assert!(contiguous_side_support(&recovered.t, det.t0r).complete(p.min_side_s));
+        // Without the removed row background, the new route cannot establish a raw
+        // vertex. It must preserve the ordinary observations rather than add peaks.
+        let without_background = trace(None, false);
+        let attempted = trace(None, true);
+        assert_eq!(
+            serde_json::to_value(without_background).unwrap(),
+            serde_json::to_value(attempted).unwrap()
+        );
+    }
+
+    #[test]
+    fn faint_pass_recovers_after_short_window_refusal_with_original_quality_gates() {
+        let (x, det) = faint_short_window_scene("pass", 0.008);
+        let p = MeasureParams::default();
+        // Keep free tracing, raw calibration and fast continuation enabled in the
+        // baseline; only the final main-window observation retry is disabled.
+        let original = measure_with_recovery(
+            &x,
+            4000,
+            &det,
+            "faint",
+            &p,
+            true,
+            false,
+            prepare_constant_velocity,
+        );
+        assert!(!original.is_aircraft_like(), "{:?}", original.quality);
+        assert!(original.quality.span_approach_s < p.min_side_s);
+        let recovered = measure(&x, 4000, &det, "faint", &p);
+        assert!(recovered.is_aircraft_like(), "{:?}", recovered.quality);
+        assert!(recovered.quality.reseeded);
+        assert!(recovered.quality.span_approach_s >= p.min_side_s);
+        assert!(recovered.quality.span_recede_s >= p.min_side_s);
+        let best = recovered.fit.as_ref().unwrap().best;
+        assert!((best.f0 - det.f0).abs() < 0.005 * det.f0, "{best:?}");
+        assert!((best.v - det.v).abs() < 0.03 * det.v, "{best:?}");
+        assert!((best.d - det.d).abs() < 0.05 * det.d, "{best:?}");
+        assert!((best.t0r - det.t0r).abs() < 0.5, "{best:?}");
+        let truth = model_fn(det.f0, det.v, det.d, det.t0r, p.c);
+        let rms = (recovered
+            .trace
+            .t
+            .iter()
+            .zip(&recovered.trace.f)
+            .map(|(&t, &f)| (f - truth(t)).powi(2))
+            .sum::<f64>()
+            / recovered.trace.len() as f64)
+            .sqrt();
+        assert!(rms < 0.5, "physical-ridge RMS {rms}");
+        assert_eq!(
+            crate::search::independent_measured_events(std::slice::from_ref(&recovered), 0.0).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn main_window_retry_preserves_successful_measurements_and_failed_recoveries() {
+        let p = MeasureParams::default();
+        for (kind, amplitude) in [
+            ("pass", 0.05),
+            ("dark_drop", 0.008),
+            ("noise", 0.008),
+            ("hum", 0.008),
+        ] {
+            let (x, det) = faint_short_window_scene(kind, amplitude);
+            let mut original_fits = 0;
+            let original = measure_with_recovery(
+                &x,
+                4000,
+                &det,
+                kind,
+                &p,
+                true,
+                false,
+                |t, f, c, side| {
+                    original_fits += 1;
+                    prepare_constant_velocity(t, f, c, side)
+                },
+            );
+            let mut new_fits = 0;
+            let recovered = measure_with_fit(&x, 4000, &det, kind, &p, true, |t, f, c, side| {
+                new_fits += 1;
+                prepare_constant_velocity(t, f, c, side)
+            });
+            if kind == "pass" {
+                assert!(original.is_aircraft_like(), "{:?}", original.quality);
+                assert_eq!(
+                    new_fits, original_fits,
+                    "an accepted event must not start a retry"
+                );
+            } else {
+                assert!(!original.is_aircraft_like(), "{kind}: {:?}", original.quality);
+                assert!(!recovered.is_aircraft_like(), "{kind}: {:?}", recovered.quality);
+            }
+            assert_same_measurement(&original, &recovered);
         }
     }
 
@@ -2517,6 +2864,19 @@ mod tests {
                 let event = measure(&x, sr, &det, "fast_phase", &MeasureParams::default());
                 let fit = event.fit.as_ref().map(|f| f.best);
                 if sensitivity_control {
+                    // A failed final observation retry must preserve the complete
+                    // preceding measurement, including its refused fit's accuracy.
+                    let original = measure_with_recovery(
+                        &x,
+                        sr,
+                        &det,
+                        "fast_phase",
+                        &MeasureParams::default(),
+                        true,
+                        false,
+                        prepare_constant_velocity,
+                    );
+                    assert_same_measurement(&original, &event);
                     // Even exact physical guidance cannot observe enough of this
                     // faint pass's central drop. An accurate extrapolated fit is
                     // insufficient: preserve the existing missing-ridge refusal.
@@ -3072,6 +3432,7 @@ mod tests {
         let background = vec![0.0; spec.nf()];
         let frames = Frames {
             raw_only: false,
+            recover_main: false,
             x: &x,
             sr: 4000,
             s0: 0,

@@ -2450,6 +2450,15 @@ Design notes:
   as the main window's does. Both windows exclude that signal width from the noise estimate while retaining
   the original final frequency tolerance. A real tone's skirts are wider than a pure tone's; at twice, they filled the
   reference once the band narrowed, and later rounds dropped steep frames whose ridge stood 8–14 dB up.
+  After the existing measurement attempts still lack observed ridge coverage, one final bounded retry
+  can recover a faint pass from the original main spectrum. A short-window refusal may use a locally
+  supported raw main-window vertex that passes the main window's original, tighter position band,
+  full-curve integration, SNR and robust-z requirements. Successful short-window observations retain
+  their exact values. The complete retry must pass every fit and aircraft gate with continuous
+  retained support on both sides of closest approach before replacing the original measurement.
+  Accepted measurements and failed recoveries retain their original fit and evidence. Solver failures
+  and complete ridges refused for fit or geometry do not initiate this observation recovery. It uses
+  one ordinary fitting budget and the existing optional raw calibration; field runtime is unmeasured.
 - **A fit needs a ridge through its drop.** Two steady tones at different pitches fit a Doppler curve with nothing
   between them, at an excellent RMS. `drop_traversed` in `events.json` is the share of the central 10–90 % of the
   fitted drop that the trace travels: each continuous stretch adds its net fall, and a stretch ends at a time gap

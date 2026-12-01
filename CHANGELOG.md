@@ -27,6 +27,28 @@ at that commit, not per-change commits.
 
 - ADS-B release discovery now records whether GitHub was queried after the publication window closed. A copied early listing can no longer hide a later feed because its file modification time changed. Existing listings remain readable offline and refresh on their next online lookup.
 
+### Recover faint passes with a qualified final measurement retry
+
+Guided measurement can now make one final bounded attempt when the existing routes still lack
+observed ridge coverage. The retry starts from the same detection and original main spectrum. At
+steep frames where the short window has no qualified peak, an independently qualified raw main-window
+vertex can restore the missing observation under its original tighter position band and spectral
+gates. Successful short-window readings keep their exact values.
+
+The candidate replaces the original only after the full fit, aircraft and continuous-coverage gates
+pass. Accepted originals and failed retries retain their original fit, trace and quality, including
+the weak fast-pass sensitivity control. Solver errors and complete ridges refused for fit or geometry
+do not trigger the retry. This selection matters: applying the added observations to every ordinary
+fit biased that sensitivity control's parameters, so the general fallback was not published.
+
+Physical PCM and equality regressions cover the new observation mode and final selection. In an
+independent numerical replay of the 300 Hz, 150 m/s, 1000 m scene, the old path including free reseeding
+retained only 2.049 s of approach support. The final retry retained 28.453 s and fitted 150.026 m/s,
+998.230 m and 0.145 Hz RMS. A recorded late-pass wrong-shape seed stayed below 1.4 s of approach
+support at all five tested attenuations. These are numerical reproductions, not native Rust test
+results or a complete detector replay. Source review and `git diff --check` passed; native tests,
+selftest and real right-date/wrong-date replays remain unrun because the environment lost its toolchain.
+
 ### Recover weather from complementary omitted hourly rows
 
 Hourly weather recovery now retains valid sparse rows and single-hour contributors when neighboring
