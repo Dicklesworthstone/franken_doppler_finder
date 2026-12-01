@@ -755,7 +755,11 @@ fn recovered_seed_slope(
             return None;
         }
         let slope = (after - before) / (spec.t[j + 1] - spec.t[j - 1]);
-        if !slope.is_finite() || slope.abs() <= 25.0 {
+        // This retry repairs spectral broadening, not a direction outside the
+        // original +/-25 Hz/s scan. A longer measurement window can spread an
+        // ordinary chirp into its own noise reference too. The lobe-width check
+        // and the same full-window/endpoint evidence decide whether it qualifies.
+        if !slope.is_finite() {
             return None;
         }
         let recovered =
@@ -1021,11 +1025,20 @@ mod tests {
     /// The carrier, speed and range keep every received frequency in the ordinary
     /// survey band. These are signal-recovery fixtures, not location accuracy.
     fn continuation_pcm_scene(moving: bool, amplitude: f64) -> (Spec, Vec<f64>) {
+        continuation_pcm_scene_with_window(moving, amplitude, 2000.0, 0.5)
+    }
+
+    fn continuation_pcm_scene_with_window(
+        moving: bool,
+        amplitude: f64,
+        d: f64,
+        win_s: f64,
+    ) -> (Spec, Vec<f64>) {
         let received = |heard: f64| {
             if !moving {
                 return 400.0;
             }
-            let (v, d, c) = (200.0, 2000.0_f64, 343.0);
+            let (v, c) = (200.0, 343.0);
             let relative = heard - (30.0 - d / c);
             let (mut lo, mut hi) = (-1000.0, relative);
             for _ in 0..70 {
@@ -1057,7 +1070,7 @@ mod tests {
             (300.0, 500.0)
         };
         let mut spec =
-            crate::spectro::stft_band_db(&audio, sr, 0.5, 0.1, fmin, fmax, 0.25, 0.0).unwrap();
+            crate::spectro::stft_band_db(&audio, sr, win_s, 0.1, fmin, fmax, 0.25, 0.0).unwrap();
         spec.normalize_rows(None);
         let truth = spec.t.iter().map(|&time| received(time)).collect();
         (spec, truth)
@@ -1193,6 +1206,68 @@ mod tests {
     }
 
     #[test]
+    fn a_long_window_recovers_a_broadened_pcm_seed_within_the_original_slope_scan() {
+        // An underestimated survey chirp can choose a longer measurement window.
+        // This physically generated pass stays inside the original +/-25 Hz/s
+        // seed scan, yet its lobe contaminates that scan's fixed noise reference.
+        let (spec, received) = continuation_pcm_scene_with_window(true, 0.15, 4000.0, 2.0);
+        let p = TraceParams {
+            integ_s: 1.5,
+            ..Default::default()
+        };
+        let j = spec.frame_index(24.0);
+        let seeds = [(spec.t[j], received[j])];
+        let slope = (received[j + 1] - received[j - 1]) / (spec.t[j + 1] - spec.t[j - 1]);
+        assert!((-25.0..-10.0).contains(&slope), "fixture chirp {slope}");
+        assert!(
+            received
+                .iter()
+                .all(|&frequency| (35.0..=1100.0).contains(&frequency))
+        );
+        let original = ridge_trace_with_seed_recovery(&spec, &seeds, &p, true, false);
+        assert!(
+            original.is_empty(),
+            "the original seed must fail before history exists"
+        );
+        let direction = recovered_seed_slope(&spec, j, received[j], &p, 24.0, 15)
+            .expect("the broadened ridge has neighboring and independent endpoint support");
+        assert!(direction.abs() <= 25.0, "recovered direction {direction}");
+        let recovered = ridge_trace(&spec, &seeds, &p);
+        assert!(
+            recovered.len() >= spec.nt() * 95 / 100,
+            "recovered {} of {} observed frames",
+            recovered.len(),
+            spec.nt(),
+        );
+        assert!(recovered.t.first().is_some_and(|&time| time <= 1.1));
+        assert!(recovered.t.last().is_some_and(|&time| time >= 58.9));
+        let errors: Vec<_> = recovered
+            .t
+            .iter()
+            .zip(&recovered.f)
+            .map(|(&time, &frequency)| frequency - received[spec.frame_index(time)])
+            .collect();
+        let rms = (errors.iter().map(|e| e * e).sum::<f64>() / errors.len() as f64).sqrt();
+        assert!(rms < 1.5, "recovered physical-curve RMS {rms} Hz");
+        assert!(errors.iter().all(|error| error.abs() < p.band));
+        eprintln!(
+            "long-window PCM seed: {} -> {} points, {rms:.6} Hz RMS",
+            original.len(),
+            recovered.len(),
+        );
+
+        for amplitude in [0.0, 0.15] {
+            let (control, _) = continuation_pcm_scene_with_window(false, amplitude, 4000.0, 2.0);
+            let seeds = [(10.0, 400.0)];
+            let old = ridge_trace_with_seed_recovery(&control, &seeds, &p, true, false);
+            let new = ridge_trace(&control, &seeds, &p);
+            assert_eq!(new.t, old.t, "noise/hum control at amplitude {amplitude}");
+            assert_eq!(new.f, old.f, "noise/hum control at amplitude {amplitude}");
+            assert_eq!(new.snr, old.snr, "noise/hum control at amplitude {amplitude}");
+        }
+    }
+
+    #[test]
     fn broadened_seeds_still_require_independent_motion_and_full_support() {
         let p = TraceParams {
             integ_s: 1.5,
@@ -1228,6 +1303,58 @@ mod tests {
             assert_eq!(new.t, old.t, "{kind}");
             assert_eq!(new.f, old.f, "{kind}");
             assert_eq!(new.snr, old.snr, "{kind}");
+        }
+    }
+
+    #[test]
+    fn long_window_seed_recovery_rejects_in_range_resets_and_bursts() {
+        let p = TraceParams {
+            integ_s: 1.5,
+            ..Default::default()
+        };
+        for kind in ["reset", "burst"] {
+            let mut spec = seed_control_scene(|frame| {
+                if kind == "reset" {
+                    let phase = (frame as isize - 40 + 3).rem_euclid(8) as f64 - 3.0;
+                    Some((1000.0 - 1.8 * phase, 18.0))
+                } else {
+                    (frame.abs_diff(40) <= 2)
+                        .then_some((1000.0 - 1.8 * (frame as f64 - 40.0), 80.0))
+                }
+            });
+            spec.meta.win_s = 2.0;
+            let (exclusion, reference) =
+                continuation_noise_reference(&spec, -25.0, p.band, 24.0).unwrap();
+            // These really do supply three qualified moving peaks inside the
+            // newly admitted slope range. Short local motion alone is not enough.
+            let observed = [39, 40, 41].map(|frame| {
+                let predicted = 1000.0 - 25.0 * (spec.t[frame] - spec.t[40]);
+                let peak = profile_peak(
+                    &spec,
+                    frame,
+                    predicted,
+                    |time| -25.0 * (time - spec.t[frame]),
+                    p.band,
+                    exclusion,
+                    reference,
+                    1,
+                    PeakChoice::StrongestQualified {
+                        min_snr: p.min_snr,
+                        min_z: p.min_z,
+                    },
+                    None,
+                )
+                .unwrap();
+                assert!(peak.qualified, "{kind} must supply observed neighboring peaks");
+                peak.values.0
+            });
+            assert!(observed[0] > observed[1] && observed[1] > observed[2]);
+            let slope = (observed[2] - observed[0]) / (spec.t[41] - spec.t[39]);
+            assert!((-25.0..-10.0).contains(&slope), "{kind} slope {slope}");
+            assert!(
+                recovered_seed_slope(&spec, 40, 1000.0, &p, 24.0, 15).is_none(),
+                "{kind} must not borrow missing full-window or endpoint support",
+            );
         }
     }
 

@@ -2448,10 +2448,14 @@ Design notes:
   beyond a gap longer than three seconds cannot create apparent side support or block this retry.
   A recovery starting from fewer than 20 points must also retain a continuous ridge through its fitted
   closest approach, with the existing eight seconds on each side and three-second maximum gap.
-  A free-trace seed that yields no observations can now retry a spectrally broadened steep ridge
+  A free-trace seed that yields no observations can now retry a spectrally broadened ridge
   after every ordinary seed has run. Three observed neighboring peaks and both integration endpoints
-  must support the direction; the same peak and evidence gates apply. The broader noise exclusion
-  is confined to that supported window until observed history forms, and recovery fills only missing
+  must support the direction; the same peak and evidence gates apply. Recovery also covers chirps
+  within the original +/-25 Hz/s slope scan: a long measurement window can
+  spread their signal into the ordinary noise reference even when its direction was already scanned.
+  The spectral width and observed support determine eligibility, without a separate minimum slope.
+  The broader noise exclusion is confined to that supported window until observed history forms,
+  and recovery fills only missing
   frames. Existing frequencies and SNR remain intact. This feeds the same fit and measurement gates;
   the synthetic trace regression does not establish a new real-recording location.
   Isolated noise points beyond an unobserved side cannot supply that support. Optional raw-frequency

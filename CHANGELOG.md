@@ -27,6 +27,25 @@ at that commit, not per-change commits.
 
 - ADS-B release discovery now records whether GitHub was queried after the publication window closed. A copied early listing can no longer hide a later feed because its file modification time changed. Existing listings remain readable offline and refresh on their next online lookup.
 
+### Recover broadened aircraft tones within the original slope scan
+
+A longer measurement window can spread an ordinary chirp into the tracer's noise reference,
+preventing it from producing even its first observation. Seed recovery now uses the existing
+spectral-width and independent-observation checks for those slopes too. The initial scan,
+accepted observations, full-window evidence, endpoint checks and measurement gates stay intact.
+
+The adjacent physical PCM regression covers a 400 Hz source at 200 m/s and 4 km range through
+a two-second Hann window, alongside unchanged noise and stationary-tone controls. Another
+regression rejects resetting tones and short bursts with the same longer window and slopes
+inside the original scan. An independent numerical reproduction recovers 581 of 581 frames
+at 0.457 Hz RMS against the physical received curve; restoring the old guard rejects the seed.
+This is signal-recovery evidence, not a measured real-recording location improvement.
+
+Native Rust execution remains unverified: the pinned local build was killed in `proc-macro2`
+when the execution environment disconnected. The initial workspace formatting check found
+existing formatting drift. Clippy, workspace tests, release selftest and reference, wrong-date
+and field replays remain incomplete. Independent source review and `git diff --check` passed.
+
 ### Finish an acoustically determined refusal without loading flight archives
 
 When no trace pair can form and the independent curve search cannot run at any clock in the region, the pipeline skips flight catalogue loading, the geoid lookup and terrain prefetch. It preserves the observations, standard search dump, report files and refusal exit code. A regression exercises an empty cache for trace-only and statewide requests, and retains the full-date retry when a local curve search could still supply evidence.
