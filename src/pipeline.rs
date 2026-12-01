@@ -5414,6 +5414,107 @@ mod tests {
     }
 
     #[test]
+    fn cached_catalogue_retains_a_turn_entering_between_outside_reports() {
+        use fdop_types::geo::{Enu, geodetic_to_ecef};
+        use fdop_types::store::{FlightLeg, TrackPoint, alt_src};
+
+        let a = offline_test_args("corner-turn-catalogue");
+        let enu = Enu::new(0.0, 0.0, 0.0);
+        let region = BBox::new(0.0, 0.0, 0.01, 0.01);
+        let start = unix_from_utc(2026, 9, 8, 12, 0, 0.0);
+        let duration = 900.0 * std::f64::consts::FRAC_PI_2 / 50.0;
+        // A quarter-circle around (-500,-500) enters the region, but its
+        // endpoint chord x+y=-100 misses the corner. Supply observed tangents;
+        // the ordinary track builder must independently accept their motion.
+        let points = [
+            (0.0, [-500.0, 400.0, 1000.0], [50.0, 0.0, 0.0]),
+            (duration, [400.0, -500.0, 1000.0], [0.0, -50.0, 0.0]),
+        ]
+        .into_iter()
+        .map(|(dt, position, velocity)| {
+            let (lat, lon, height) = enu.to_geodetic(position);
+            let local_velocity =
+                Enu::new(lat, lon, 0.0).vec_from_ecef(enu.vec_to_ecef(velocity));
+            TrackPoint {
+                t: start + dt,
+                lat,
+                lon,
+                alt_m: height as f32,
+                gs_mps: local_velocity[0].hypot(local_velocity[1]) as f32,
+                track_deg: local_velocity[0]
+                    .atan2(local_velocity[1])
+                    .to_degrees()
+                    .rem_euclid(360.0) as f32,
+                vrate_mps: local_velocity[2] as f32,
+                alt_src: alt_src::GEOM,
+                flags: 0,
+            }
+        })
+        .collect::<Vec<_>>();
+        assert!(points.iter().all(|p| !region.contains(p.lat, p.lon)));
+        assert!(!region.intersects_timed_segment(
+            (points[0].t, points[0].lat, points[0].lon),
+            (points[1].t, points[1].lat, points[1].lon),
+            (start, start + duration),
+        ));
+        let leg = FlightLeg {
+            key: "synthetic-corner-turn".into(),
+            icao: "000001".into(),
+            reg: String::new(),
+            typ: "C172".into(),
+            source: "synthetic".into(),
+            engine: fdop_types::engine::EngineClass::Piston,
+            points,
+        };
+        cache_test_day(
+            &a,
+            BBox::new(-0.05, -0.05, 0.05, 0.05),
+            (2026, 9, 8),
+            vec![leg.clone()],
+        );
+        let spec = fdop_data::IngestSpec {
+            bbox: region,
+            t_start: start,
+            t_end: start + duration,
+            geoid_n_m: fdop_data::geoid::DEFAULT_GEOID_M,
+            keep_unknown: true,
+            include_jets: false,
+        };
+        let opts = fdop_data::FetchOptions {
+            offline: true,
+            ..Default::default()
+        };
+        // Reuse a wider processed day, then apply the final exact request crop.
+        let store = fdop_data::fetch_window(&spec, &a.cache, &opts).unwrap();
+        assert_eq!(store.legs.len(), 1);
+        assert_eq!(store.legs[0].points, leg.points);
+        let models = build_track_models(&store, false);
+        assert_eq!(models.len(), 1);
+        let model = &models[0];
+        assert_eq!(model.reported_vel_frac, 1.0);
+        let middle = start + duration / 2.0;
+        let local = enu.from_ecef(model.pos_at(middle));
+        let expected = -50.0 + 50.0 * duration / 8.0;
+        assert!((local[0] - expected).abs() < 0.01, "{local:?}");
+        assert!((local[1] - expected).abs() < 0.01, "{local:?}");
+        let (lat, lon, _) = fdop_types::geo::ecef_to_geodetic(model.pos_at(middle));
+        assert!(region.contains(lat, lon));
+        let observer = geodetic_to_ecef(lat, lon, fdop_types::MIC_HEIGHT_M);
+        let cpa = model.cpa_near(observer, middle, duration).unwrap();
+        assert!(cpa.interior);
+        assert!((cpa.t_e - middle).abs() < 0.01);
+        assert!(model.gap_at(cpa.t_e)
+            <= SearchParams::new(start, start, duration, region).max_gap_s);
+        let prop = track::Prop::still(343.0);
+        let received = cpa.t_e + prop.travel(cpa.rv, cpa.d);
+        let (emitted, distance, ratio) =
+            model.solve_emission_p(received, observer, &prop, None).unwrap();
+        assert!((emitted - cpa.t_e).abs() < 1e-5);
+        assert!((distance - cpa.d).abs() < 0.01);
+        assert!((ratio - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
     fn archive_catalogue_expands_for_retarded_trace_support() {
         let region = BBox::new(40.875466, -73.525951, 40.877466, -73.523951);
         let mut event = search::SearchEvent {

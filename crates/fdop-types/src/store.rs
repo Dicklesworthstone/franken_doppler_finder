@@ -304,7 +304,7 @@ impl TrackStore {
         Ok(meta)
     }
 
-    /// Keep points inside `bbox` and `[t0, t1]`, or bracketing a segment that crosses both,
+    /// Keep points inside `bbox` and `[t0, t1]`, or bracketing a timed chord/rectangle candidate,
     /// plus two neighbours on each side (so interpolation at the edges stays anchored).
     /// Existing leg boundaries are never crossed. Legs left with < 2 points go.
     pub fn filtered(&self, bbox: &BBox, t0: f64, t1: f64) -> TrackStore {
@@ -363,7 +363,7 @@ impl TrackStore {
                 let (a, b) = (pair[0], pair[1]);
                 if !inside[i]
                     && !inside[i + 1]
-                    && bbox.intersects_timed_segment(
+                    && bbox.may_intersect_timed_segment(
                         (a.t, a.lat, a.lon),
                         (b.t, b.lat, b.lon),
                         (t0, t1),
@@ -579,6 +579,68 @@ mod tests {
                 points: (0..10).map(|i| p(i as f64 * 10.0)).collect(),
             }],
         }
+    }
+
+    #[test]
+    fn filtered_keeps_corner_turn_candidates_without_joining_existing_legs() {
+        let mut store = sample_store();
+        store.meta.bbox = BBox::new(-0.01, -0.01, 0.01, 0.01);
+        store.meta.t_end = 28.0;
+        store.legs[0].points = [
+            (0.0, 0.004, -0.005, 90.0),
+            (28.0, -0.005, 0.004, 180.0),
+        ]
+        .into_iter()
+        .map(|(t, lat, lon, heading)| TrackPoint {
+            t,
+            lat,
+            lon,
+            alt_m: 1000.0,
+            gs_mps: 50.0,
+            track_deg: heading,
+            vrate_mps: 0.0,
+            alt_src: alt_src::GEOM,
+            flags: 0,
+        })
+        .collect();
+        let bbox = BBox::new(0.0, 0.0, 0.01, 0.01);
+        assert!(
+            store.legs[0]
+                .points
+                .iter()
+                .all(|p| !bbox.contains(p.lat, p.lon))
+        );
+        let got = store.filtered(&bbox, 0.0, 28.0);
+        assert_eq!(got.legs.len(), 1);
+        assert_eq!(got.legs[0].points, store.legs[0].points);
+        let owned = store.clone();
+        let buffer = owned.legs[0].points.as_ptr();
+        let got_owned = owned.into_filtered(&bbox, 0.0, 28.0);
+        assert_eq!(got_owned.legs[0].points, got.legs[0].points);
+        assert_eq!(got_owned.legs[0].points.as_ptr(), buffer);
+        for time in [(-10.0, -1.0), (29.0, 40.0), (0.0, 1.0), (27.0, 28.0)] {
+            assert!(store.filtered(&bbox, time.0, time.1).legs.is_empty());
+        }
+        assert!(
+            store
+                .filtered(&BBox::new(0.02, 0.02, 0.03, 0.03), 0.0, 28.0)
+                .legs
+                .is_empty()
+        );
+        let split = TrackStore {
+            legs: store.legs[0]
+                .points
+                .iter()
+                .enumerate()
+                .map(|(i, point)| FlightLeg {
+                    key: format!("separate_{i}"),
+                    points: vec![*point],
+                    ..store.legs[0].clone()
+                })
+                .collect(),
+            ..store
+        };
+        assert!(split.filtered(&bbox, 0.0, 28.0).legs.is_empty());
     }
 
     fn test_path(label: &str) -> std::path::PathBuf {

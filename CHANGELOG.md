@@ -27,6 +27,24 @@ at that commit, not per-change commits.
 
 - ADS-B release discovery now records whether GitHub was queried after the publication window closed. A copied early listing can no longer hide a later feed because its file modification time changed. Existing listings remain readable offline and refresh on their next online lookup.
 
+### Retain turning-flight candidates that miss a straight archive crop
+
+Raw archive ingestion and processed-store cropping now retain the original endpoints of a candidate
+whose time-clipped coordinate rectangle overlaps the requested region. A physically supported turn
+can enter around a region corner while both recorded endpoints and their straight chord remain
+outside. Existing timed-chord successes keep their prior behavior; this additional selection does
+not change positions, aircraft motion, flight boundaries or search gates. It does not bound arbitrary
+Hermite excursions outside the endpoint rectangle.
+
+Regressions cover actual gzipped JSON/tar ingestion, exact observation retention, dateline handling,
+time/space exclusions, ground/restart markers, separate flight legs and consuming-store buffer reuse.
+A pipeline regression exercises wider processed-cache reuse, the final requested crop, accepted
+reported motion, an interior closest approach and the retarded emission solve. Independent ECEF/f32
+reconstruction places the retained quarter-turn about 126.715 m inside both region edges. This proves
+candidate-selection and cache-to-model recovery; it is not a new end-to-end location result. Source
+review, the independent geometry checks and `git diff --check` passed. Native Rust tests, workspace
+checks, selftest and field replays remain unrun under the current toolchain/build-space limitation.
+
 ### Preserve distinct flyovers across gaps in harmonic observations
 
 The measured-ridge family comparison no longer interpolates across long unobserved stretches.

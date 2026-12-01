@@ -156,6 +156,60 @@ impl BBox {
             )
         })
     }
+
+    /// Retain a candidate whose timed chord or its coordinate rectangle overlaps this box.
+    /// The extra rectangle keeps corner-crossing turns that a chord alone can miss. Its
+    /// endpoints are clipped linearly to the requested time interval first. This selects
+    /// observed anchors, not interpolated positions or a universal bound on curved motion
+    /// outside that rectangle.
+    pub fn may_intersect_timed_segment(
+        &self,
+        a: (f64, f64, f64),
+        b: (f64, f64, f64),
+        time: (f64, f64),
+    ) -> bool {
+        if self.intersects_timed_segment(a, b, time) {
+            return true;
+        }
+        let dt = b.0 - a.0;
+        if ![a.0, a.1, a.2, b.0, b.1, b.2]
+            .into_iter()
+            .all(f64::is_finite)
+            || dt <= 0.0
+            || !dt.is_finite()
+            || !(-90.0..=90.0).contains(&a.1)
+            || !(-90.0..=90.0).contains(&b.1)
+            || !(-180.0..=180.0).contains(&a.2)
+            || !(-180.0..=180.0).contains(&b.2)
+            || !(self.south <= self.north && self.west <= self.east && time.0 <= time.1)
+        {
+            return false;
+        }
+        let lo = ((time.0 - a.0) / dt).max(0.0);
+        let hi = ((time.1 - a.0) / dt).min(1.0);
+        if lo > hi {
+            return false;
+        }
+        let range = |start: f64, delta: f64| {
+            let (x, y) = (start + lo * delta, start + hi * delta);
+            (x.min(y), x.max(y))
+        };
+        let (south, north) = range(a.1, b.1 - a.1);
+        if north < self.south || south > self.north {
+            return false;
+        }
+        let mut dlon = b.2 - a.2;
+        if dlon > 180.0 {
+            dlon -= 360.0;
+        } else if dlon < -180.0 {
+            dlon += 360.0;
+        }
+        let (west, east) = range(a.2, dlon);
+        [-360.0, 0.0, 360.0]
+            .into_iter()
+            .any(|shift| east >= self.west + shift && west <= self.east + shift)
+    }
+
     pub fn center(&self) -> (f64, f64) {
         (
             0.5 * (self.south + self.north),
@@ -230,5 +284,51 @@ mod tests {
         assert!(west.intersects_timed_segment(a, b, (2.0, 3.0)));
         assert!(!east.intersects_timed_segment(a, b, (3.0, 4.0)));
         assert!(!west.intersects_timed_segment(a, b, (0.0, 1.0)));
+    }
+
+    #[test]
+    fn timed_segment_candidates_retain_corner_turns_without_loosening_straight_timing() {
+        let bbox = BBox::new(0.0, 0.0, 0.01, 0.01);
+        let (a, b) = ((0.0, 0.004, -0.005), (28.0, -0.005, 0.004));
+        assert!(!bbox.contains(a.1, a.2) && !bbox.contains(b.1, b.2));
+        assert!(!bbox.intersects_timed_segment(a, b, (0.0, 28.0)));
+        assert!(bbox.may_intersect_timed_segment(a, b, (0.0, 28.0)));
+        assert!(bbox.may_intersect_timed_segment(a, b, (f64::NEG_INFINITY, f64::INFINITY)));
+        for time in [
+            (-10.0, -1.0),
+            (29.0, 40.0),
+            (0.0, 1.0),
+            (27.0, 28.0),
+            (2.0, 1.0),
+        ] {
+            assert!(!bbox.may_intersect_timed_segment(a, b, time), "{time:?}");
+        }
+        assert!(
+            !BBox::new(0.02, 0.02, 0.03, 0.03).may_intersect_timed_segment(a, b, (0.0, 28.0))
+        );
+        assert!(!bbox.may_intersect_timed_segment(b, a, (0.0, 28.0)));
+        for invalid in [(0.0, b.1, b.2), (b.0, f64::NAN, b.2), (b.0, b.1, 181.0)] {
+            assert!(!bbox.may_intersect_timed_segment(a, invalid, (0.0, 28.0)));
+        }
+        let straight = ((0.0, 0.001, -0.002), (4.0, 0.001, 0.002));
+        assert!(bbox.may_intersect_timed_segment(straight.0, straight.1, (2.0, 3.0)));
+        assert!(!bbox.may_intersect_timed_segment(straight.0, straight.1, (0.0, 1.0)));
+    }
+
+    #[test]
+    fn corner_turn_candidate_rectangles_follow_the_short_dateline_crossing() {
+        let (a, b) = ((0.0, 0.004, 179.995), (28.0, -0.005, -179.996));
+        for bbox in [
+            BBox::new(0.0, 179.9995, 0.01, 180.0),
+            BBox::new(0.0, -180.0, 0.01, -179.9995),
+        ] {
+            assert!(!bbox.intersects_timed_segment(a, b, (0.0, 28.0)));
+            assert!(bbox.may_intersect_timed_segment(a, b, (0.0, 28.0)));
+            assert!(!bbox.may_intersect_timed_segment(a, b, (0.0, 1.0)));
+            assert!(!bbox.may_intersect_timed_segment(a, b, (27.0, 28.0)));
+        }
+        assert!(
+            !BBox::new(-1.0, -125.0, 1.0, -66.0).may_intersect_timed_segment(a, b, (0.0, 28.0))
+        );
     }
 }

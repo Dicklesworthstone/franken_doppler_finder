@@ -1883,8 +1883,11 @@ the previous flight-leg joins and same-quality choices, including interleaved ov
 three or more files. Unjoined legs retain their original point allocation.
 
 Archive ingestion and cached-window slicing retain the original samples bracketing a sparse segment that
-crosses the requested region and time window, even when neither sample is inside. The segment must enter
-both at the same time. Ingestion does not infer a crossing across a ground report or restart marker;
+crosses the requested region and time window, even when neither sample is inside. The straight chord must
+enter both at the same time. They also retain a candidate when the coordinate rectangle of the time-clipped
+bracket overlaps the region: a turn can enter around a corner that its straight chord misses. This extra
+selection preserves observations for the actual curved track model; the rectangle is not a universal bound
+on curved motion outside it. Ingestion does not infer a crossing across a ground report or restart marker;
 cached-window slicing does not cross stored flight-leg boundaries. Separate retained sections remain
 separate legs, so filtering cannot invent a straight chord through discarded reports. Two neighbouring
 samples on each side still anchor interpolation, and the track model's existing gap and geometry checks

@@ -3,8 +3,8 @@
 //! The tar is walked sequentially on one thread (it is a network stream); member bytes are
 //! batched and decoded + parsed on the rayon pool. Each member is gunzipped by magic
 //! (`1f 8b`, despite the `.json` name) and parsed with typed visitors (no `serde_json::Value`
-//! per row). Rows inside the bbox and time window, or bracketing a segment that crosses
-//! both, are kept with two neighbours on each side so interpolation stays anchored.
+//! per row). Rows inside the bbox and time window, or bracketing a timed chord/rectangle
+//! candidate, are kept with two neighbours on each side so interpolation stays anchored.
 //!
 //! readsb row: `[dt, lat, lon, alt_baro|"ground"|null, gs_kt, track, flags, vrate_fpm,
 //! details|null, source, alt_geom_ft, geom_rate_fpm, ias, roll]` (fields from index 9 only in
@@ -189,7 +189,7 @@ pub struct IngestStats {
     /// `trace_full_*` members seen.
     pub members: u64,
     pub parse_errors: u64,
-    /// Aircraft with a point or a bracketing airborne segment inside bbox + window.
+    /// Aircraft with a point or a bracketing airborne candidate inside bbox + window.
     pub aircraft_overlap: u64,
     pub jets_dropped: u64,
     pub unknown_kept: u64,
@@ -683,7 +683,7 @@ fn parse_member(
         if !inside[i]
             && !inside[i + 1]
             && !b.new_leg
-            && spec.bbox.intersects_timed_segment(
+            && spec.bbox.may_intersect_timed_segment(
                 (a.t, a.lat, a.lon),
                 (b.t, b.lat, b.lon),
                 (spec.t_start, spec.t_end),
@@ -1691,6 +1691,88 @@ pub(crate) mod tests {
         grounded.insert(2, serde_json::json!([90, lat, lon, "ground", 0, 90, 0, 0]));
         assert!(read(&grounded, &sp).0.is_empty());
         grounded[2][1] = serde_json::Value::Null;
+        assert!(read(&grounded, &sp).0.is_empty());
+        let mut reversed = rows.clone();
+        reversed.reverse();
+        assert!(read(&reversed, &sp).0.is_empty());
+    }
+
+    #[test]
+    fn ingest_keeps_corner_turn_anchors_and_preserves_flight_boundaries() {
+        let rows: Vec<_> = [(0.0, 0.004, -0.005, 90.0), (28.0, -0.005, 0.004, 180.0)]
+            .into_iter()
+            .map(|(t, lat, lon, heading)| {
+                serde_json::json!([
+                    t, lat, lon, 4000, 50.0 / KT_TO_MPS, heading, 0, 0, null, "adsb_icao", 4100, 0
+                ])
+            })
+            .collect();
+        let sp = IngestSpec {
+            bbox: BBox::new(0.0, 0.0, 0.01, 0.01),
+            t_start: T0,
+            t_end: T0 + 28.0,
+            ..spec()
+        };
+        let read = |rows: &[serde_json::Value], sp: &IngestSpec| {
+            let json = serde_json::json!({
+                "icao": "000001", "t": "C172", "timestamp": T0, "trace": rows
+            });
+            let bytes = tar_of(&[("trace_full_000001.json", gz(&json.to_string()))]);
+            ingest_reader(bytes.as_slice(), "prod", sp, &|_| {}).unwrap()
+        };
+        let (aircraft, stats) = read(&rows, &sp);
+        assert_eq!(stats.kept_aircraft, 1);
+        assert_eq!(stats.points_kept, 2);
+        assert!(
+            aircraft[0]
+                .points
+                .iter()
+                .all(|p| !sp.bbox.contains(p.lat, p.lon))
+        );
+        let full = read(
+            &rows,
+            &IngestSpec {
+                bbox: BBox::new(-0.01, -0.01, 0.01, 0.01),
+                ..sp
+            },
+        );
+        assert_eq!(aircraft[0].points, full.0[0].points);
+        let store = crate::build::build_store(vec![(aircraft, stats)], &sp, vec![]);
+        assert_eq!(store.legs.len(), 1);
+        assert_eq!(
+            store.filtered(&sp.bbox, sp.t_start, sp.t_end).legs[0].points,
+            store.legs[0].points
+        );
+        for (lo, hi) in [(-10.0, -1.0), (29.0, 40.0), (0.0, 1.0), (27.0, 28.0)] {
+            assert!(
+                read(
+                    &rows,
+                    &IngestSpec {
+                        t_start: T0 + lo,
+                        t_end: T0 + hi,
+                        ..sp
+                    }
+                )
+                .0
+                .is_empty()
+            );
+        }
+        assert!(
+            read(
+                &rows,
+                &IngestSpec {
+                    bbox: BBox::new(0.02, 0.02, 0.03, 0.03),
+                    ..sp
+                }
+            )
+            .0
+            .is_empty()
+        );
+        let mut restart = rows.clone();
+        restart[1][6] = serde_json::json!(2);
+        assert!(read(&restart, &sp).0.is_empty());
+        let mut grounded = rows.clone();
+        grounded.insert(1, serde_json::json!([14, null, null, "ground", 0, 0, 0, 0]));
         assert!(read(&grounded, &sp).0.is_empty());
         let mut reversed = rows.clone();
         reversed.reverse();
