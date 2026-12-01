@@ -27,6 +27,23 @@ at that commit, not per-change commits.
 
 - ADS-B release discovery now records whether GitHub was queried after the publication window closed. A copied early listing can no longer hide a later feed because its file modification time changed. Existing listings remain readable offline and refresh on their next online lookup.
 
+### Preserve distinct flyovers across gaps in harmonic observations
+
+The measured-ridge family comparison no longer interpolates across long unobserved stretches.
+Previously those invented points contributed to the fitted frequency ratio and diluted disagreement
+between the actual observed ridges, so two aircraft could collapse into one event before search.
+Exact observed endpoints remain eligible. The existing three-second continuity rule includes a
+derived allowance for nearest-point thinning onto the 360-point search grid; it does not turn
+subsampling alone into missing physical evidence. The original noise, capped residual, eight-point
+and two-sided-overlap requirements remain in force.
+
+Physical distinct-pass regressions and same-aircraft controls cover gaps, harmonic families, unequal
+sampling, time translation and endpoint-only support. Independent numerical reproduction establishes
+the lost two-aircraft case, and a separate irregular-cadence check validates the thinning allowance.
+These numerical checks are not native Rust execution or field validation. Native tests, workspace
+checks, selftest and reference/wrong-date replays remain unrun because this environment has no Rust
+toolchain and insufficient space for another build.
+
 ### Recover faint passes with a qualified final measurement retry
 
 Guided measurement can now make one final bounded attempt when the existing routes still lack

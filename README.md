@@ -2532,6 +2532,11 @@ Design notes:
   the search groups duplicate seeds and harmonics before deciding whether the 24-event allowance is full.
   Fits below the existing aircraft limits (28 m/s or 200 m closest distance) do not fill it either. Later
   detections can therefore supply missing flyovers. Distinct overlapping Doppler shapes still count separately.
+  The comparison does not fill long unobserved gaps with interpolated ridge points: those invented
+  comparisons could overwhelm the actual overlap and merge different aircraft. Exact observed endpoints
+  remain usable, and an allowance derived from the 360-point sampling grid preserves gaps caused by
+  thinning. At least eight shared comparisons with support on both sides are still required to establish
+  distinct motion; missing evidence alone never creates another aircraft.
   `locate` keeps at most 24 independent events after final grouping, with a warning if a better representative
   changes the grouping enough to exceed that limit. Original detection ranks still determine the measurement-line
   gate; grouping does not give a newly reached weak event the status of an earlier one.

@@ -64,6 +64,8 @@ pub struct SearchEvent {
     pub q_f: Vec<f64>,
 }
 
+const MAX_TRACE_SAMPLES: usize = 360;
+
 fn subsample(t: &[f64], f: &[f64], n: usize) -> (Vec<f64>, Vec<f64>) {
     if t.len() <= n {
         return (t.to_vec(), f.to_vec());
@@ -231,7 +233,7 @@ impl SearchEvent {
             tt.push(m.trace.t[i]);
             ff.push(m.trace.f[i]);
         }
-        let (tr_t, tr_f) = subsample(&tt, &ff, 360);
+        let (tr_t, tr_f) = subsample(&tt, &ff, MAX_TRACE_SAMPLES);
         let (q_t, q_f) = subsample(&tt, &ff, 40);
         // Resampling must not create independent observations or restore information
         // removed by gaps in the measured trace.
@@ -3755,16 +3757,51 @@ fn harmonic_events(a: &SearchEvent, b: &SearchEvent, cap_sigma: f64) -> bool {
     harmonic_trace_shape(a, b, cap_sigma)
 }
 
+/// Nearest-sample thinning can skip observations between two retained times. The skipped
+/// samples' nearest-neighbour cells span at least half that retained gap, and contain no
+/// target, so a newly created gap is at most twice the target spacing. Otherwise the
+/// original observed-ridge continuity rule applies. Use the actual rounded target grid
+/// so translating recording times cannot tighten this sampling allowance.
+fn harmonic_interpolation_gap(t: &[f64]) -> f64 {
+    let (first, last) = (t[0], t[t.len() - 1]);
+    if !first.is_finite() || !last.is_finite() || last < first {
+        return f64::INFINITY;
+    }
+    let (mut previous, mut step) = (first, 0.0_f64);
+    for i in 1..MAX_TRACE_SAMPLES {
+        let target = first + (last - first) * i as f64 / (MAX_TRACE_SAMPLES - 1) as f64;
+        step = step.max((target - previous).next_up());
+        previous = target;
+    }
+    (2.0 * step)
+        .next_up()
+        .max(crate::measure::MAX_RIDGE_GAP_S)
+}
+
 /// Compare observed ridges, without using fitted CPA/frequency estimates as a family screen.
 /// A known survey sibling must pass this comparison before it supplies another aircraft:
 /// different trace coverage can move its fitted parameters without changing the shared sound.
 /// Missing two-sided overlap cannot establish independent motion.
 fn harmonic_trace_shape(a: &SearchEvent, b: &SearchEvent, cap_sigma: f64) -> bool {
+    harmonic_trace_shape_impl(a, b, cap_sigma, true)
+}
+
+fn harmonic_trace_shape_impl(
+    a: &SearchEvent,
+    b: &SearchEvent,
+    cap_sigma: f64,
+    observed_overlap: bool,
+) -> bool {
     let (low, high) = if a.f0 <= b.f0 { (a, b) } else { (b, a) };
     let n = low.tr_t.len().min(low.tr_f.len());
     if n < 2 {
         return true;
     }
+    let max_gap = if observed_overlap {
+        harmonic_interpolation_gap(&low.tr_t[..n])
+    } else {
+        f64::INFINITY
+    };
     let mut points = Vec::new();
     let mut j = 0;
     for (&t, &f) in high.tr_t.iter().zip(&high.tr_f) {
@@ -3777,6 +3814,12 @@ fn harmonic_trace_shape(a: &SearchEvent, b: &SearchEvent, cap_sigma: f64) -> boo
         let dt = low.tr_t[j + 1] - low.tr_t[j];
         let (fl, fr) = (low.tr_f[j], low.tr_f[j + 1]);
         if dt <= 0.0 || !(fl > 0.0 && fr > 0.0 && fl.is_finite() && fr.is_finite()) {
+            continue;
+        }
+        // An exact endpoint remains an observation even beside missing audio. The
+        // interior of an unsupported bracket cannot fit the tone ratio or dilute
+        // the disagreement from the ridges actually observed on both CPA sides.
+        if dt > max_gap && t != low.tr_t[j] && t != low.tr_t[j + 1] {
             continue;
         }
         let w = (t - low.tr_t[j]) / dt;
@@ -17886,6 +17929,168 @@ mod tests {
             10_000,
         );
         assert_eq!(cloud.count, 0, "minimum AGL still applies to gap samples");
+    }
+
+    fn physical_overlap_event(
+        id: &str,
+        f0: f64,
+        v: f64,
+        d: f64,
+        t0r: f64,
+        times: Vec<f64>,
+    ) -> SearchEvent {
+        let frequencies: Vec<_> = times
+            .iter()
+            .map(|&t| cv_curve(t, f0, v, d, t0r - d / 343.0, 343.0))
+            .collect();
+        let mut event = plain_event(f0, false);
+        event.id = id.into();
+        event.t_rec = t0r;
+        event.v_gate = [0.9 * v, 1.1 * v];
+        event.d_gate = [0.8 * d, 1.25 * d];
+        event.sigma_hz = 0.002 * f0;
+        (event.tr_t, event.tr_f) = subsample(&times, &frequencies, MAX_TRACE_SAMPLES);
+        event
+    }
+
+    #[test]
+    fn unobserved_harmonic_brackets_do_not_erase_distinct_flyovers() {
+        let a_times = std::iter::once(34.0)
+            .chain((0..=240).map(|i| 288.0 + 0.1 * f64::from(i)))
+            .chain(std::iter::once(566.0))
+            .collect();
+        let a = physical_overlap_event("a", 200.0, 150.0, 10_000.0, 300.0, a_times);
+        let b_times: Vec<_> = (0..=2400).map(|i| 180.0 + 0.1 * f64::from(i)).collect();
+        let b = physical_overlap_event("b", 400.0, 100.0, 3000.0, 300.0, b_times.clone());
+        let harmonic =
+            physical_overlap_event("harmonic", 400.0, 150.0, 10_000.0, 300.0, b_times);
+        for epoch in [0.0, 1200.0, 1_700_000_000.0] {
+            let shifted = |event: &SearchEvent| {
+                let mut event = event.clone();
+                event.t_rec += epoch;
+                for t in &mut event.tr_t {
+                    *t += epoch;
+                }
+                event
+            };
+            let (a, b, harmonic) = (shifted(&a), shifted(&b), shifted(&harmonic));
+            for (left, right) in [(&a, &b), (&b, &a)] {
+                assert!(harmonic_trace_shape_impl(left, right, 5.0, false));
+                assert!(!harmonic_trace_shape(left, right, 5.0));
+            }
+            assert_eq!(independent_events(vec![a.clone(), b.clone()], 5.0).len(), 2);
+            assert_eq!(
+                independent_events_with_families(
+                    vec![a.clone(), b],
+                    HashMap::from([("a", vec![(0, None)]), ("b", vec![(1, Some(0))])]),
+                    5.0,
+                )
+                .len(),
+                2
+            );
+            assert!(harmonic_trace_shape(&a, &harmonic, 5.0));
+            assert_eq!(independent_events(vec![a, harmonic], 5.0).len(), 1);
+        }
+    }
+
+    #[test]
+    fn harmonic_overlap_retains_exact_gap_endpoints_and_requires_both_sides() {
+        let times: Vec<_> = (0..=10).map(|i| 280.0 + 4.0 * f64::from(i)).collect();
+        let a = physical_overlap_event("a", 200.0, 150.0, 10_000.0, 300.0, times.clone());
+        let b = physical_overlap_event("b", 400.0, 100.0, 3000.0, 300.0, times.clone());
+        assert!(
+            a.tr_t
+                .windows(2)
+                .all(|t| t[1] - t[0] > harmonic_interpolation_gap(&a.tr_t))
+        );
+        assert!(
+            !harmonic_trace_shape(&a, &b, 5.0),
+            "exact shared samples remain evidence"
+        );
+        let between = physical_overlap_event(
+            "between",
+            400.0,
+            100.0,
+            3000.0,
+            300.0,
+            times.iter().map(|&t| t + 0.1).collect(),
+        );
+        assert!(
+            harmonic_trace_shape(&a, &between, 5.0),
+            "no observed overlap"
+        );
+        let mut few = b.clone();
+        few.tr_t.truncate(7);
+        few.tr_f.truncate(7);
+        assert!(
+            harmonic_trace_shape(&a, &few, 5.0),
+            "fewer than eight shared samples"
+        );
+        let approach_times: Vec<_> = (0..=12).map(|i| 272.0 + 2.0 * f64::from(i)).collect();
+        let approach = physical_overlap_event(
+            "approach", 200.0, 150.0, 10_000.0, 300.0, approach_times.clone(),
+        );
+        let other =
+            physical_overlap_event("other", 400.0, 100.0, 3000.0, 300.0, approach_times);
+        assert!(
+            harmonic_trace_shape(&approach, &other, 5.0),
+            "one side cannot distinguish flights"
+        );
+    }
+
+    #[test]
+    fn harmonic_overlap_keeps_continuity_created_by_nearest_sample_thinning() {
+        for duration in [600.0, 1200.0] {
+            let t0r = duration / 2.0;
+            let a = 600.0 * 179.0 / 359.0 - 0.77;
+            let mut times: Vec<_> = (0..=(duration * 10.0) as usize)
+                .map(|i| i as f64 * 0.1)
+                .filter(|&t| duration != 600.0 || t < a || t > a + 3.2)
+                .collect();
+            if duration == 600.0 {
+                times.extend([a, a + 1.6, a + 3.2]);
+                times.sort_by(f64::total_cmp);
+            }
+            assert!(
+                times
+                    .windows(2)
+                    .all(|t| t[1] - t[0] <= crate::measure::MAX_RIDGE_GAP_S)
+            );
+            let low = physical_overlap_event("a", 200.0, 150.0, 10_000.0, t0r, times);
+            assert!(
+                low.tr_t
+                    .windows(2)
+                    .any(|t| t[1] - t[0] > crate::measure::MAX_RIDGE_GAP_S)
+            );
+            let other_times: Vec<_> = (0..(duration * 10.0) as usize)
+                .map(|i| 0.05 + i as f64 * 0.1)
+                .collect();
+            let harmonic = physical_overlap_event(
+                "harmonic", 400.0, 150.0, 10_000.0, t0r, other_times.clone(),
+            );
+            let distinct =
+                physical_overlap_event("b", 400.0, 100.0, 3000.0, t0r, other_times);
+            for epoch in [0.0, 1_700_000_000.0] {
+                let shifted = |event: &SearchEvent| {
+                    let mut event = event.clone();
+                    event.t_rec += epoch;
+                    for t in &mut event.tr_t {
+                        *t += epoch;
+                    }
+                    event
+                };
+                let (low, harmonic, distinct) =
+                    (shifted(&low), shifted(&harmonic), shifted(&distinct));
+                let limit = harmonic_interpolation_gap(&low.tr_t);
+                assert!(low.tr_t.windows(2).all(|t| t[1] - t[0] <= limit));
+                assert!(harmonic_trace_shape(&low, &harmonic, 5.0));
+                assert!(!harmonic_trace_shape(&low, &distinct, 5.0));
+                assert_eq!(
+                    harmonic_trace_shape(&low, &distinct, 5.0),
+                    harmonic_trace_shape_impl(&low, &distinct, 5.0, false)
+                );
+            }
+        }
     }
 
     fn harmonic_trace_pair() -> (SearchEvent, SearchEvent) {

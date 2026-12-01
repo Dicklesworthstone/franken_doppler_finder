@@ -217,8 +217,8 @@ fn peak_received_chirp(f0: f64, v: f64, d: f64, c: f64) -> f64 {
 const STEEP_TIME_ERROR_S: f64 = 0.25;
 
 /// A longer silence ends a continuous observed ridge. Use the same gap for the frequency-drop
-/// gate and for the retained ridge through the fitted CPA.
-const MAX_RIDGE_GAP_S: f64 = 3.0;
+/// gate, retained ridge through the fitted CPA, and observed overlap between harmonic candidates.
+pub(crate) const MAX_RIDGE_GAP_S: f64 = 3.0;
 
 /// Share of a fit's frequency drop that the trace travels through. A pass's ridge moves from the
 /// approach tone to the recede tone and is loudest on the way. Two steady tones joined by a fit do
@@ -2246,6 +2246,114 @@ mod tests {
             .collect();
         // Family membership is by ID, not slice index or adjacency.
         (x, vec![sibling, other, primary])
+    }
+
+    #[test]
+    fn accepted_distinct_passes_survive_harmonic_grouping_across_missing_tails() {
+        // Trace-level physical regression: independently solve the arrival equation,
+        // fit the actual observations, and require every ordinary measurement gate.
+        // Isolated tail observations cannot supply continuous CPA support or drop.
+        let p = MeasureParams::default();
+        let mut events = Vec::new();
+        for (id, f0, v, d, times) in [
+            (
+                0,
+                200.0,
+                150.0,
+                10_000.0_f64,
+                std::iter::once(34.0)
+                    .chain((0..=240).map(|i| 288.0 + 0.1 * f64::from(i)))
+                    .chain(std::iter::once(566.0))
+                    .collect::<Vec<_>>(),
+            ),
+            (
+                1,
+                400.0,
+                100.0,
+                3000.0,
+                (0..=2400).map(|i| 180.0 + 0.1 * f64::from(i)).collect(),
+            ),
+        ] {
+            let frequencies = times
+                .iter()
+                .map(|&heard| {
+                    let relative = heard - (300.0 - d / p.c);
+                    let (mut lo, mut hi) = (-1000.0, relative);
+                    for _ in 0..70 {
+                        let emitted = 0.5 * (lo + hi);
+                        if emitted + d.hypot(v * emitted) / p.c < relative {
+                            lo = emitted;
+                        } else {
+                            hi = emitted;
+                        }
+                    }
+                    let emitted = 0.5 * (lo + hi);
+                    f0 * p.c / (p.c + v * v * emitted / d.hypot(v * emitted))
+                        + 0.01 * (heard * 1.7).sin()
+                })
+                .collect();
+            let trace = Trace {
+                snr: vec![20.0; times.len()],
+                t: times,
+                f: frequencies,
+            };
+            let prepared = prepare_constant_velocity(&trace.t, &trace.f, p.c, Side::Both).unwrap();
+            let b = prepared.best();
+            let g = gate(&trace, prepared.inlier_times(), &b, 300.0, 300.0, &p);
+            assert!(g.reasons.is_empty(), "{id}: {:?}", g.reasons);
+            assert!(aircraft_geometry(&b));
+            assert_eq!(prepared.inlier_times().len(), trace.len());
+            assert!((b.f0 - f0).abs() < 0.005 * f0, "{b:?}");
+            assert!((b.v - v).abs() < 0.03 * v, "{b:?}");
+            assert!((b.d - d).abs() < 0.05 * d, "{b:?}");
+            assert!((b.t0r - 300.0).abs() < 0.5, "{b:?}");
+            if id == 0 {
+                assert!(g.span_approach_s < 13.0 && g.span_recede_s < 13.0);
+                assert!(g.drop_traversed < 0.2, "tails cannot invent a traversed drop");
+            }
+            let fit = prepared.complete();
+            events.push(MeasuredEvent {
+                id: format!("e{id}"),
+                detection: Detection {
+                    id,
+                    t0r: 300.0,
+                    f0,
+                    v,
+                    d,
+                    score: 20.0,
+                    score_approach: 20.0,
+                    score_recede: 20.0,
+                    half_s: (4.0 * d / v).clamp(45.0, 300.0),
+                    harmonic_of: None,
+                    harmonics: Vec::new(),
+                    from_contrast: false,
+                },
+                quality: EventQuality {
+                    n_points: trace.len(),
+                    span_approach_s: g.span_approach_s,
+                    span_recede_s: g.span_recede_s,
+                    drop_traversed: g.drop_traversed,
+                    median_snr_db: 20.0,
+                    rmse_hz: b.rmse,
+                    score: 20.0 * fit.diagnostics.n_eff.sqrt(),
+                    ok: true,
+                    reseeded: false,
+                    reasons: g.reasons,
+                },
+                fit: Some(fit),
+                trace,
+                win_s: 0.5,
+                spec: None,
+            });
+        }
+        assert!(events.iter().all(MeasuredEvent::is_aircraft_like));
+        assert_eq!(crate::search::independent_measured_events(&events, 0.0).len(), 2);
+        // Even a shared coarse survey family must retain the two observed motions.
+        events[1].detection.harmonic_of = Some(events[0].detection.id);
+        assert!(crate::search::distinct_measured_motion(&events[0], &events[1]));
+        assert_eq!(crate::search::independent_measured_events(&events, 0.0).len(), 2);
+        events.reverse();
+        assert_eq!(crate::search::independent_measured_events(&events, 0.0).len(), 2);
     }
 
     #[test]
