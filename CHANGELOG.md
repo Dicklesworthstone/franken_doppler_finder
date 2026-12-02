@@ -19,6 +19,23 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+### Recover missing radiosonde launches from additional stations
+
+A partially usable nearby station no longer prevents recovery of missing 00Z/12Z launches.
+Farther candidates are asked only for missing times, within the existing four-station and
+700 km limits. Recovered observations are blended at their actual launch times before temporal
+interpolation in sound slowness and wind, so an older nearer profile cannot dilute a newly
+recovered launch. Complete preferred coverage keeps its original blend and request count.
+Progressive results use the same recovered atmosphere, and warnings expose remaining time gaps.
+
+The offline regression `radiosondes_recover_missing_launches_without_stale_spatial_dilution`
+covers six coverage patterns, sequential station recovery, the station budget, physical sound
+speed and wind, certified bounds, progressive results and the public weather fallback path.
+Independent numerical checks verify request counts and the stale-profile counterexample.
+Native Rust tests remain unrun: pinned dependency compilation was killed with SIGKILL under
+shared memory pressure, followed by loss of the execution environment. This is not a new
+real-recording accuracy result.
+
 - `fdop mute` now checks the FFmpeg process that reads the source and produces the staged export for explicitly skipped HLS segments as well as decoder errors. A structurally valid MP4 or M4A produced from a damaged input is withheld when FFmpeg reports the loss.
 
 - `locate` now caps confidence at low if archive publication or offline availability removes otherwise permitted recording starts. Results identify the requested and searched clocks and distinguish missing start times from shortened catalogue padding.

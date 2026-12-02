@@ -15,10 +15,10 @@ use crate::DataError;
 use fdop_types::BBox;
 use fdop_types::atmo::{
     AdjustedAtmosphere, Atmosphere, GriddedAtmosphere, Level, Medium, MediumBounds,
-    ScatteredAtmosphere, StandardAtmosphere, standard_levels, wind_en,
+    ScatteredAtmosphere, StandardAtmosphere, StationSoundings, standard_levels, wind_en,
 };
 use fdop_types::time::utc_date;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -515,24 +515,33 @@ fn om_grid(
     Ok(source)
 }
 
-/// Spatially supported hourly slices retain useful profiles from incomplete cells.
-/// Interpolate slowness and wind after spatial interpolation, never extend a cell's
-/// last valid sounding through its missing hours. Each slice's certified envelope
-/// also bounds this temporal interpolation, including its floating-point rounding.
-struct HourlyModelGrid {
+/// Blend observed spatial slices in slowness and wind. Hourly model data require
+/// contiguous brackets without extrapolation; radiosondes retain their existing
+/// interpolation across missing launches and nearest-launch endpoint policy.
+/// A missing station's stale profile never dilutes another station's observed slice.
+struct TimeSliceAtmosphere {
     slices: Vec<(f64, ScatteredAtmosphere)>,
     source: String,
+    interval_s: Option<f64>,
+    extend_endpoints: bool,
 }
 
-impl Atmosphere for HourlyModelGrid {
+impl Atmosphere for TimeSliceAtmosphere {
     fn medium(&self, lat: f64, lon: f64, t: f64, z_a: f64, z_b: f64) -> Medium {
         let k = self.slices.partition_point(|s| s.0 <= t);
-        if !t.is_finite() || k == 0 || t > self.slices.last().unwrap().0 {
+        if !t.is_finite()
+            || self.slices.is_empty()
+            || (!self.extend_endpoints && (k == 0 || t > self.slices.last().unwrap().0))
+        {
             return Medium {
                 c: f64::NAN,
                 wind_e: f64::NAN,
                 wind_n: f64::NAN,
             };
+        }
+        if k == 0 {
+            let (first_t, first) = &self.slices[0];
+            return first.medium(lat, lon, *first_t, z_a, z_b);
         }
         let (ta, a) = &self.slices[k - 1];
         let ma = a.medium(lat, lon, *ta, z_a, z_b);
@@ -554,8 +563,14 @@ impl Atmosphere for HourlyModelGrid {
     }
 
     fn medium_bounds(&self) -> Option<MediumBounds> {
-        if self.slices.iter().any(|(t, _)| !t.is_finite())
-            || self.slices.windows(2).any(|w| w[1].0 - w[0].0 != 3600.0)
+        if self
+            .interval_s
+            .is_some_and(|step| !step.is_finite() || step <= 0.0)
+            || self.slices.iter().any(|(t, _)| !t.is_finite())
+            || self.slices.windows(2).any(|w| {
+                w[0].0 >= w[1].0
+                    || self.interval_s.is_some_and(|step| w[1].0 - w[0].0 != step)
+            })
         {
             return None;
         }
@@ -651,9 +666,11 @@ fn model_grid_by_hour(
     )];
     warnings.extend(wind_recovery_warnings(source, recoveries));
     Some(WeatherSource {
-        atmo: Arc::new(HourlyModelGrid {
+        atmo: Arc::new(TimeSliceAtmosphere {
             slices,
             source: source.into(),
+            interval_s: Some(3600.0),
+            extend_endpoints: false,
         }),
         warnings,
         partial_cells: Some(complete_cells),
@@ -1048,6 +1065,62 @@ fn raob_url(t: f64, station: &str) -> String {
     format!("{IEM_RAOB}?ts={y:04}{m:02}{d:02}{hh:02}00&station={station}")
 }
 
+/// Recovery stations supply only launches absent from every nearer station. Blend
+/// those observations at their actual times: clamping each station first would let
+/// a nearer stale sounding overwhelm the observation that recovered the missing launch.
+/// With no recovery, retain the established preferred-station blend exactly.
+fn raob_source(
+    stations: Vec<StationSoundings>,
+    source: String,
+    recovered_launches: usize,
+    required_launches: usize,
+) -> Result<WeatherSource, DataError> {
+    let observed = stations
+        .iter()
+        .flat_map(|(_, _, series)| series.iter().map(|(t, _)| *t as i64))
+        .collect::<BTreeSet<_>>()
+        .len();
+    let mut out = if recovered_launches == 0 || stations.len() == 1 {
+        WeatherSource::complete(ScatteredAtmosphere::new(stations, source).map_err(DataError)?)
+    } else {
+        let count = stations.len();
+        let mut launches: BTreeMap<i64, Vec<StationSoundings>> = BTreeMap::new();
+        for (lat, lon, series) in stations {
+            for (t, levels) in series {
+                launches
+                    .entry(t as i64)
+                    .or_default()
+                    .push((lat, lon, vec![(t, levels)]));
+            }
+        }
+        let slices = launches
+            .into_iter()
+            .map(|(t, profiles)| {
+                ScatteredAtmosphere::new(profiles, String::new()).map(|slice| (t as f64, slice))
+            })
+            .collect::<Result<_, _>>()
+            .map_err(DataError)?;
+        WeatherSource::complete(TimeSliceAtmosphere {
+            slices,
+            source: format!("{source} ({count} stations, observed launch-time slices)"),
+            interval_s: None,
+            extend_endpoints: true,
+        })
+    };
+    if recovered_launches > 0 {
+        out.warnings.push(format!(
+            "radiosondes: recovered {recovered_launches} launch time(s) unavailable at nearer stations; using observed launch-time profiles with spatial interpolation before interpolation in slowness and wind"
+        ));
+    }
+    if observed < required_launches {
+        out.warnings.push(format!(
+            "radiosondes: {} of {required_launches} requested launch times remain unavailable; interpolating across missing launches and extending the nearest available sounding beyond observed times",
+            required_launches - observed,
+        ));
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 fn raob_atmosphere(
     b: &BBox,
@@ -1079,7 +1152,7 @@ fn raob_atmosphere_with_progress(
     });
     // The preferred blend is unchanged: the nearest station plus any other within
     // 1.6x its distance (or the region's half-diagonal), at most four inside 700 km.
-    // Keep the next-nearest candidates too: a nearby station with no usable archive
+    // Keep the next-nearest candidates too: absent launches at nearer stations
     // must not hide soundings farther away. Recovery shares the four-station budget.
     let d0 = st.first().map_or(f64::INFINITY, |s| {
         fdop_types::geo::haversine_m(clat, clon, s.1, s.2)
@@ -1100,7 +1173,10 @@ fn raob_atmosphere_with_progress(
     let mut stations = Vec::new();
     let mut attempted = Vec::new();
     let mut used = Vec::new();
-    let mut recovered = false;
+    let required_launches = ((t1 - t0) / 43200.0).round() as usize + 1;
+    let mut observed_launches = BTreeSet::new();
+    let mut recovered_launches = 0;
+    let mut preferred_soundings = 0;
     let (mut n_ok, mut n_tried) = (0, 0);
     let mut alias_recoveries = 0;
     let profile_warnings = |count, cache_warnings: &[String]| {
@@ -1115,13 +1191,19 @@ fn raob_atmosphere_with_progress(
     for (id, la, lo, _) in &chosen {
         let outside_preferred =
             fdop_types::geo::haversine_m(clat, clon, *la, *lo) > preferred_distance;
-        if outside_preferred && n_ok > 0 {
+        if outside_preferred && observed_launches.len() == required_launches {
             break;
         }
         attempted.push(id.as_str());
         let mut series = Vec::new();
         let mut t = t0;
         while t <= t1 + 1.0 {
+            // The preferred spatial blend still requests every launch. A farther
+            // station only repairs absent times, never replaces a nearer observation.
+            if outside_preferred && observed_launches.contains(&(t as i64)) {
+                t += 43200.0;
+                continue;
+            }
             n_tried += 1;
             if let Ok((lv, index)) = get_cached_validated(
                 &raob_url(t, id),
@@ -1132,24 +1214,33 @@ fn raob_atmosphere_with_progress(
                 &mut cache_warnings,
             ) {
                 series.push((t, lv));
+                observed_launches.insert(t as i64);
+                if outside_preferred {
+                    recovered_launches += 1;
+                } else {
+                    preferred_soundings += 1;
+                }
                 n_ok += 1;
                 alias_recoveries += usize::from(index > 0);
                 // A later sounding or station can stall past the pipeline deadline.
-                // Publish only already validated profiles; the final blend below keeps
-                // its original station selection and time interpolation.
+                // Publish only already validated profiles, with the same temporal
+                // recovery as the final result if farther stations supplied missing launches.
                 let mut available = stations.clone();
                 available.push((*la, *lo, series.clone()));
                 let mut ids = used.clone();
                 ids.push(id.as_str());
-                if let Ok(profile) = ScatteredAtmosphere::new(
+                if let Ok(mut source) = raob_source(
                     available,
                     format!(
                         "NWS radiosondes {} (IEM RAOB archive, retrieval in progress: {n_ok} usable soundings)",
                         ids.join(", ")
                     ),
+                    recovered_launches,
+                    required_launches,
                 ) {
-                    let mut source = WeatherSource::complete(profile);
-                    source.warnings = profile_warnings(alias_recoveries, &cache_warnings);
+                    source
+                        .warnings
+                        .extend(profile_warnings(alias_recoveries, &cache_warnings));
                     on_profile(source);
                 }
             }
@@ -1158,10 +1249,6 @@ fn raob_atmosphere_with_progress(
         if !series.is_empty() {
             used.push(id.as_str());
             stations.push((*la, *lo, series));
-            if outside_preferred {
-                recovered = true;
-                break;
-            }
         }
     }
     if n_ok == 0 {
@@ -1173,7 +1260,7 @@ fn raob_atmosphere_with_progress(
             used.len(),
             attempted.len(),
             attempted.join(", "),
-            if recovered {
+            if recovered_launches > 0 && preferred_soundings == 0 {
                 "; preferred stations had no usable soundings, recovered from the nearest usable station"
             } else {
                 ""
@@ -1182,19 +1269,21 @@ fn raob_atmosphere_with_progress(
     } else {
         String::new()
     };
-    ScatteredAtmosphere::new(
+    raob_source(
         stations,
         format!(
             "NWS radiosondes {} (IEM RAOB archive, {n_ok} of {n_tried} soundings usable{station_note})",
             used.join(", ")
         ),
+        recovered_launches,
+        required_launches,
     )
-    .map(|profile| {
-        let mut source = WeatherSource::complete(profile);
-        source.warnings = profile_warnings(alias_recoveries, &cache_warnings);
+    .map(|mut source| {
+        source
+            .warnings
+            .extend(profile_warnings(alias_recoveries, &cache_warnings));
         source
     })
-    .map_err(DataError)
 }
 
 fn join_weather<T>(h: std::thread::JoinHandle<Result<T, DataError>>) -> Result<T, DataError> {
@@ -1471,9 +1560,11 @@ mod tests {
 
     #[test]
     fn hourly_bounds_require_supported_times_and_every_slice_certificate() {
-        let grid = |times: &[f64]| HourlyModelGrid {
+        let grid = |times: &[f64]| TimeSliceAtmosphere {
             slices: times.iter().map(|&t| (t, test_soundings())).collect(),
             source: "test hourly grid".into(),
+            interval_s: Some(3600.0),
+            extend_endpoints: false,
         };
         for times in [
             vec![],
@@ -5006,6 +5097,193 @@ mod tests {
                     .warnings
                     .iter()
                     .any(|w| w.contains("hourly surface temperatures unavailable"))
+            );
+        }
+    }
+
+    #[test]
+    fn radiosondes_recover_missing_launches_without_stale_spatial_dilution() {
+        use fdop_types::atmo::sound_speed;
+        use std::sync::Mutex;
+
+        let day = fdop_types::time::unix_from_utc(2026, 9, 8, 0, 0, 0.0);
+        let (lat, lon) = (40.876466, -73.524951);
+        let bbox = BBox::new(lat - 0.001, lon - 0.001, lat + 0.001, lon + 0.001);
+        let ids = ["KAAA", "KBBB", "KCCC", "KDDD", "KEEE"];
+        let response = |station: usize| {
+            let temperature = 10.0 + 10.0 * station as f64;
+            let levels: Vec<_> = (0..6)
+                .map(|i| {
+                    serde_json::json!({
+                        "hght": 100.0 + 1200.0 * f64::from(i),
+                        "tmpc": temperature, "dwpc": temperature,
+                        "drct": 270.0, "sknt": 20.0 + 30.0 * station as f64,
+                    })
+                })
+                .collect();
+            serde_json::json!({"profiles": [{"profile": levels}]})
+        };
+        // Bits select the three nominal launches at each synthetic station.
+        // All five stations have fixtures; the fifth must remain outside the budget.
+        for (label, masks, second_offset, owners, tried, usable, recovered, missing) in [
+            (
+                "middle", [5, 7, 7, 7, 7], 0.3, Some([0, 1, 0]), 4, 3, 1, 0,
+            ),
+            (
+                "successive", [1, 2, 4, 7, 7], 0.3, Some([0, 1, 2]), 6, 3, 2, 0,
+            ),
+            (
+                "incomplete", [1, 2, 0, 0, 4], 0.3, Some([0, 1, 1]), 7, 2, 1, 1,
+            ),
+            (
+                "no-recovery", [1, 0, 0, 0, 6], 0.3, Some([0, 0, 0]), 9, 1, 0, 2,
+            ),
+            (
+                "complete", [7, 7, 7, 7, 7], 0.3, Some([0, 0, 0]), 3, 3, 0, 0,
+            ),
+            (
+                "complete-blend", [7, 7, 7, 7, 7], 0.15, None, 6, 6, 0, 0,
+            ),
+        ] {
+            let offsets = [0.1, second_offset, 0.5, 0.6, 0.7];
+            let (dir, _) = weather_test_cache(IEM_RAOB_NETWORK, label);
+            let put = |url: &str, value: serde_json::Value| {
+                let path = dir.join("weather").join(format!("{:016x}.json", fnv(url)));
+                std::fs::write(path, value.to_string()).unwrap();
+            };
+            let features: Vec<_> = ids
+                .iter()
+                .zip(offsets)
+                .map(|(id, offset)| {
+                    serde_json::json!({
+                        "id": id, "properties": {"country": "US"},
+                        "geometry": {"coordinates": [lon, lat + offset]},
+                    })
+                })
+                .collect();
+            put(IEM_RAOB_NETWORK, serde_json::json!({"features": features}));
+            for (station, id) in ids.iter().enumerate() {
+                for launch in 0..3 {
+                    put(
+                        &raob_url(day + launch as f64 * 43_200.0, id),
+                        if masks[station] & (1 << launch) != 0 {
+                            response(station)
+                        } else {
+                            serde_json::json!({"profiles": []})
+                        },
+                    );
+                }
+            }
+            let updates = Mutex::new(Vec::new());
+            let atmosphere = raob_atmosphere_with_progress(
+                &bbox,
+                day + 3600.0,
+                day + 82_800.0,
+                &dir,
+                true,
+                &|update| updates.lock().unwrap().push(update),
+            )
+            .unwrap_or_else(|e| panic!("{label}: {e}"));
+            let source = atmosphere.describe();
+            assert!(
+                source.contains(&format!("{usable} of {tried} soundings usable")),
+                "{label}: {source}"
+            );
+            assert!(!source.contains("KEEE"), "{label}: exceeded the station budget");
+            assert_eq!(
+                atmosphere.warnings.iter().any(|w| w.contains("launch time(s) unavailable")),
+                recovered > 0,
+                "{label}: {:?}",
+                atmosphere.warnings
+            );
+            if recovered > 0 {
+                assert!(atmosphere.warnings.iter().any(|w| w.contains(&format!(
+                    "recovered {recovered} launch time(s)"
+                ))));
+            }
+            assert_eq!(
+                atmosphere.warnings.iter().any(|w| w.contains("requested launch times remain")),
+                missing > 0,
+                "{label}: {:?}",
+                atmosphere.warnings
+            );
+            if missing > 0 {
+                assert!(atmosphere.warnings.iter().any(|w| w.contains(&format!(
+                    "{missing} of 3 requested launch times remain unavailable"
+                ))));
+            }
+            // Construct the old complete preferred blend independently. Both its
+            // exact output and the number of attempted launches must remain unchanged.
+            let previous = if label.starts_with("complete") {
+                let count = if label == "complete-blend" { 2 } else { 1 };
+                Some(
+                    ScatteredAtmosphere::new(
+                        (0..count)
+                            .map(|station| {
+                                (
+                                    lat + offsets[station],
+                                    lon,
+                                    (0..3)
+                                        .map(|launch| {
+                                            (
+                                                day + launch as f64 * 43_200.0,
+                                                parse_raob_response(response(station)).unwrap(),
+                                            )
+                                        })
+                                        .collect(),
+                                )
+                            })
+                            .collect(),
+                        "complete preferred control".into(),
+                    )
+                    .unwrap(),
+                )
+            } else {
+                None
+            };
+            let bounds = atmosphere.atmo.medium_bounds().unwrap();
+            let last_update = updates.into_inner().unwrap().pop().unwrap();
+            for phase in [-0.25, 0.0, 0.25, 0.5, 1.0, 1.5, 1.75, 2.0, 2.25] {
+                let time = day + phase * 43_200.0;
+                for heights in [(30.0, 1000.0), (2500.0, 6000.0)] {
+                    let sample = |a: &dyn Atmosphere| {
+                        a.medium(lat, lon, time, heights.0, heights.1)
+                    };
+                    let actual = sample(&atmosphere);
+                    assert_enclosed(bounds, actual);
+                    assert_eq!(sample(&last_update), actual, "{label}: progress lost recovery");
+                    if let Some(previous) = &previous {
+                        assert_eq!(actual, sample(previous), "{label}: changed complete blend");
+                    }
+                    if let Some(owners) = owners {
+                        let phase = phase.clamp(0.0, 2.0);
+                        let lo = (phase.floor() as usize).min(1);
+                        let w = phase - lo as f64;
+                        let a = owners[lo] as f64;
+                        let b = owners[lo + 1] as f64;
+                        let c = 1.0
+                            / ((1.0 - w) / sound_speed(10.0 + 10.0 * a, 1.0)
+                                + w / sound_speed(10.0 + 10.0 * b, 1.0));
+                        let wind = ((1.0 - w) * (20.0 + 30.0 * a)
+                            + w * (20.0 + 30.0 * b)) * KT;
+                        assert!((actual.c - c).abs() < 1e-8, "{label}: {actual:?} vs {c}");
+                        assert!(
+                            (actual.wind_e - wind).abs() < 1e-8,
+                            "{label}: a stale nearer sounding diluted {wind}: {actual:?}"
+                        );
+                        assert!(actual.wind_n.abs() < 1e-8);
+                    }
+                }
+            }
+            // Exercise the actual locate fallback chain: recovered winds and their
+            // certified envelope must survive the WeatherSource wrapper.
+            let weather = fetch_atmosphere(&bbox, day + 3600.0, day + 82_800.0, &dir, true);
+            assert!(weather.winds_aloft, "{label}: {:?}", weather.warnings);
+            assert_eq!(weather.atmo.describe(), source);
+            assert_eq!(weather.atmo.medium_bounds(), Some(bounds));
+            assert_eq!(
+                weather.atmo.medium(lat, lon, day + 43_200.0, 30.0, 5000.0),
+                atmosphere.medium(lat, lon, day + 43_200.0, 30.0, 5000.0)
             );
         }
     }

@@ -1983,13 +1983,21 @@ earlier alias cannot hide a later usable one, and a warning counts these recover
 are not combined, and a usable first profile, including measured calm, keeps its priority.
 This follows the [IEM radiosonde archive's station-ID scheme](https://mesonet.agron.iastate.edu/archive/raob/).
 
-Radiosonde selection first keeps the existing nearby-station blend. If none of those stations
-has a usable sounding, it tries the next-nearest stations within 700 km until one supplies usable
-profiles. Preferred and recovery attempts share the existing limit of four stations; a working
-preferred blend is never mixed with these farther recovery stations. This also works offline
-when the alternative profiles are cached. The atmosphere description names the stations actually
-used, counts failed attempts, and identifies recovery from an unavailable preferred station.
-Missing temporal brackets retain the existing radiosonde interpolation policy.
+Radiosonde selection first keeps the existing nearby-station blend. If required 00Z/12Z
+launches are missing, it tries next-nearest stations within 700 km for those launch times only.
+Preferred and recovery attempts share the existing limit of four stations. Complete preferred
+coverage keeps its original blend and does not request farther stations. Recovery also works
+offline when the alternative profiles are cached.
+
+After a farther station supplies a missing launch, the atmosphere combines actual observations
+at each launch time, then interpolates sound slowness and wind between those times. A nearer
+station's older sounding cannot dilute a newly recovered launch by being treated as current.
+Progressive weather results use the same temporal model as the final result. The description
+names contributing stations and counts requested and usable soundings; warnings identify
+recovered and still-missing launch times. If recovery remains incomplete, the existing policy
+interpolates across missing launches and extends the nearest sounding beyond observed times,
+with a warning recording that limitation. Without a farther-station contribution, the
+preferred-only interpolation is retained.
 A measured zero-speed radiosonde wind remains calm even without a direction tag, including
 wind-only levels between temperature observations. Nonzero winds need a finite direction
 from 0 through 360 degrees; missing or malformed vectors remain missing and can only be
