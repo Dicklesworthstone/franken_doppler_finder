@@ -3135,6 +3135,91 @@ mod tests {
         leg_from_states(times, |t| turn_state(enu, t, omega))
     }
 
+    #[test]
+    fn spatial_crop_keeps_supported_turns_beyond_the_reported_coordinate_envelope() {
+        use fdop_types::BBox;
+        use fdop_types::store::{StoreMeta, TrackStore};
+
+        // A 90 m/s, 1.8 km-radius turn reaches the query between 28-second
+        // reports. Every observed position and endpoint rectangle misses it.
+        // Build actual validated tangents before cropping: an invented curved
+        // TrackModel would not prove that these reports are usable by locate.
+        for (lat, lon) in [(40.876466_f64, -73.524951), (0.0, 179.995), (-70.0, -179.995)] {
+            let enu = Enu::new(lat, lon, 0.0);
+            let lon_half = 0.0005 / lat.to_radians().cos();
+            let region = BBox::new(lat - 0.0005, lon - lon_half, lat + 0.0005, lon + lon_half);
+            for swap in [false, true] {
+                for east in [-1.0, 1.0] {
+                    for north in [-1.0, 1.0] {
+                        let orient = |v: V3| {
+                            if swap {
+                                [east * v[1], north * v[0], v[2]]
+                            } else {
+                                [east * v[0], north * v[1], v[2]]
+                            }
+                        };
+                        let leg = leg_from_states(&[-42.0, -14.0, 14.0, 42.0], |t| {
+                            let angle = 0.05 * t;
+                            (
+                                enu.to_ecef(orient([
+                                    1800.0 * angle.sin(),
+                                    1800.0 * (angle.cos() - 1.0),
+                                    1200.0,
+                                ])),
+                                enu.vec_to_ecef(orient([
+                                    90.0 * angle.cos(),
+                                    -90.0 * angle.sin(),
+                                    0.0,
+                                ])),
+                            )
+                        });
+                        let original = build(&leg, &BuildParams::default());
+                        assert_eq!(original.len(), 1);
+                        assert_eq!(original[0].t.len(), 4);
+                        assert_eq!(original[0].reported_vel_frac, 1.0);
+                        let (heard_lat, heard_lon, _) = ecef_to_geodetic(original[0].pos_at(1000.0));
+                        assert!(region.contains(heard_lat, heard_lon));
+                        assert!(leg.points.iter().all(|p| !region.contains(p.lat, p.lon)));
+                        let store = TrackStore {
+                            meta: StoreMeta {
+                                version: 1,
+                                bbox: BBox::new(-90.0, -180.0, 90.0, 180.0),
+                                t_start: 958.0,
+                                t_end: 1042.0,
+                                geoid_n_m: 0.0,
+                                sources: Vec::new(),
+                                stats: serde_json::json!({}),
+                                created_unix: 0.0,
+                            },
+                            legs: vec![leg],
+                        };
+                        for window in [(958.0, 1042.0), (999.0, 1001.0)] {
+                            assert!(store.legs[0].points.windows(2).all(|pair| {
+                                let (a, b) = (pair[0], pair[1]);
+                                !region.may_intersect_timed_segment(
+                                    (a.t, a.lat, a.lon),
+                                    (b.t, b.lat, b.lon),
+                                    window,
+                                )
+                            }));
+                            for cropped in [
+                                store.filtered(&region, window.0, window.1),
+                                store.clone().into_filtered(&region, window.0, window.1),
+                            ] {
+                                assert_eq!(cropped.legs.len(), 1);
+                                assert_eq!(cropped.legs[0].points, store.legs[0].points);
+                                let retained = build(&cropped.legs[0], &BuildParams::default());
+                                assert_eq!(retained.len(), 1);
+                                assert_same_gap_model(&retained[0], &original[0]);
+                                assert_eq!(retained[0].pv(1000.0), original[0].pv(1000.0));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // Straight, level flight due east at 100 m/s.
     fn straight_leg(enu: &Enu, times: &[f64]) -> FlightLeg {
         leg_from_states(times, |t| {

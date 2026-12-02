@@ -372,6 +372,23 @@ fn include_leg_bounds(bounds: &mut HashMap<String, AircraftBounds>, leg: &Flight
         b.bbox.west = b.bbox.west.min(p.lon);
         b.bbox.east = b.bbox.east.max(p.lon);
     }
+    // The deferred read must retain the same reported turns as the final store
+    // crop. Endpoint-only summaries would discard their aircraft before loading.
+    for pair in leg.points.windows(2) {
+        let (a, c) = (pair[0], pair[1]);
+        if (a.flags | c.flags) & fdop_types::store::pt_flags::STALE == 0
+            && a.flags & fdop_types::store::pt_flags::NEW_LEG_AFTER == 0
+            && c.flags & fdop_types::store::pt_flags::NEW_LEG == 0
+            && let Some(turn) = BBox::reported_turn_bounds(
+                (a.t, a.lat, a.lon),
+                (c.t, c.lat, c.lon),
+                (a.gs_mps as f64, c.gs_mps as f64),
+                (a.track_deg as f64, c.track_deg as f64),
+            )
+        {
+            b.bbox = b.bbox.union(&turn);
+        }
+    }
 }
 
 enum CachedDaySource {
@@ -2062,6 +2079,164 @@ mod tests {
     use super::*;
     use crate::build::build_store;
     use crate::ingest::ingest_reader;
+
+    #[test]
+    fn turning_flights_outside_the_endpoint_rectangle_survive_ingest_and_offline_cache() {
+        use crate::ingest::tests::{T0, gz, tar_of};
+        use fdop_types::geo::{Enu, add, ecef_to_geodetic, scale};
+
+        for (lat, lon) in [(0.0, 0.0), (40.0, 179.999), (-40.0, -179.999)] {
+            for feed in [Feed::Prod, Feed::Staging] {
+                let frame = Enu::new(lat, lon, 0.0);
+                let center_time = 43_200.0;
+                let samples: Vec<_> = [-42.0, -14.0, 14.0, 42.0]
+                    .into_iter()
+                    .map(|t: f64| {
+                        let theta = t * 0.05;
+                        let p = frame.to_ecef([1800.0 * theta.sin(), 1800.0 * theta.cos(), 1000.0]);
+                        let v = frame.vec_to_ecef([90.0 * theta.cos(), -90.0 * theta.sin(), 0.0]);
+                        let (lat, lon, alt) = ecef_to_geodetic(p);
+                        let local = Enu::new(lat, lon, 0.0).vec_from_ecef(v);
+                        let row = serde_json::json!([
+                            center_time + t,
+                            lat,
+                            lon,
+                            alt / fdop_types::FT_TO_M,
+                            local[0].hypot(local[1]) / fdop_types::KT_TO_MPS,
+                            local[0].atan2(local[1]).to_degrees(),
+                            8,
+                            local[2] / fdop_types::FPM_TO_MPS,
+                            null,
+                            "adsb_icao"
+                        ]);
+                        (row, p, v)
+                    })
+                    .collect();
+                let midpoint = add(
+                    scale(add(samples[1].1, samples[2].1), 0.5),
+                    scale(fdop_types::geo::sub(samples[1].2, samples[2].2), 28.0 / 8.0),
+                );
+                let (query_lat, query_lon, _) = ecef_to_geodetic(midpoint);
+                let want = IngestSpec {
+                    bbox: BBox::new(
+                        query_lat - 0.000_01,
+                        query_lon - 0.000_01,
+                        query_lat + 0.000_01,
+                        query_lon + 0.000_01,
+                    ),
+                    t_start: T0 + center_time - 1.0,
+                    t_end: T0 + center_time + 1.0,
+                    geoid_n_m: 0.0,
+                    keep_unknown: true,
+                    include_jets: false,
+                };
+                let full_spec = IngestSpec {
+                    bbox: BBox::new(lat - 0.1, -180.0, lat + 0.1, 180.0),
+                    t_start: T0 - DAY_CACHE_PAD_S,
+                    t_end: T0 + 86_400.0 + DAY_CACHE_PAD_S,
+                    ..want
+                };
+                let rows: Vec<_> = samples.iter().map(|(row, _, _)| row.clone()).collect();
+                let read = |rows: &[serde_json::Value], spec: &IngestSpec| {
+                    let json = serde_json::json!({"icao":"000001", "t":"PC12", "timestamp":T0, "trace":rows});
+                    let archive = tar_of(&[("trace_full_000001.json", gz(&json.to_string()))]);
+                    ingest_reader(archive.as_slice(), feed.label(), spec, &|_| {}).unwrap()
+                };
+                let full_part = read(&rows, &full_spec);
+                assert_eq!(full_part.0.len(), 1);
+                assert_eq!(full_part.0[0].points.len(), 4);
+                for pair in full_part.0[0].points.windows(2) {
+                    assert!(!want.bbox.may_intersect_timed_segment(
+                        (pair[0].t, pair[0].lat, pair[0].lon),
+                        (pair[1].t, pair[1].lat, pair[1].lon),
+                        (want.t_start, want.t_end),
+                    ));
+                }
+                let recovered = read(&rows, &want);
+                assert_eq!(recovered.1.kept_aircraft, 1);
+                assert_eq!(recovered.1.points_kept, 4);
+                assert_eq!(
+                    serde_json::to_value(&recovered.0).unwrap(),
+                    serde_json::to_value(&full_part.0).unwrap()
+                );
+
+                let day = (2026, 9, 8);
+                let tag = crate::adsblol::tag_for(day.0, day.1, day.2, feed, 0);
+                let full_store = build_day_store(
+                    vec![full_part],
+                    &full_spec,
+                    vec![tag.clone()],
+                    day_context(day),
+                );
+                let fresh_store =
+                    build_day_store(vec![recovered], &want, vec![tag], day_context(day));
+                let expected = fresh_store.filtered(&want.bbox, want.t_start, want.t_end);
+                assert_eq!(expected.legs.len(), 1);
+                assert_same_legs(&expected.legs, &full_store.legs);
+                let nonce = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos();
+                let cache = std::env::temp_dir()
+                    .join(format!("fdop-turn-crop-{}-{nonce}", std::process::id()));
+                let path = day_dir(&cache, day).join(format!(
+                    "{}_{}.fdtrk",
+                    feed.tag_word(),
+                    bbox_key(&full_spec.bbox).1
+                ));
+                full_store.save(&path).unwrap();
+                let original = std::fs::read(&path).unwrap();
+                let got = fetch_window(
+                    &want,
+                    &cache,
+                    &FetchOptions {
+                        offline: true,
+                        include_mlat: false,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                assert_eq!(got.meta.stats["cache_hits"], 1);
+                assert_same_legs(&got.legs, &expected.legs);
+                assert_eq!(std::fs::read(&path).unwrap(), original);
+
+                for failure in [
+                    "stale",
+                    "speed",
+                    "heading",
+                    "supersonic",
+                    "straight",
+                    "gap",
+                    "restart",
+                    "ground",
+                ] {
+                    let mut refused = rows.clone();
+                    match failure {
+                        "stale" => refused[1][6] = serde_json::json!(9),
+                        "speed" => refused[1][4] = serde_json::Value::Null,
+                        "heading" => refused[1][5] = serde_json::Value::Null,
+                        "supersonic" => {
+                            refused[1][4] = serde_json::json!(
+                                (fdop_types::C_SOUND + 1.0) / fdop_types::KT_TO_MPS
+                            )
+                        }
+                        "straight" => refused[2][5] = refused[1][5].clone(),
+                        "gap" => refused[2][0] = serde_json::json!(center_time + 16.0),
+                        "restart" => refused[2][6] = serde_json::json!(10),
+                        "ground" => refused.insert(
+                            2,
+                            serde_json::json!([center_time, null, null, "ground", 0, 0, 0, 0]),
+                        ),
+                        _ => unreachable!(),
+                    }
+                    assert!(
+                        read(&refused, &want).0.is_empty(),
+                        "{lat}/{lon}/{feed:?}/{failure}"
+                    );
+                }
+            }
+        }
+    }
 
     /// Compare the complete persisted leg contents, including missing-value NaN payloads.
     #[track_caller]

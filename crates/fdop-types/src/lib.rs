@@ -209,6 +209,84 @@ impl BBox {
             .any(|shift| east >= self.west + shift && west <= self.east + shift)
     }
 
+    /// Extra candidate coverage for a short turn with complete reported horizontal motion.
+    /// Hermite's endpoint Bezier controls reach at most `dt * speed / 3` from the
+    /// observations. Retain that surrounding geographic envelope as well as the existing
+    /// endpoint rectangle; the later track builder must still validate the reported turn.
+    /// This does not bound arbitrary inferred velocities or unsupported long gaps.
+    /// Longitudes are unwrapped around the first report and may extend past +/-180.
+    pub fn reported_turn_bounds(
+        a: (f64, f64, f64),
+        b: (f64, f64, f64),
+        speeds: (f64, f64),
+        headings: (f64, f64),
+    ) -> Option<Self> {
+        let dt = b.0 - a.0;
+        if ![
+            a.0, a.1, a.2, b.0, b.1, b.2, speeds.0, speeds.1, headings.0, headings.1,
+        ]
+        .into_iter()
+        .all(f64::is_finite)
+            || dt <= 0.0
+            || dt >= 30.0
+            || !(-90.0..=90.0).contains(&a.1)
+            || !(-90.0..=90.0).contains(&b.1)
+            || !(-180.0..=180.0).contains(&a.2)
+            || !(-180.0..=180.0).contains(&b.2)
+            || speeds.0 <= 0.0
+            || speeds.1 <= 0.0
+            || speeds.0 > C_SOUND
+            || speeds.1 > C_SOUND
+            || headings.0.rem_euclid(360.0) == headings.1.rem_euclid(360.0)
+        {
+            return None;
+        }
+        // 110 km per degree is below the shortest WGS84 latitude degree. Use
+        // the expanded poleward latitude for longitude, and keep wrapped bounds
+        // instead of clipping away recovery on the other side of the dateline.
+        let pad = (dt * speeds.0.max(speeds.1) / 3.0 / 110_000.0).next_up();
+        let south = (a.1.min(b.1) - pad).next_down().max(-90.0);
+        let north = (a.1.max(b.1) + pad).next_up().min(90.0);
+        let poleward = south.abs().max(north.abs());
+        let dlon = (b.2 - a.2 + 180.0).rem_euclid(360.0) - 180.0;
+        let end = a.2 + dlon;
+        let lon_pad = pad / poleward.to_radians().cos();
+        let (west, east) = if poleward >= 90.0 || lon_pad >= 180.0 {
+            (-180.0, 180.0)
+        } else {
+            (
+                (a.2.min(end) - lon_pad).next_down(),
+                (a.2.max(end) + lon_pad).next_up(),
+            )
+        };
+        Some(Self::new(south, west, north, east))
+    }
+
+    /// Test the extra reported-turn envelope without assigning the chord's clock
+    /// to its coordinates. Callers exclude stale reports and original flight breaks.
+    pub fn may_intersect_reported_turn(
+        &self,
+        a: (f64, f64, f64),
+        b: (f64, f64, f64),
+        speeds: (f64, f64),
+        headings: (f64, f64),
+        time: (f64, f64),
+    ) -> bool {
+        if !(self.south <= self.north && self.west <= self.east && time.0 <= time.1)
+            || time.1 < a.0
+            || time.0 > b.0
+        {
+            return false;
+        }
+        Self::reported_turn_bounds(a, b, speeds, headings).is_some_and(|bounds| {
+            bounds.north >= self.south
+                && bounds.south <= self.north
+                && [-360.0, 0.0, 360.0].into_iter().any(|shift| {
+                    bounds.east >= self.west + shift && bounds.west <= self.east + shift
+                })
+        })
+    }
+
     pub fn center(&self) -> (f64, f64) {
         (
             0.5 * (self.south + self.north),
@@ -365,5 +443,118 @@ mod tests {
         assert!(
             !BBox::new(-1.0, -125.0, 1.0, -66.0).may_intersect_timed_segment(a, b, (0.0, 28.0))
         );
+    }
+
+    #[test]
+    fn reported_turn_envelopes_retain_physical_excursions() {
+        use geo::{Enu, add, ecef_to_geodetic, scale};
+
+        for (lat, lon) in [(0.0, 0.0), (40.0, 0.0), (-70.0, 179.999), (70.0, -179.999)] {
+            for clock in [0.0, 1_800_000_000.0] {
+                let enu = Enu::new(lat, lon, 0.0);
+                let sample = |theta: f64, t| {
+                    let position =
+                        enu.to_ecef([1800.0 * theta.sin(), 1800.0 * theta.cos(), 1000.0]);
+                    let velocity = enu.vec_to_ecef([90.0 * theta.cos(), -90.0 * theta.sin(), 0.0]);
+                    let (lat, lon, _) = ecef_to_geodetic(position);
+                    let local = Enu::new(lat, lon, 0.0).vec_from_ecef(velocity);
+                    (
+                        (clock + t, lat, lon),
+                        position,
+                        velocity,
+                        local[0].hypot(local[1]),
+                        local[0].atan2(local[1]).to_degrees(),
+                    )
+                };
+                let (a, pa, va, sa, ha) = sample(-0.7, 0.0);
+                let (b, pb, vb, sb, hb) = sample(0.7, 28.0);
+                for i in 0..=100 {
+                    let u = i as f64 / 100.0;
+                    let position = add(
+                        add(
+                            scale(pa, 2.0 * u.powi(3) - 3.0 * u * u + 1.0),
+                            scale(pb, -2.0 * u.powi(3) + 3.0 * u * u),
+                        ),
+                        add(
+                            scale(va, 28.0 * (u.powi(3) - 2.0 * u * u + u)),
+                            scale(vb, 28.0 * (u.powi(3) - u * u)),
+                        ),
+                    );
+                    let (plat, plon, _) = ecef_to_geodetic(position);
+                    let query = BBox::new(plat, plon, plat, plon);
+                    assert!(
+                        query.may_intersect_reported_turn(
+                            a,
+                            b,
+                            (sa, sb),
+                            (ha, hb),
+                            (clock, clock + 28.0)
+                        ),
+                        "{lat}/{lon}/{i}"
+                    );
+                    if i == 50 {
+                        assert!(
+                            !query.may_intersect_timed_segment(a, b, (clock, clock + 28.0)),
+                            "the interior must lie beyond the observed latitude rectangle"
+                        );
+                    }
+                }
+                let far = BBox::new(lat - 1.0, -125.0, lat + 1.0, -66.0);
+                assert!(!far.may_intersect_reported_turn(
+                    a,
+                    b,
+                    (sa, sb),
+                    (ha, hb),
+                    (clock, clock + 28.0)
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn reported_turn_envelopes_require_short_complete_subsonic_motion() {
+        let a = (0.0, 0.0, -0.005);
+        let b = (28.0, 0.0, 0.005);
+        let bbox = BBox::new(0.001, -0.001, 0.002, 0.001);
+        let check = |a, b, speeds, headings, time| {
+            bbox.may_intersect_reported_turn(a, b, speeds, headings, time)
+        };
+        assert!(check(a, b, (90.0, 90.0), (45.0, 135.0), (14.0, 14.0)));
+        for speed in [0.0, -1.0, C_SOUND + 1.0, f64::NAN, f64::INFINITY] {
+            assert!(!check(a, b, (speed, 90.0), (45.0, 135.0), (0.0, 28.0)));
+            assert!(!check(a, b, (90.0, speed), (45.0, 135.0), (0.0, 28.0)));
+        }
+        for heading in [f64::NAN, f64::INFINITY] {
+            assert!(!check(a, b, (90.0, 90.0), (heading, 135.0), (0.0, 28.0)));
+            assert!(!check(a, b, (90.0, 90.0), (45.0, heading), (0.0, 28.0)));
+        }
+        for t in [-1.0, 0.0, 30.0, f64::NAN, f64::INFINITY] {
+            assert!(!check(
+                a,
+                (t, b.1, b.2),
+                (90.0, 90.0),
+                (45.0, 135.0),
+                (0.0, 40.0)
+            ));
+        }
+        for time in [(-2.0, -1.0), (29.0, 30.0), (15.0, 14.0), (f64::NAN, 28.0)] {
+            assert!(!check(a, b, (90.0, 90.0), (45.0, 135.0), time));
+        }
+        assert!(!check(a, b, (90.0, 90.0), (90.0, 450.0), (0.0, 28.0)));
+        assert!(
+            BBox::reported_turn_bounds((0.0, 91.0, 0.0), b, (90.0, 90.0), (45.0, 135.0)).is_none()
+        );
+        assert!(
+            BBox::reported_turn_bounds(a, (28.0, 0.0, 181.0), (90.0, 90.0), (45.0, 135.0))
+                .is_none()
+        );
+        let polar = BBox::reported_turn_bounds(
+            (0.0, 89.999, 0.0),
+            (28.0, 89.999, 1.0),
+            (90.0, 90.0),
+            (45.0, 135.0),
+        )
+        .unwrap();
+        assert_eq!((polar.north, polar.west, polar.east), (90.0, -180.0, 180.0));
     }
 }

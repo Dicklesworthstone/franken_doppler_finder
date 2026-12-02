@@ -19,6 +19,33 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+### Preserve observed turning flights before trajectory matching
+
+Archive ingestion, stored-window cropping and deferred cached-aircraft selection now retain
+short reported turns that can enter the requested area outside the endpoints' coordinate
+rectangle. A shared conservative envelope uses the endpoint Hermite controls' possible
+reach for fresh, finite, subsonic motion with changing headings and intervals below 30 s.
+It retains original reports and interpolation context. Ground/restart boundaries, stale
+reports, incomplete motion and unsupported gaps cannot use this added recovery; the normal
+track builder and exact scoring remain authoritative. Longitude wrapping is preserved.
+
+Raw checkpoint version 2 prevents older spatially cropped checkpoints from certifying the
+new retention policy. Completed processed stores are preserved; an older narrow store
+cannot recover reports already absent from it and needs fresh ingestion to restore them.
+
+Native validation passed all 50 actual fdop-types tests, 106 enabled track-component tests
+(one existing ignored), four spectrogram tests, and 90 data-component tests. The new physical
+model regression preserves the accepted trajectory bit for bit through borrowed and consuming
+crops, rotations, reflections, narrow time windows and dateline cases. The data regression
+covers six real tar/gzip/store scenarios and 48 stale/missing-motion/gap/boundary controls,
+including exact deferred cache selection and unchanged source-store bytes. Its temporary
+component harness calls the real scan/select/load/merge/crop code in place of the public
+HTTP-linked fetch_window wrapper; that wrapper's complete integration test remains unrun.
+Only the track test importing the full search optimizer was omitted from the core harness.
+Pinned parsing/formatting of changed ranges, git diff --check and independent review passed.
+Full Cargo builds were resource-killed; workspace clippy/tests, release selftest and reference,
+wrong-date and field replays remain outstanding. No field-accuracy improvement is claimed.
+
 ### Avoid transforming digitally empty audio windows
 
 Spectrogram construction now writes the exact existing -200 dB power floor directly for

@@ -1901,14 +1901,21 @@ enter both at the same time. They also retain a candidate when the full coordina
 bracketing observations overlaps the region and their time interval overlaps the request: a turn can enter
 around a corner during a narrow time window even when the time-clipped chord misses it. The rectangle is
 never clipped using the chord's assumed motion. This can retain additional boundary anchors for exact
-track scoring; it does not assert that a crossing occurred. The rectangle is not a universal bound on curved
-motion outside it. Ingestion does not infer a crossing across a ground report or restart marker;
+track scoring; it does not assert that a crossing occurred. Short turns can also leave that rectangle.
+Fresh reports with finite subsonic speeds and changing headings now retain a surrounding candidate
+envelope over intervals shorter than 30 seconds, using the endpoint Hermite controls' possible reach.
+Raw ingestion, cached-aircraft selection and final store cropping use the same envelope. This keeps
+original observations for the normal track validation; it does not certify a crossing or bound arbitrary
+inferred motion. Stale or incomplete motion and longer gaps retain their previous selection behavior.
+Ingestion does not infer a crossing across a ground report or restart marker;
 cached-window slicing does not cross stored flight-leg boundaries. Separate retained sections remain
 separate legs, so filtering cannot invent a straight chord through discarded reports. Two neighbouring
 samples on each side still anchor interpolation, and the track model's existing gap and geometry checks
 still apply. No positions are invented. Older narrow caches that already discarded an aircraft need fresh ingestion to recover it;
 the fix can use bracketing
 samples in an existing wider cache, but cannot restore samples absent from the stored data.
+Raw checkpoints from the older retention policy are no longer reused; fresh ingestion creates version 2
+checkpoints. Completed processed stores remain usable, including their existing missing-report limitations.
 
 `locate` and `fetch` reuse the agreed NGS geoid height cached for the region's centre in both online and
 `--offline` mode. Offline mode uses the −30 m default only when that height is absent, unreadable or invalid,

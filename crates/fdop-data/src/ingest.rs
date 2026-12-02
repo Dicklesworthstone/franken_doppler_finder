@@ -683,11 +683,18 @@ fn parse_member(
         if !inside[i]
             && !inside[i + 1]
             && !b.new_leg
-            && spec.bbox.may_intersect_timed_segment(
+            && (spec.bbox.may_intersect_timed_segment(
                 (a.t, a.lat, a.lon),
                 (b.t, b.lat, b.lon),
                 (spec.t_start, spec.t_end),
-            )
+            ) || ((a.flags | b.flags) & pt_flags::STALE == 0
+                && spec.bbox.may_intersect_reported_turn(
+                    (a.t, a.lat, a.lon),
+                    (b.t, b.lat, b.lon),
+                    (a.gs_mps as f64, b.gs_mps as f64),
+                    (a.track_deg as f64, b.track_deg as f64),
+                    (spec.t_start, spec.t_end),
+                )))
         {
             keep[i] = true;
             keep[i + 1] = true;

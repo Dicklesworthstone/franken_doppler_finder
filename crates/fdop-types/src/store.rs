@@ -363,11 +363,20 @@ impl TrackStore {
                 let (a, b) = (pair[0], pair[1]);
                 if !inside[i]
                     && !inside[i + 1]
-                    && bbox.may_intersect_timed_segment(
+                    && (bbox.may_intersect_timed_segment(
                         (a.t, a.lat, a.lon),
                         (b.t, b.lat, b.lon),
                         (t0, t1),
-                    )
+                    ) || ((a.flags | b.flags) & pt_flags::STALE == 0
+                        && a.flags & pt_flags::NEW_LEG_AFTER == 0
+                        && b.flags & pt_flags::NEW_LEG == 0
+                        && bbox.may_intersect_reported_turn(
+                            (a.t, a.lat, a.lon),
+                            (b.t, b.lat, b.lon),
+                            (a.gs_mps as f64, b.gs_mps as f64),
+                            (a.track_deg as f64, b.track_deg as f64),
+                            (t0, t1),
+                        )))
                 {
                     keep[i] = true;
                     keep[i + 1] = true;
