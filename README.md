@@ -2657,8 +2657,13 @@ Design notes:
   terrain and remaining driver and hypothesis capacity. Recovered clouds use fine-ground chance
   calibration; any pair involving one uses a common fine-ground observer for quick scoring.
   Deferred raw-join recovery retains the same terrain choice. Memory overflows remain explicit
-  comparison cuts. Searches that already have two ordinary driver clouds keep their existing path;
-  this recovery does not revisit terrain omissions within those otherwise searchable runs.
+  comparison cuts. When two or more ordinary clouds exist but the complete ordinary fine search
+  finds no solution, a later pass can recover still-empty clouds and search the newly possible
+  pairs. Unrelated flights that fail the trace checks therefore cannot by themselves block a
+  supported low-altitude pair. Earlier comparisons retain their priority; the recovery uses only
+  remaining driver, hypothesis, quick and fine capacity, and any unfinished comparison is reported.
+  Searches with an ordinary fine survivor retain their existing path. Terrain omissions within
+  nonempty clouds, or after an ordinary fine solution exists, remain outside this recovery.
 - **Parallel, and repeatable up to exact ties.** rayon runs the STFT frames, the template bank, tracing and
   every search stage. Each FFT is pinned to one worker so it does not nest inside rayon. Null sampling uses a
   fixed hash. Candidates with exactly equal scores can come out in a different order from run to run.

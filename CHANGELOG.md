@@ -19,6 +19,35 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+### Recover low flyovers after unrelated coarse candidates fail
+
+Two nonempty coarse-terrain hypothesis clouds no longer block recovery of a different,
+supported low-altitude pair when the complete ordinary fine search finds no candidate.
+The search then retries still-empty clouds against fine terrain, using only remaining
+driver and hypothesis capacity. Newly possible pairs use the existing exact quick/fine
+scorers, including their first raw seed, and spend only the remaining comparison budgets.
+Recovered events receive fine-ground chance calibration; original clouds and nulls remain
+unchanged. Existing cuts prevent this late pass, and new cuts remain explicit in the
+funnel and warnings. An ordinary fine survivor preserves the previous search path.
+
+The native physical regression reproduces two true flyovers lost over 200 m of local
+relief while two unrelated ordinary candidates fail their trace checks. The original
+search returns no location; recovery matches both true flights within 10 m and 0.1 s
+of the synthetic observer and clock at local and Unix epochs. Controls cover the first
+and only raw pair, unchanged original nulls, partial hypothesis capacity, driver limits,
+exactly spent quick/fine budgets, unusable terrain and identical serialized output for
+an ordinary successful search. The existing early-terrain recovery and preservation
+regressions also pass in the native search-component build. The raw-join regression
+preserves the earlier recovery and checks first-representative budget accounting.
+
+This build uses the pinned compiler and actual search, track, physics and spectrogram
+code; measured-event adapters requiring the full fitting dependency are excluded from
+the temporary harness. Workspace checks, release selftest and recording replays remain
+outstanding. The recovery does not revisit nonempty clouds or a fine survivor later
+rejected during confirmation. Workspace formatting reports pre-existing differences;
+UBS stops with an incomplete Rust-callable analysis rather than completing its scan.
+No field-accuracy or runtime improvement is claimed.
+
 ### Preserve observed turning flights before trajectory matching
 
 Archive ingestion, stored-window cropping and deferred cached-aircraft selection now retain

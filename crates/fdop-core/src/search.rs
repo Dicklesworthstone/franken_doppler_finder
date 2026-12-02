@@ -1397,11 +1397,13 @@ fn recover_joined(
     consume: impl FnMut(&[Joined]) -> (Vec<bool>, bool),
 ) -> (usize, bool) {
     recover_joined_where(
-        hi, hj, ei, ej, r, tt, same_flight_min_dt, t_base, accepted, budget, |_| true, consume,
+        hi, hj, ei, ej, r, tt, same_flight_min_dt, t_base, accepted, budget, false, |_| true,
+        consume,
     )
 }
 
 /// Excluded aircraft assignments never spend a comparison or establish a cut.
+/// New pairs include their first representative; ordinary recovery has already tested it.
 #[allow(clippy::too_many_arguments)]
 fn recover_joined_where(
     hi: &[Hyp],
@@ -1414,6 +1416,7 @@ fn recover_joined_where(
     t_base: f64,
     accepted: &mut std::collections::HashSet<JoinCell>,
     budget: usize,
+    include_first: bool,
     include: impl Fn(&Joined) -> bool,
     mut consume: impl FnMut(&[Joined]) -> (Vec<bool>, bool),
 ) -> (usize, bool) {
@@ -1495,9 +1498,9 @@ fn recover_joined_where(
                             continue;
                         }
                         previous_pair = Some(j);
-                        if accepted.contains(&k) || visited.insert(k) {
-                            // Skip this cell's first occurrence: join_batches already
-                            // checked that representative in the original pass.
+                        if accepted.contains(&k) || (!include_first && visited.insert(k)) {
+                            // Ordinary recovery already checked each first representative.
+                            // A newly available event pair must include that point too.
                             continue;
                         }
                         if pending.contains(&k)
@@ -4310,6 +4313,7 @@ fn unresolved_fine_assignments(
 
 /// Only an exact fine-grid success closes a retried join cell. A loose quick fit
 /// cannot certify its other raw seeds, whose grids or CPA visits may differ.
+/// `include_first` also permits this same scorer to evaluate a newly available pair.
 #[allow(clippy::too_many_arguments)]
 fn recover_failed_fine_pair(
     hi: &[Hyp],
@@ -4322,6 +4326,7 @@ fn recover_failed_fine_pair(
     p: &SearchParams,
     nulls: &[EventNull],
     assignments: Option<&std::collections::HashSet<FlightAssignment>>,
+    include_first: bool,
     quick_budget: usize,
     fine_budget: usize,
 ) -> FineJoinRecovery {
@@ -4339,6 +4344,7 @@ fn recover_failed_fine_pair(
         p.start_lo - 86_400.0,
         &mut std::collections::HashSet::new(),
         quick_budget,
+        include_first,
         |j| assignments.is_none_or(|pending| {
             pending.contains(&flight_assignment((j.ei, j.ti), (j.ej, j.tj)))
         }),
@@ -4449,6 +4455,7 @@ pub fn run(inp: &SearchInputs, p: &SearchParams, progress: &(dyn Fn(&str) + Sync
     // no ordinary pair exists, so a new cloud cannot displace an existing join or fine
     // candidate at a later budget. Memory-demoted and nonempty clouds stay untouched.
     let mut drivers = hyps.iter().flatten().filter(|h| !h.is_empty()).count();
+    let ordinary_pair_available = drivers >= 2;
     if drivers < 2 && p.max_events >= 2 && !std::ptr::eq(inp.coarse_dem, inp.fine_dem) {
         for (ei, ev) in evs.iter().enumerate() {
             let cap = p
@@ -4786,6 +4793,7 @@ pub fn run(inp: &SearchInputs, p: &SearchParams, progress: &(dyn Fn(&str) + Sync
                 p,
                 &nulls,
                 Some(&pending_assignments),
+                false,
                 p.max_quick.saturating_sub(funnel.joined),
                 p.max_fine.saturating_sub(funnel.fine_scored),
             );
@@ -4811,6 +4819,149 @@ pub fn run(inp: &SearchInputs, p: &SearchParams, progress: &(dyn Fn(&str) + Sync
     }
     drop(pending_pairs);
     drop(pending_assignments);
+    // Two ordinary clouds can still explain no recording together. Their failed
+    // pairs must not suppress a real pair whose coarse-ground clouds were empty.
+    // Finish every original comparison first, then spend only its unused budgets.
+    if fine.is_empty()
+        && ordinary_pair_available
+        && funnel.truncated.is_empty()
+        && p.max_events >= 2
+        && drivers < p.max_events
+        && !std::ptr::eq(inp.coarse_dem, inp.fine_dem)
+    {
+        let mut recovered_events = Vec::new();
+        for (ei, ev) in evs.iter().enumerate() {
+            if drivers >= p.max_events {
+                break;
+            }
+            if fine_terrain[ei] || funnel.hypotheses[ei].1 != Some(0) {
+                continue;
+            }
+            let cap = p
+                .max_hyp_per_event
+                .min(p.max_hyp_total.saturating_sub(total));
+            let set = hypotheses(ev, tracks, p, &frame, inp.fine_dem, atmo, t_base, cap);
+            if set.count == 0 {
+                continue;
+            }
+            nulls[ei] = calibrate(ev, &set, tracks, p, &frame, inp.fine_dem, atmo, t_base);
+            fine_terrain[ei] = true;
+            funnel.hypotheses[ei].1 = set.stored.as_ref().map(Vec::len);
+            warnings.push(format!(
+                "{}: coarse terrain supplied no hypotheses; fine terrain found {} candidate hypotheses after ordinary pairs supplied no fine candidate",
+                ev.id, set.count
+            ));
+            if let Some(cloud) = &set.stored {
+                total += cloud.len();
+                drivers += 1;
+                recovered_events.push(ei);
+            } else {
+                let note = format!(
+                    "fine-terrain hypotheses {}: {} exceed the available budget of {cap}",
+                    ev.id, set.count
+                );
+                warnings.push(format!(
+                    "{note}, so it only confirms; narrow the region or dates"
+                ));
+                funnel.truncated.push(note);
+            }
+        }
+        let pairable: Vec<_> = funnel
+            .hypotheses
+            .iter()
+            .enumerate()
+            .filter_map(|(ei, (_, count))| count.is_some_and(|n| n > 0).then_some(ei))
+            .collect();
+        let mut pending = Vec::new();
+        for (x, &i) in pairable.iter().enumerate() {
+            for &j in &pairable[x + 1..] {
+                if recovered_events.contains(&i) || recovered_events.contains(&j) {
+                    let nmis = evs[i].misfit as u8 + evs[j].misfit as u8;
+                    let size = funnel.hypotheses[i].1.unwrap() as f64
+                        * funnel.hypotheses[j].1.unwrap() as f64;
+                    pending.push((nmis, size, i, j));
+                }
+            }
+        }
+        pending.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+        funnel.event_pairs += pending.len();
+        let fine_inputs = SearchInputs {
+            events: inp.events.clone(),
+            tracks,
+            heard_times: inp.heard_times.clone(),
+            coarse_dem: inp.fine_dem,
+            fine_dem: inp.fine_dem,
+            atmo,
+        };
+        for (_, _, i, j) in pending {
+            let (a, b) = if funnel.hypotheses[i].1 <= funnel.hypotheses[j].1 {
+                (i, j)
+            } else {
+                (j, i)
+            };
+            // The first clouds are already released. Rebuild only these two at
+            // their original allowances; their sum stays inside the reserved total.
+            let rebuild = |ei: usize| {
+                hypotheses(
+                    &evs[ei],
+                    tracks,
+                    p,
+                    &frame,
+                    if fine_terrain[ei] {
+                        inp.fine_dem
+                    } else {
+                        inp.coarse_dem
+                    },
+                    atmo,
+                    t_base,
+                    funnel.hypotheses[ei].1.unwrap_or(0),
+                )
+                .stored
+            };
+            let (Some(hi), Some(hj)) = (rebuild(a), rebuild(b)) else {
+                let note = format!(
+                    "fine-terrain join {}x{}: regenerated hypotheses exceeded their original allowance",
+                    evs[a].id, evs[b].id
+                );
+                warnings.push(note.clone());
+                funnel.truncated.push(note);
+                break;
+            };
+            let recovered = recover_failed_fine_pair(
+                &hi,
+                &hj,
+                a,
+                b,
+                &frame,
+                &evs,
+                &fine_inputs,
+                p,
+                &nulls,
+                None,
+                true,
+                p.max_quick.saturating_sub(funnel.joined),
+                p.max_fine.saturating_sub(funnel.fine_scored),
+            );
+            funnel.joined += recovered.joined;
+            funnel.quick_passed += recovered.quick_passed;
+            funnel.fine_scored += recovered.fine_scored;
+            fine.extend(recovered.candidates);
+            progress(&format!(
+                "fine-terrain join {}x{}: {} quick checks, {} grids",
+                evs[a].id, evs[b].id, recovered.joined, recovered.fine_scored
+            ));
+            if recovered.quick_cut || recovered.fine_cut {
+                let stage = if recovered.fine_cut { "fine" } else { "quick" };
+                let note = format!(
+                    "fine-terrain join {}x{}: {stage} budget exhausted; remaining alternatives or pairs are unchecked",
+                    evs[a].id, evs[b].id
+                );
+                warnings.push(note.clone());
+                funnel.truncated.push(note);
+                break;
+            }
+        }
+    }
     funnel.fine_passed = fine.len();
     progress(&format!("fine survivors: {}", fine.len()));
     fine.sort_by(|a, b| {
@@ -12031,6 +12182,231 @@ mod tests {
     }
 
     #[test]
+    fn fine_terrain_recovers_after_unrelated_coarse_pairs_fail() {
+        let (lat, lon) = (40.876466, -73.524951);
+        let enu = Enu::new(lat, lon, 0.0);
+        let coarse = FlatElevation(0.0);
+        let fine = FlatElevation(200.0);
+        let atmo = fdop_types::atmo::UniformAtmosphere(fdop_types::atmo::Medium::still(343.0));
+        let prop = Prop::still(343.0);
+        let x = observer(lat, lon, &fine).x;
+        let (mlat, mlon) = fdop_types::geo::m_per_deg(lat);
+        for start in [0.0, 1_788_895_000.0] {
+            let mut tracks = Vec::new();
+            let mut events = Vec::new();
+            for (key, position, velocity, when, tone, clock_error) in [
+                (
+                    "A",
+                    [0.0, 175.0, 420.0],
+                    [70.0, 0.0, 0.0],
+                    120.0,
+                    112.7,
+                    0.0,
+                ),
+                (
+                    "B",
+                    [175.0, 0.0, 480.0],
+                    [0.0, 85.0, 0.0],
+                    360.0,
+                    149.3,
+                    0.0,
+                ),
+                (
+                    "C",
+                    [0.0, 175.0, 1000.0],
+                    [150.0, 0.0, 0.0],
+                    220.0,
+                    173.1,
+                    2.0,
+                ),
+                (
+                    "D",
+                    [175.0, 0.0, 1000.0],
+                    [0.0, 210.0, 0.0],
+                    480.0,
+                    211.7,
+                    -2.0,
+                ),
+            ] {
+                let mut track = straight_track(
+                    &enu,
+                    position,
+                    velocity,
+                    start + when,
+                    start - 200.0,
+                    start + 800.0,
+                    5.0,
+                );
+                track.key = key.into();
+                let mut event =
+                    synth_event(key, &track, x, start, tone, prop.c, start + when, &prop);
+                event.sigma_hz = 0.002 * event.f0;
+                if clock_error != 0.0 {
+                    let samples: Vec<_> = event
+                        .tr_t
+                        .iter()
+                        .zip(&event.tr_f)
+                        .filter(|(time, _)| (**time - event.t_rec).abs() <= 10.0)
+                        .map(|(&time, &frequency)| (time, frequency))
+                        .collect();
+                    (event.tr_t, event.tr_f) = samples.into_iter().unzip();
+                    (event.q_t, event.q_f) = subsample(&event.tr_t, &event.tr_f, 40);
+                }
+                // These are physical observed curves. Two unrelated catalog matches lie
+                // inside their generous centre gates but disagree at the supplied clock.
+                // Their presence must not hide A/B, whose coarse ground is too low.
+                for time in &mut track.t {
+                    *time += clock_error;
+                }
+                tracks.push(track);
+                events.push(event);
+            }
+            let mut p = SearchParams::new(
+                start,
+                start,
+                600.0,
+                BBox::new(
+                    lat - 40.0 / mlat,
+                    lon - 40.0 / mlon,
+                    lat + 40.0 / mlat,
+                    lon + 40.0 / mlon,
+                ),
+            );
+            p.refine_half_m = 100.0;
+            let frame = Frame::new(&p.region);
+            for (i, event) in events.iter().enumerate() {
+                let cloud = hypotheses(
+                    event,
+                    &tracks,
+                    &p,
+                    &frame,
+                    &coarse,
+                    &atmo,
+                    start - 86_400.0,
+                    10_000,
+                );
+                assert_eq!(cloud.count > 0, i >= 2, "{}: {}", event.id, cloud.count);
+            }
+            let input = SearchInputs {
+                heard_times: events.iter().map(|event| event.t_rec).collect(),
+                events,
+                tracks: &tracks,
+                coarse_dem: &coarse,
+                fine_dem: &fine,
+                atmo: &atmo,
+            };
+            let ordinary = SearchInputs {
+                events: input.events[2..].to_vec(),
+                heard_times: input.heard_times.clone(),
+                ..input
+            };
+            let rejected = run(&ordinary, &p, &|_| {});
+            assert!(rejected.funnel.joined > 0);
+            assert!(rejected.candidates.is_empty(), "{:?}", rejected.candidates);
+            assert!(rejected.funnel.truncated.is_empty());
+            let available = SearchInputs {
+                events: input.events.clone(),
+                heard_times: input.heard_times.clone(),
+                coarse_dem: &fine,
+                ..input
+            };
+            let supported = run(&available, &p, &|_| {});
+            assert_eq!(supported.funnel.hypotheses[0].1, Some(1));
+            assert_eq!(supported.funnel.hypotheses[1].1, Some(1));
+            assert!(supported.candidates.first().is_some_and(|answer| {
+                haversine_m(lat, lon, answer.lat, answer.lon) < 10.0
+                    && (answer.t_start_utc - start).abs() < 0.1
+            }));
+            let recovered = run(&input, &p, &|_| {});
+            let winner = recovered.candidates.first().unwrap_or_else(|| {
+                panic!(
+                    "fine-supported pair lost after coarse failures: {:?}",
+                    recovered.funnel
+                )
+            });
+            assert!(haversine_m(lat, lon, winner.lat, winner.lon) < 10.0);
+            assert!((winner.t_start_utc - start).abs() < 0.1);
+            for key in ["A", "B"] {
+                assert!(winner.events.iter().any(|matched| matched.event == key
+                    && matched.flight == key
+                    && matched.chi < 0.1
+                    && matched.coverage == 1.0));
+            }
+            assert!(recovered.funnel.truncated.is_empty());
+            assert_eq!(recovered.funnel.event_pairs, 6);
+            assert_eq!(recovered.funnel.joined, 6);
+            assert_eq!(
+                serde_json::to_value(&recovered.nulls[..2]).unwrap(),
+                serde_json::to_value(&supported.nulls[..2]).unwrap()
+            );
+            assert_eq!(
+                serde_json::to_value(&recovered.nulls[2..]).unwrap(),
+                serde_json::to_value(&rejected.nulls).unwrap()
+            );
+            if start == 0.0 {
+                let ordinary_hypotheses: usize = rejected
+                    .funnel
+                    .hypotheses
+                    .iter()
+                    .map(|(_, n)| n.unwrap())
+                    .sum();
+                for limit in ["drivers", "hypotheses", "quick", "fine"] {
+                    let mut limited = p.clone();
+                    match limit {
+                        "drivers" => limited.max_events = 2,
+                        "hypotheses" => limited.max_hyp_total = ordinary_hypotheses + 1,
+                        "quick" => limited.max_quick = rejected.funnel.joined,
+                        _ => limited.max_fine = rejected.funnel.fine_scored,
+                    }
+                    let refusal = run(&input, &limited, &|_| {});
+                    assert!(refusal.candidates.is_empty(), "{limit}");
+                    assert!(!refusal.margin_passes(0.0));
+                    assert!(refusal.funnel.joined <= limited.max_quick);
+                    assert!(refusal.funnel.fine_scored <= limited.max_fine);
+                    assert_eq!(refusal.funnel.truncated.is_empty(), limit == "drivers");
+                    if limit == "drivers" {
+                        assert_eq!(refusal.funnel.hypotheses[0].1, Some(0));
+                        assert_eq!(refusal.funnel.hypotheses[1].1, Some(0));
+                    } else if limit == "hypotheses" {
+                        assert_eq!(refusal.funnel.hypotheses[0].1, Some(1));
+                        assert_eq!(refusal.funnel.hypotheses[1].1, None);
+                    }
+                }
+                let unavailable = FlatElevation(1000.0);
+                let invalid = SearchInputs {
+                    events: input.events.clone(),
+                    heard_times: input.heard_times.clone(),
+                    fine_dem: &unavailable,
+                    ..input
+                };
+                assert!(run(&invalid, &p, &|_| {}).candidates.is_empty());
+                // When the ordinary C/D pair does work, its full result must stay
+                // identical whether or not unused driver slots could admit A/B.
+                let mut matching_tracks = tracks.clone();
+                for (track, shift) in matching_tracks[2..].iter_mut().zip([2.0, -2.0]) {
+                    for time in &mut track.t {
+                        *time -= shift;
+                    }
+                }
+                let valid = SearchInputs {
+                    events: input.events.clone(),
+                    heard_times: input.heard_times.clone(),
+                    tracks: &matching_tracks,
+                    ..input
+                };
+                let mut full = p.clone();
+                full.max_events = 2;
+                let original = run(&valid, &full, &|_| {});
+                assert!(!original.candidates.is_empty());
+                assert_eq!(
+                    serde_json::to_value(run(&valid, &p, &|_| {})).unwrap(),
+                    serde_json::to_value(original).unwrap()
+                );
+            }
+        }
+    }
+
+    #[test]
     fn fine_terrain_recovers_flyovers_missing_from_the_coarse_cloud() {
         let (lat, lon) = (40.876466, -73.524951);
         let enu = Enu::new(lat, lon, 0.0);
@@ -12669,7 +13045,7 @@ mod tests {
                 (0, false)
             );
             let recovered =
-                recover_failed_fine_pair(&hi, &hj, 0, 1, &frame, &events, &inp, &p, &[], None, 1, 1);
+                recover_failed_fine_pair(&hi, &hj, 0, 1, &frame, &events, &inp, &p, &[], None, false, 1, 1);
             assert_eq!(
                 (
                     recovered.joined,
@@ -12689,6 +13065,21 @@ mod tests {
                     && m.chi < 0.01
                     && m.coverage >= 0.99));
             }
+            // A newly available pair must test its first representative before
+            // recovering the same hidden alternative, under one shared allowance.
+            let fresh = recover_failed_fine_pair(
+                &hi, &hj, 0, 1, &frame, &events, &inp, &p, &[], None, true, 2, 2,
+            );
+            assert_eq!((fresh.joined, fresh.fine_scored), (2, 2));
+            assert!(!fresh.quick_cut && !fresh.fine_cut);
+            assert_eq!(fresh.candidates.len(), 1);
+            assert!(haversine_m(fresh.candidates[0].lat, fresh.candidates[0].lon, lat, lon) < 1.0);
+            let first_only = recover_failed_fine_pair(
+                &hi, &hj, 0, 1, &frame, &events, &inp, &p, &[], None, true, 1, 1,
+            );
+            assert_eq!((first_only.joined, first_only.fine_scored), (1, 1));
+            assert!(first_only.candidates.is_empty());
+            assert!(first_only.quick_cut && !first_only.fine_cut);
             // A/C supply a normal fine survivor for the very same two events,
             // but at the mirror place. It must neither close A/B nor be discarded
             // when A/B's hidden raw seed recovers the actual observer.
@@ -12719,7 +13110,7 @@ mod tests {
                 pending
             );
             let recovered = recover_failed_fine_pair(
-                &hj, &hi, 1, 0, &frame, &events, &inp, &p, &[], Some(&pending), 1, 1,
+                &hj, &hi, 1, 0, &frame, &events, &inp, &p, &[], Some(&pending), false, 1, 1,
             );
             assert!(!recovered.quick_cut && !recovered.fine_cut);
             ordinary.extend(recovered.candidates);
@@ -12736,12 +13127,12 @@ mod tests {
                 hyp(1, 2, 2.0, 0.0),
             ];
             let eligible = recover_failed_fine_pair(
-                &hi, &excluded, 0, 1, &frame, &events, &inp, &p, &[], None, 0, 0,
+                &hi, &excluded, 0, 1, &frame, &events, &inp, &p, &[], None, false, 0, 0,
             );
             assert!(eligible.quick_cut, "the excluded assignment has a real raw alternative");
             let ignored = recover_failed_fine_pair(
                 &hi, &excluded, 0, 1, &frame, &events, &inp, &p, &[],
-                Some(&pending), 0, 0,
+                Some(&pending), false, 0, 0,
             );
             assert_eq!((ignored.joined, ignored.quick_passed, ignored.fine_scored), (0, 0, 0));
             assert!(ignored.candidates.is_empty() && !ignored.quick_cut && !ignored.fine_cut);
@@ -12757,6 +13148,7 @@ mod tests {
                     &p,
                     &[],
                     None,
+                    false,
                     quick,
                     fine,
                 );
@@ -12769,7 +13161,7 @@ mod tests {
             wrong[1].tr_f.reverse();
             (wrong[1].q_t, wrong[1].q_f) = subsample(&wrong[1].tr_t, &wrong[1].tr_f, 40);
             let rejected =
-                recover_failed_fine_pair(&hi, &hj, 0, 1, &frame, &wrong, &inp, &p, &[], None, 10, 10);
+                recover_failed_fine_pair(&hi, &hj, 0, 1, &frame, &wrong, &inp, &p, &[], None, false, 10, 10);
             assert!(
                 rejected.candidates.is_empty(),
                 "a rising second curve cannot locate this pair"
