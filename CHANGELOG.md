@@ -19,6 +19,35 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+### Recover a physical ridge after an incomplete seed startup
+
+A free-trace seed can now retry the existing independently corroborated recovery when neither
+tracing direction establishes the existing eight-entry slope history. Previously even one
+isolated observation could suppress that retry while leaving too little history for ordinary
+continuation recovery. Histories remain separate by direction; an established one-sided trace
+keeps its original path. All ordinary seeds run first, and recovery preserves their exact
+frequencies and SNR. Peak, band, motion, endpoint, SNR, robust-z and downstream fit gates are
+unchanged.
+
+The new physical PCM regression covers a nonempty stalled startup, at least 95% pass coverage,
+preserved observations, ridge accuracy, ordinary prepared-fit geometry and the one-sided
+exclusion. A standalone native replay of the actual tracer over the independently generated
+PCM spectrogram recovered 596 of 596 frames from four original points. Added observations had
+0.932259 Hz RMS error and at most 5.486115 Hz error, within the unchanged 6 Hz band. The separate
+established-history seed remained at its original seven points.
+
+An independent SciPy reconstruction of the existing multistart robust fit, trim and linear
+refit retained 464 points and recovered 200.110494 m/s, 2016.420204 m and heard CPA 30.046274 s
+against 200 m/s, 2000 m and 30 s truth, with 0.136946 Hz fit RMS. It used the production-derived
+initial guess rather than the physical truth. This is numerical corroboration, not execution
+of the native fsci fitter or an end-to-end location result.
+
+Independent source review and git diff --check passed. Pinned rustfmt parsed the source and
+formatted the new regression; the whole-file check had pre-existing formatting drift. The nine
+extracted negative-control tests started compilation without a completed result before the
+execution environment became unavailable. Those controls, the new complete Rust regression,
+full workspace checks, release selftest and recording replays remain unverified for this change.
+
 ### Recover two-flight solutions suppressed by a coarse join
 
 A quick-passing representative could suppress every other raw join in its 600 m / 20 s cell,

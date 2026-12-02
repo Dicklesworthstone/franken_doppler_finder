@@ -705,7 +705,7 @@ fn seed_slope(
 /// A failed seed can start on a chirp whose own spectral lobe fills the ordinary
 /// noise reference. Require observed motion in three neighboring profiles, the
 /// full integration and independent endpoints before lending it a direction.
-/// This never initializes a seed that already supplied an accepted point.
+/// This never initializes a seed that already established its own slope history.
 fn recovered_seed_slope(
     spec: &Spec,
     j: usize,
@@ -774,6 +774,10 @@ fn recovered_seed_slope(
     })
 }
 
+/// The initial seed occupies one history entry. Keep startup eligibility identical to
+/// the point at which either tracing direction can estimate its own observed slope.
+const MIN_SLOPE_HISTORY: usize = 8;
+
 fn polyfit_slope(x: &[f64], y: &[f64]) -> f64 {
     let n = x.len() as f64;
     let (mx, my) = (x.iter().sum::<f64>() / n, y.iter().sum::<f64>() / n);
@@ -821,14 +825,14 @@ fn ridge_trace_with_seed_recovery(
                   slope0,
                   corroborated,
                   got: &mut std::collections::BTreeMap<usize, (f64, f64)>| {
-        let mut observed = false;
+        let mut established = false;
         for dir in [1i64, -1] {
             let (mut ht, mut hf) = (vec![spec.t[j0]], vec![fs]);
             let (mut j, mut misses) = (j0 as i64, 0usize);
             let (mut f_last, mut t_last) = (fs, spec.t[j0]);
             while j >= 0 && (j as usize) < nt {
                 let ju = j as usize;
-                let slope = if ht.len() >= 8 {
+                let slope = if ht.len() >= MIN_SLOPE_HISTORY {
                     let k0 = ht.len().saturating_sub(p.slope_pts);
                     let tl = ht[ht.len() - 1];
                     let xs: Vec<f64> = ht[k0..].iter().map(|x| x - tl).collect();
@@ -843,7 +847,7 @@ fn ridge_trace_with_seed_recovery(
                         // A new seed may borrow its corroborated slope only inside the
                         // independently observed integration window, until history forms.
                         let supported_seed = corroborated && ju.abs_diff(j0) <= half;
-                        (recover_lobes && (ht.len() >= 8 || supported_seed))
+                        (recover_lobes && (ht.len() >= MIN_SLOPE_HISTORY || supported_seed))
                             .then(|| {
                                 recovered_continuation_slope(spec, ju, f_pred, slope, p, nb, half)
                             })
@@ -858,9 +862,9 @@ fn ridge_trace_with_seed_recovery(
                         if !corroborated && e.1 < snr {
                             *e = (fhat, snr);
                         }
-                        observed = true;
                         ht.push(spec.t[ju]);
                         hf.push(fhat);
+                        established |= ht.len() >= MIN_SLOPE_HISTORY;
                         f_last = fhat;
                         t_last = spec.t[ju];
                         misses = 0;
@@ -875,7 +879,10 @@ fn ridge_trace_with_seed_recovery(
                 j += dir;
             }
         }
-        observed
+        // A few isolated points can precede a stalled startup. Until one direction
+        // builds the existing slope history, they must not prevent an independently
+        // corroborated seed from filling the still-unobserved frames.
+        established
     };
     let mut missing = Vec::new();
     for &(ts, fs) in seeds {
@@ -1203,6 +1210,73 @@ mod tests {
             assert_eq!(new.f, old.f, "seed recovery changed an original frequency");
             assert_eq!(new.snr, old.snr, "seed recovery changed original evidence");
         }
+    }
+
+    #[test]
+    fn isolated_points_do_not_block_a_corroborated_pcm_seed() {
+        let (spec, received) = continuation_pcm_scene(true, 0.15);
+        let p = TraceParams {
+            integ_s: 1.5,
+            ..Default::default()
+        };
+        let j = spec.frame_index(25.45);
+        let seeds = [(spec.t[j], received[j])];
+        let original = ridge_trace_with_seed_recovery(&spec, &seeds, &p, true, false);
+        // A few stray readings previously blocked recovery despite neither
+        // direction reaching the existing history length (which includes its seed).
+        assert!(!original.is_empty());
+        assert!(original.len() + 1 < MIN_SLOPE_HISTORY);
+        let recovered = ridge_trace(&spec, &seeds, &p);
+        assert!(recovered.len() >= spec.nt() * 95 / 100);
+        assert!(recovered.t.first().is_some_and(|&time| time < 1.0));
+        assert!(recovered.t.last().is_some_and(|&time| time > 59.0));
+        for ((&time, &frequency), &snr) in original.t.iter().zip(&original.f).zip(&original.snr) {
+            let i = recovered
+                .t
+                .binary_search_by(|t| t.total_cmp(&time))
+                .unwrap();
+            assert_eq!(recovered.f[i], frequency);
+            assert_eq!(recovered.snr[i], snr);
+        }
+        // Preserve even the original outliers. Only newly observed points must
+        // follow the physical ridge; the ordinary robust fitter handles outliers.
+        let added_errors: Vec<_> = recovered
+            .t
+            .iter()
+            .zip(&recovered.f)
+            .filter(|(time, _)| original.t.binary_search_by(|t| t.total_cmp(time)).is_err())
+            .map(|(&time, &frequency)| frequency - received[spec.frame_index(time)])
+            .collect();
+        let rms =
+            (added_errors.iter().map(|e| e * e).sum::<f64>() / added_errors.len() as f64).sqrt();
+        assert!(rms < 1.5, "new physical observations: {rms} Hz RMS");
+        assert!(added_errors.iter().all(|error| error.abs() < p.band));
+        let fit = crate::fit::prepare_constant_velocity(
+            &recovered.t,
+            &recovered.f,
+            343.0,
+            crate::fit::Side::Both,
+        )
+        .expect("the recovered physical pass must support its ordinary fit");
+        let best = fit.best();
+        assert!((best.f0 - 400.0).abs() < 1.0, "{best:?}");
+        assert!((best.v - 200.0).abs() < 2.0, "{best:?}");
+        assert!((best.d - 2000.0).abs() < 50.0, "{best:?}");
+        assert!((best.t0r - 30.0).abs() < 0.2, "{best:?}");
+        assert!(best.rmse < 0.5, "{best:?}");
+        assert!(fit.inlier_times().len() > 400);
+
+        // A different seed already reaches the slope-history threshold in one
+        // direction. Do not reopen it just because the other direction stalls.
+        let j = spec.frame_index(25.05);
+        let seeds = [(spec.t[j], received[j])];
+        let original = ridge_trace_with_seed_recovery(&spec, &seeds, &p, true, false);
+        assert!(original.len() + 1 >= MIN_SLOPE_HISTORY);
+        assert!(original.t.iter().all(|&time| time > spec.t[j]));
+        let unchanged = ridge_trace(&spec, &seeds, &p);
+        assert_eq!(unchanged.t, original.t);
+        assert_eq!(unchanged.f, original.f);
+        assert_eq!(unchanged.snr, original.snr);
     }
 
     #[test]
