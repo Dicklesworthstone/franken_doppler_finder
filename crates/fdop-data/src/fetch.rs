@@ -1158,6 +1158,77 @@ fn publish_day(
     Ok(published)
 }
 
+/// A repaired raw feed can survive an interrupted day publication. Do not let the
+/// older, readable-but-incomplete processed catalogue hide those recovered aircraft.
+/// Only the original release identities may repair it, and every original feed must
+/// parse completely before the normal atomic day publication replaces anything.
+fn recover_parsed_day(
+    dir: &Path,
+    day: (i64, u32, u32),
+    feedset: &str,
+    spec: &IngestSpec,
+    cached: &CachedDay,
+    opts: &FetchOptions,
+    notes: &mut Vec<String>,
+) -> Option<(PathBuf, CachedDay)> {
+    let errors = cached.meta.stats["parse_errors"].as_u64().filter(|&n| n > 0)?;
+    if !matches_day_releases(&cached.meta.sources, day, feedset) {
+        return None;
+    }
+    let context = day_context(day);
+    let include_mlat = feedset.contains("mlatonly");
+    let mut releases = crate::raw_cache::recovery_releases(dir, &[], context, include_mlat);
+    releases.retain(|release| cached.meta.sources.contains(&release.tag));
+    let main = if feedset.starts_with("prod") {
+        Feed::Prod
+    } else {
+        Feed::Staging
+    };
+    let (_, _, store) = crate::raw_cache::rebuild_day(
+        dir,
+        &releases,
+        spec,
+        context,
+        include_mlat,
+        include_mlat.then_some(main),
+        |release, error| {
+            opts.say(&format!(
+                "[adsb] WARNING {}: raw checkpoint unavailable during trace repair ({error}); retaining the processed catalogue",
+                release.tag,
+            ));
+        },
+    )?;
+    let mut expected_sources = cached.meta.sources.clone();
+    expected_sources.sort();
+    if store.meta.sources != expected_sources
+        || store.meta.stats["parse_errors"].as_u64() != Some(0)
+    {
+        return None;
+    }
+    let label = format!("{:04}-{:02}-{:02}", day.0, day.1, day.2);
+    let (_, key) = bbox_key(&spec.bbox);
+    let path = dir.join(format!("{}_{key}.fdtrk", cache_feedset(feedset, spec.include_jets)));
+    let restored = match publish_day(store, &path, &label, opts) {
+        Ok(restored) => restored,
+        Err(error) => {
+            // This repair is optional: the caller still holds the checked original
+            // inode. Preserve its usable aircraft and original parse-error warning.
+            let note = format!(
+                "{label}: could not publish the fully parsed local repair ({error}); retaining the incomplete processed catalogue"
+            );
+            opts.say(&format!("[adsb] WARNING {note}"));
+            notes.push(note);
+            return None;
+        }
+    };
+    let note = format!(
+        "{label}: recovered fully parsed ADS-B coverage after {errors} unreadable trace member(s) in the processed catalogue; rebuilt all original feeds from complete local raw checkpoints"
+    );
+    opts.say(&format!("[adsb] {note}"));
+    notes.push(note);
+    Some((path, restored))
+}
+
 /// Tracks for `spec` (bbox + window), downloading and caching whole UTC days as needed.
 pub fn fetch_window(
     spec: &IngestSpec,
@@ -1280,7 +1351,12 @@ fn fetch_window_with_sources(
         };
         let required_context = (days.len() > 1).then(|| day_context(day));
         let mut partial = None;
-        if let Some((p, s)) = find_cached(&dir, feedset, &want, &label, opts, required_context) {
+        if let Some((mut p, mut s)) = find_cached(&dir, feedset, &want, &label, opts, required_context) {
+            if let Some((path, restored)) =
+                recover_parsed_day(&dir, day, feedset, &day_spec(day), &s, opts, &mut notes)
+            {
+                (p, s) = (path, restored);
+            }
             if cache_context_note(&label, &s, required_context).is_none()
                 && has_release_tags(&s.meta.sources)
             {
@@ -1351,8 +1427,13 @@ fn fetch_window_with_sources(
                             || (mlat_discovery_failed
                                 && fs.strip_suffix("+mlatonly") == Some(a.as_str()))
                     }))
-                && let Some((p, s)) = find_cached(&dir, fs, &want, &label, opts, required_context)
+                && let Some((mut p, mut s)) = find_cached(&dir, fs, &want, &label, opts, required_context)
             {
+                if let Some((path, restored)) =
+                    recover_parsed_day(&dir, day, fs, &day_spec(day), &s, opts, &mut notes)
+                {
+                    (p, s) = (path, restored);
+                }
                 if has_release_tags(&s.meta.sources) {
                     partial = Some((*fs, p, s));
                     break;
@@ -2256,6 +2337,153 @@ mod tests {
         assert!(recovered.legs.iter().any(|leg| leg.icao == "a1b2c3"));
         assert_eq!(recovered.meta.stats["notes"], serde_json::json!([]));
         assert_eq!(import().unwrap(), 0);
+    }
+
+
+    #[test]
+    fn completed_raw_repairs_restore_aircraft_hidden_by_a_partially_parsed_day() {
+        use crate::ingest::tests::{gz, pc12_json, tar_of};
+
+        let context = day_context((2026, 9, 8));
+        for main in [Feed::Prod, Feed::Staging] {
+            for include_mlat in [false, true] {
+                for problem in [
+                    "none", "missing raw", "partial raw", "wrong release", "short time",
+                    "narrow region", "unknown policy", "missing MLAT", "complete processed",
+                    "publication",
+                ] {
+                    if problem == "missing MLAT" && !include_mlat {
+                        continue;
+                    }
+                    let mut f = offline_raw_fixture(main, false);
+                    f.want.keep_unknown = true;
+                    let first = pc12_json();
+                    let second = first.replace("A1B2C3", "D4E5F6").replace("PC12", "C208");
+                    let archive = |second: &str| tar_of(&[
+                        ("trace_full_a1b2c3.json", gz(&first)),
+                        ("trace_full_d4e5f6.json", gz(second)),
+                    ]);
+                    let complete = archive(&second);
+                    let damaged = archive("broken");
+                    let parse = |bytes: &[u8]| {
+                        ingest_day_reader(bytes, main.label(), &f.spec, &|_| {}, context).unwrap()
+                    };
+                    let complete_part = parse(&complete);
+                    let damaged_part = parse(&damaged);
+                    assert_eq!(complete_part.1.parse_errors, 0);
+                    assert_eq!(damaged_part.1.parse_errors, 1);
+                    f.releases[0] = checkpoint_release(main, &complete);
+                    let selected = if include_mlat { 2 } else { 1 };
+                    let mut tags: Vec<_> = f.releases[..selected]
+                        .iter().map(|release| release.tag.clone()).collect();
+                    tags.sort();
+                    let old_spec = if problem == "publication" {
+                        IngestSpec { bbox: bbox_key(&f.spec.bbox.padded_km(20.0)).0, ..f.spec }
+                    } else {
+                        f.spec
+                    };
+                    let old_main = if problem == "complete processed" {
+                        parse(&tar_of(&[("trace_full_a1b2c3.json", gz(&first))]))
+                    } else {
+                        ingest_day_reader(
+                            damaged.as_slice(), main.label(), &old_spec, &|_| {}, context,
+                        ).unwrap()
+                    };
+                    let mut old_parts = vec![old_main];
+                    if include_mlat {
+                        old_parts.push(ingest_day_reader(
+                            f.archives[1].as_slice(), Feed::Mlatonly.label(),
+                            &old_spec, &|_| {}, context,
+                        ).unwrap());
+                    }
+                    let old = build_day_store(old_parts, &old_spec, tags.clone(), context);
+                    let feedset = feedset_name(main, include_mlat);
+                    let path = f.dir.join(format!(
+                        "{}_{}.fdtrk", feedset, bbox_key(&old_spec.bbox).1,
+                    ));
+                    old.save(&path).unwrap();
+                    let old_bytes = std::fs::read(&path).unwrap();
+                    let old = merge_stores(vec![old], DAY_JOIN_GAP_S)
+                        .filtered(&f.want.bbox, f.want.t_start, f.want.t_end);
+                    assert!(old.legs.iter().any(|leg| leg.icao == "a1b2c3"));
+                    assert!(!old.legs.iter().any(|leg| leg.icao == "d4e5f6"));
+
+                    let mut expected_parts = vec![complete_part.clone()];
+                    if include_mlat {
+                        expected_parts.push(f.parts[1].clone());
+                        if problem != "missing MLAT" {
+                            f.checkpoint(1);
+                        }
+                    }
+                    let expected = merge_stores(vec![build_day_store(
+                        expected_parts, &f.spec, tags.clone(), context,
+                    )], DAY_JOIN_GAP_S).filtered(&f.want.bbox, f.want.t_start, f.want.t_end);
+                    assert!(expected.legs.iter().any(|leg| leg.icao == "d4e5f6"));
+                    let mut raw_spec = f.spec;
+                    let mut release = f.releases[0].clone();
+                    match problem {
+                        "wrong release" => {
+                            release.tag = crate::adsblol::tag_for(2026, 9, 8, main, 1);
+                            release.parts[0].name = format!("{}.tar", release.tag);
+                            release.parts[0].url = format!("https://example.invalid/{}.tar", release.tag);
+                        }
+                        "short time" => raw_spec.t_start += 1.0,
+                        "narrow region" => raw_spec.bbox.east -= 0.1,
+                        "unknown policy" => raw_spec.keep_unknown = false,
+                        _ => {}
+                    }
+                    if problem != "missing raw" {
+                        crate::raw_cache::save(
+                            &f.dir, &release, &raw_spec, context,
+                            if problem == "partial raw" { &damaged_part } else { &complete_part },
+                        ).unwrap();
+                    }
+                    let opts = FetchOptions {
+                        offline: true, include_mlat, ..Default::default()
+                    };
+                    // Public offline fetch exercises cache selection, the normal raw
+                    // decoder, feed/altitude reconciliation and atomic day publication.
+                    if problem == "publication" {
+                        // The existing usable day remains available if an optional
+                        // repair cannot be published. Never claim complete recovery.
+                        let target = f.dir.join(format!(
+                            "{}_{}.fdtrk", feedset, bbox_key(&f.spec.bbox).1,
+                        ));
+                        std::fs::create_dir_all(&target).unwrap();
+                        assert!(target.is_dir());
+                    }
+                    let got = fetch_window(&f.want, &f.cache, &opts).unwrap();
+                    assert_eq!(got.meta.sources, tags, "{main:?}/{include_mlat}/{problem}");
+                    let notes = got.meta.stats["notes"].as_array().unwrap();
+                    assert_eq!(notes.iter().any(|note| note.as_str().unwrap()
+                        .contains("could not publish the fully parsed local repair")),
+                        problem == "publication");
+                    if problem == "none" {
+                        assert_same_legs(&got.legs, &expected.legs);
+                        let published = TrackStore::load(&path).unwrap();
+                        assert_eq!(published.meta.stats["parse_errors"], 0);
+                        assert!(notes.iter().any(|note| note.as_str().unwrap()
+                            .contains("recovered fully parsed ADS-B coverage")));
+                        assert!(!notes.iter().any(|note| note.as_str().unwrap()
+                            .contains("trace members could not be parsed")));
+                        let second = fetch_window(&f.want, &f.cache, &opts).unwrap();
+                        assert_same_legs(&second.legs, &got.legs);
+                        assert!(!second.meta.stats["notes"].as_array().unwrap().iter()
+                            .any(|note| note.as_str().unwrap()
+                                .contains("recovered fully parsed ADS-B coverage")));
+                    } else {
+                        assert_same_legs(&got.legs, &old.legs);
+                        assert_eq!(std::fs::read(&path).unwrap(), old_bytes,
+                            "{main:?}/{include_mlat}/{problem}: incomplete repair replaced a usable day");
+                        assert!(!notes.iter().any(|note| note.as_str().unwrap()
+                            .contains("recovered fully parsed ADS-B coverage")));
+                        assert_eq!(notes.iter().any(|note| note.as_str().unwrap()
+                            .contains("trace members could not be parsed")),
+                            problem != "complete processed");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

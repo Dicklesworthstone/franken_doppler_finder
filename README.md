@@ -1595,6 +1595,13 @@ were skipped. Raw checkpoints and processed day catalogues whose saved counts sh
 trace failed are skipped while the fetcher looks for another usable copy. This cannot identify
 older false-empty caches whose saved counts incorrectly recorded successful parsing.
 
+A processed day with recorded trace parse failures also checks for a fully parsed local repair
+before reuse. Complete raw checkpoints for every exact original release can rebuild the day
+and restore omitted aircraft, including offline. Recovery keeps the existing time, region,
+aircraft-policy, altitude and feed checks. An unavailable or incompatible repair leaves the
+usable catalogue and its incomplete-data warning in place. If publishing an optional repair
+fails, the existing catalogue remains usable and the report explains the failure.
+
 Completed raw feed checkpoints live under `adsb/<YYYY-MM-DD>/raw/` as
 `<feed[+jets]>_<S>_<W>_<N>_<E>.fdopraw.gz`. They retain the filtered reports before
 cross-feed reconciliation, including both altitude measurements, duplicate reports and
@@ -2935,6 +2942,16 @@ second weather wait; a larger footprint can require another archive download.
 ---
 
 ## Testing
+
+### Restore aircraft omitted by an incomplete processed cache
+
+`completed_raw_repairs_restore_aircraft_hidden_by_a_partially_parsed_day` exercises real
+synthetic tar ingestion, raw checkpoints, processed stores and the public offline fetch path.
+Its 38 scenarios cover prod/staging with optional MLAT, restoration of the missing aircraft,
+unavailable or incompatible repairs, unchanged complete caches, and preservation of the original
+catalogue when optional publication fails. Successful repairs are compared with a fresh build
+of the complete feeds. Independent source review found no blocking issue; the native regression
+and workspace checks have not run because the execution environment became unavailable.
 
 ### Recover a two-flight location hidden by the first coarse join
 

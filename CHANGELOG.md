@@ -19,6 +19,25 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+### Recover missing aircraft from completed local raw repairs
+
+A processed ADS-B day that recorded unreadable trace members no longer permanently hides
+aircraft already recovered in complete local raw checkpoints. Before reusing that catalogue,
+the fetcher can rebuild every exact original release through the normal decoder, feed/altitude
+reconciliation and atomic publication. This works offline and adds no discovery calls or
+downloads. Complete processed stores keep their existing path. Missing or incompatible raw
+coverage preserves the prior usable catalogue and its parse warning; optional publication
+failure also preserves it and adds an explicit report warning.
+
+The offline regression `completed_raw_repairs_restore_aircraft_hidden_by_a_partially_parsed_day`
+contains 38 scenarios across prod/staging and optional MLAT: four successful recoveries,
+26 completeness/compatibility exclusions, four unchanged complete caches and four failed
+publications preserving the original cache bytes and aircraft. It uses actual synthetic tar
+ingestion and the public fetch path, comparing restored tracks against a fresh complete build.
+Independent source review found no blocking issue. Native regression execution, workspace
+checks and recording replays remain unrun because the execution environment became unavailable;
+no new accuracy or timing result is claimed.
+
 ### Recover a physical ridge after an incomplete seed startup
 
 A free-trace seed can now retry the existing independently corroborated recovery when neither
