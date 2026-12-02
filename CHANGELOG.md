@@ -19,6 +19,37 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+### Retain observed ridges when full-trace sampling leaves gaps
+
+The measured-event handoff now fills unused full-trace sampling slots with actual
+observations. Uniform time targets can repeatedly select the same endpoint beside a
+long gap, leaving a dense central ridge underrepresented relative to sparse distant
+tails. The sampler preserves every original selection and paired frequency, then splits
+the widest gaps in observed timestamp ranks until the existing 360-point allowance is
+filled or no unique observations remain. It never invents observations inside a gap.
+
+The 40-point quick sample and its established full-trace fallback remain unchanged.
+An initial broader implementation changed that fallback's behavior; the existing native
+regression caught it, and filling was confined to an explicit full-trace helper before
+publication. Original complete samples, invalid inputs, repeated-timestamp representatives,
+endpoints and effective-information limits retain their previous behavior. Fit, coverage,
+clock and confidence thresholds do not change.
+
+The physical regression uses 391 noisy observations from a retarded flight model, with a
+continuous 36-second central ridge and sparse tails inside the actual 600-second measurement
+window. The former sampler keeps only 54 points and fails the valid partial track at about
+44% coverage and 13.89 chi. Filling 360 real observations restores about 92% coverage and
+2.08 chi under the same scorer. Wrong clocks and absent track support remain refused.
+
+A two-flight search regression establishes the positive handoff: original full samples
+produce no candidate; recovered samples match both flights within 50 m and 0.1 s of the
+synthetic observer and clock, at local and Unix epochs, with identical quick traces and
+effective counts. All three new tests and the three existing quick/harmonic sampling
+regressions passed in the pinned native component build. Together with the terrain batch,
+ten focused search tests passed; the temporary build excludes measured-event entrypoints
+requiring the full fitting dependency. Full workspace checks, release selftest and reference,
+wrong-date and field replays remain outstanding. No general accuracy or runtime claim is made.
+
 ### Recover low flyovers after unrelated coarse candidates fail
 
 Two nonempty coarse-terrain hypothesis clouds no longer block recovery of a different,

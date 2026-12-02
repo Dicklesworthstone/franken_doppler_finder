@@ -67,24 +67,66 @@ pub struct SearchEvent {
 const MAX_TRACE_SAMPLES: usize = 360;
 
 fn subsample(t: &[f64], f: &[f64], n: usize) -> (Vec<f64>, Vec<f64>) {
+    // Keep the quick scorer's established time targets and full-trace fallback.
+    subsample_impl(t, f, n, false)
+}
+
+fn subsample_full_trace(t: &[f64], f: &[f64], n: usize) -> (Vec<f64>, Vec<f64>) {
+    subsample_impl(t, f, n, true)
+}
+
+fn subsample_impl(t: &[f64], f: &[f64], n: usize, fill_observed: bool) -> (Vec<f64>, Vec<f64>) {
     if t.len() <= n {
         return (t.to_vec(), f.to_vec());
     }
     let (t0, t1) = (t[0], t[t.len() - 1]);
-    let mut ot = Vec::with_capacity(n);
-    let mut of = Vec::with_capacity(n);
+    let mut selected = Vec::with_capacity(n);
     let mut k = 0usize;
     for i in 0..n {
         let target = t0 + (t1 - t0) * i as f64 / (n - 1) as f64;
         while k + 1 < t.len() && (t[k + 1] - target).abs() <= (t[k] - target).abs() {
             k += 1;
         }
-        if ot.last().is_none_or(|&l: &f64| t[k] > l) {
-            ot.push(t[k]);
-            of.push(f[k]);
+        if selected.last().is_none_or(|&last: &usize| t[k] > t[last]) {
+            selected.push(k);
         }
     }
-    (ot, of)
+    // Targets in an unobserved interval repeatedly choose the same endpoint. Do not
+    // let those empty targets discard a densely observed ridge elsewhere: sparse
+    // detached tails can otherwise dominate coverage and refuse the correct flight.
+    // Keep every original selection, and fill only unused slots with actual samples.
+    if fill_observed
+        && selected.len() > 1
+        && selected.len() < n
+        && (t1 - t0).is_finite()
+        && t.iter().all(|v| v.is_finite())
+        && t.windows(2).all(|pair| pair[0] <= pair[1])
+    {
+        let unique: Vec<usize> = (0..t.len())
+            .filter(|&i| i == 0 || t[i] > t[i - 1])
+            .collect();
+        // Preserve the original representative of repeated timestamps, including its
+        // paired frequency. New slots never count that same timestamp a second time.
+        let mut ranked: Vec<_> = selected
+            .iter()
+            .map(|&i| (unique.partition_point(|&j| t[j] < t[i]), i))
+            .collect();
+        while ranked.len() < n {
+            let Some((gap, width)) = ranked
+                .windows(2)
+                .enumerate()
+                .map(|(i, pair)| (i, pair[1].0 - pair[0].0))
+                .filter(|&(_, width)| width > 1)
+                .max_by_key(|&(i, width)| (width, std::cmp::Reverse(i)))
+            else {
+                break;
+            };
+            let rank = ranked[gap].0 + width / 2;
+            ranked.insert(gap + 1, (rank, unique[rank]));
+        }
+        selected = ranked.into_iter().map(|(_, i)| i).collect();
+    }
+    selected.iter().map(|&i| (t[i], f[i])).unzip()
 }
 
 impl SearchEvent {
@@ -233,7 +275,7 @@ impl SearchEvent {
             tt.push(m.trace.t[i]);
             ff.push(m.trace.f[i]);
         }
-        let (tr_t, tr_f) = subsample(&tt, &ff, MAX_TRACE_SAMPLES);
+        let (tr_t, tr_f) = subsample_full_trace(&tt, &ff, MAX_TRACE_SAMPLES);
         let (q_t, q_f) = subsample(&tt, &ff, 40);
         // Resampling must not create independent observations or restore information
         // removed by gaps in the measured trace.
@@ -6842,6 +6884,212 @@ mod tests {
             tr_f: vec![],
             q_t: vec![],
             q_f: vec![],
+        }
+    }
+
+    // The preceding time-target-only sampler, retained as a regression oracle.
+    fn time_target_subsample(t: &[f64], f: &[f64], n: usize) -> (Vec<f64>, Vec<f64>) {
+        if t.len() <= n {
+            return (t.to_vec(), f.to_vec());
+        }
+        let mut out = (Vec::new(), Vec::new());
+        let mut k = 0;
+        for i in 0..n {
+            let target = t[0] + (t[t.len() - 1] - t[0]) * i as f64 / (n - 1) as f64;
+            while k + 1 < t.len() && (t[k + 1] - target).abs() <= (t[k] - target).abs() {
+                k += 1;
+            }
+            if out.0.last().is_none_or(|&last| t[k] > last) {
+                out.0.push(t[k]);
+                out.1.push(f[k]);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn subsample_fills_only_unused_slots_with_observed_pairs() {
+        for origin in [0.0, 1_788_895_000.0] {
+            let t: Vec<_> = (0..=1200).map(|i| origin + 0.1 * i as f64).collect();
+            let f: Vec<_> = (0..t.len()).map(|i| 100.0 + i as f64).collect();
+            for n in [0, 1, 2, 40, MAX_TRACE_SAMPLES, t.len(), t.len() + 1] {
+                assert_eq!(subsample_full_trace(&t, &f, n), time_target_subsample(&t, &f, n));
+            }
+        }
+        assert_eq!(subsample_full_trace(&[], &[], 0), (Vec::new(), Vec::new()));
+        for n in [2, 40, MAX_TRACE_SAMPLES] {
+            let t: Vec<_> = std::iter::once(-300.0)
+                .chain((0..=800).map(|i| -20.0 + 0.05 * i as f64))
+                .chain(std::iter::once(300.0))
+                .flat_map(|time| [time, time])
+                .collect();
+            let f: Vec<_> = (0..t.len()).map(|i| i as f64).collect();
+            let old = time_target_subsample(&t, &f, n);
+            let filled = subsample_full_trace(&t, &f, n);
+            assert_eq!(subsample(&t, &f, n), old, "quick targets must stay unchanged");
+            assert_eq!(filled.0.len(), n);
+            assert!(filled.0.windows(2).all(|pair| pair[0] < pair[1]));
+            assert_eq!(filled.0.first(), old.0.first());
+            assert_eq!(filled.0.last(), old.0.last());
+            for (&time, &frequency) in filled.0.iter().zip(&filled.1) {
+                assert_eq!(time, t[frequency as usize]);
+                assert_eq!(frequency, f[frequency as usize]);
+            }
+            for pair in old.0.iter().zip(&old.1) {
+                assert!(filled.0.iter().zip(&filled.1).any(|kept| kept == pair));
+            }
+            assert_eq!(filled, subsample_full_trace(&t, &f, n));
+        }
+        let repeated = [0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 2.0];
+        assert_eq!(subsample_full_trace(&repeated, &repeated, 5).0, [0.0, 1.0, 2.0]);
+        // These are not usable measured clocks. Recovery must not turn them into
+        // a different observation set or silently repair their ordering.
+        for t in [
+            vec![0.0, 3.0, 1.0, 2.0, 4.0],
+            vec![0.0, 1.0, f64::NAN, 3.0, 4.0],
+            vec![f64::NEG_INFINITY, 1.0, 2.0, 3.0, f64::INFINITY],
+            vec![-f64::MAX, -1.0, 0.0, 1.0, f64::MAX],
+        ] {
+            let f = vec![1.0, 2.0, 3.0, f64::NAN, 5.0];
+            let bits = |(a, b): (Vec<f64>, Vec<f64>)| {
+                a.into_iter().chain(b).map(f64::to_bits).collect::<Vec<_>>()
+            };
+            assert_eq!(bits(subsample_full_trace(&t, &f, 4)), bits(time_target_subsample(&t, &f, 4)));
+        }
+    }
+
+    fn sparse_tail_observations(
+        start: f64,
+        orthogonal: bool,
+        tails: usize,
+    ) -> (TrackModel, SearchEvent, Vec<f64>, Vec<f64>) {
+        let (lat, lon) = (40.876466, -73.524951);
+        let enu = Enu::new(lat, lon, 0.0);
+        let x = observer(lat, lon, &FlatElevation(0.0)).x;
+        let prop = Prop::still(343.0);
+        let (key, when, tone, position, velocity) = if orthogonal {
+            ("B", 900.0, 149.3, [7500.0, 0.0, 2100.0], [0.0, 100.0, 0.0])
+        } else {
+            ("A", 300.0, 200.0, [0.0, 7500.0, 2100.0], [100.0, 0.0, 0.0])
+        };
+        let full = straight_track(
+            &enu, position, velocity, start + when,
+            start + when - 600.0, start + when + 600.0, 5.0,
+        );
+        let mut partial = straight_track(
+            &enu, position, velocity, start + when,
+            start + when - 30.0, start + when + 35.0, 5.0,
+        );
+        partial.key = key.into();
+        let cpa = full.cpa_nearest_time(x, start + when, 100.0).unwrap();
+        assert_eq!((4.0 * cpa.d / cpa.speed).clamp(45.0, 300.0), 300.0);
+        let mut event = synth_event(key, &full, x, start, tone, prop.c, cpa.t_e, &prop);
+        event.sigma_hz = 0.002 * event.f0;
+        // A continuous 36-second ridge at the measurement's 0.1-second cadence,
+        // plus sparse observations on both tails within its 600-second limit.
+        // Every frequency comes from the same real retarded track prediction.
+        let offsets = (0..tails).map(|i| -300.0 + 200.0 * i as f64 / (tails - 1) as f64)
+            .chain((0..=360).map(|i| -18.0 + 0.1 * i as f64))
+            .chain((0..tails).map(|i| 100.0 + 200.0 * i as f64 / (tails - 1) as f64));
+        let (times, frequencies): (Vec<_>, Vec<_>) = offsets.enumerate().map(|(i, offset)| {
+            let heard = cpa.t_r_p(&prop) + offset;
+            let ratio = full.solve_emission_p(heard, x, &prop, None).unwrap().2;
+            let noise = 0.025 * ((i * 7919 % 13) as f64 / 6.0 - 1.0);
+            (heard - start, tone * ratio + noise)
+        }).unzip();
+        assert_eq!(times.len(), 361 + 2 * tails);
+        let continuous = &times[tails..tails + 361];
+        assert!(continuous.windows(2).all(|p| p[1] - p[0] < 0.101));
+        assert!(event.t_rec - continuous[0] > 17.9);
+        assert!(continuous.last().unwrap() - event.t_rec > 17.9);
+        let drop = tone * prop.c / (prop.c - 100.0) - tone * prop.c / (prop.c + 100.0);
+        assert!((frequencies[tails + 9] - frequencies[tails + 351]) / (0.8 * drop) > 0.15);
+        (partial, event, times, frequencies)
+    }
+
+    #[test]
+    fn subsample_recovers_supported_doppler_ridge_across_sparse_tails() {
+        let x = observer(40.876466, -73.524951, &FlatElevation(0.0)).x;
+        let prop = Prop::still(343.0);
+        for start in [0.0, 1_788_895_000.0] {
+            let (partial, event, times, frequencies) = sparse_tail_observations(start, false, 15);
+            let grid = RatioGrid::build(
+                &partial, x, &prop, start + times[0] - 1.0,
+                start + times.last().unwrap() + 1.0, 0.2, 30.0,
+            );
+            let score = |tt: &[f64], ff: &[f64], clock| trace_chi(
+                tt, ff, &|t| grid.at(t), clock, &event, 1.0,
+                event.sigma_hz, 5.0, true, &mut TraceScratch::default(),
+            );
+            let raw = score(&times, &frequencies, start);
+            assert!(raw.cov > 0.9 && raw.chi < 4.0, "raw {raw:?}");
+            let old = time_target_subsample(&times, &frequencies, MAX_TRACE_SAMPLES);
+            let refused = score(&old.0, &old.1, start);
+            assert!(old.0.len() < 60);
+            assert!(refused.cov < MIN_TRACE_COVERAGE && refused.chi > 12.0, "old {refused:?}");
+            let recovered = subsample_full_trace(&times, &frequencies, MAX_TRACE_SAMPLES);
+            assert_eq!(recovered.0.len(), MAX_TRACE_SAMPLES);
+            let accepted = score(&recovered.0, &recovered.1, start);
+            assert!(accepted.cov > 0.9 && accepted.chi < 4.0, "recovered {accepted:?}");
+            assert!(accepted.rms < 0.03);
+            assert!((accepted.f0 - 200.0).abs() < 0.01);
+            for clock in [start - 60.0, start + 60.0] {
+                let wrong = score(&recovered.0, &recovered.1, clock);
+                assert!(wrong.cov < MIN_TRACE_COVERAGE && wrong.chi > 12.0, "wrong clock {wrong:?}");
+            }
+            let missing = trace_chi(
+                &recovered.0, &recovered.1, &|_| f64::NAN, start, &event,
+                1.0, event.sigma_hz, 5.0, true, &mut TraceScratch::default(),
+            );
+            assert_eq!(missing.cov, 0.0);
+            assert!(!missing.chi.is_finite());
+        }
+    }
+
+    #[test]
+    fn subsample_recovery_reaches_two_flight_search() {
+        let (lat, lon) = (40.876466, -73.524951);
+        let medium = fdop_types::atmo::Medium::still(343.0);
+        for start in [0.0, 1_788_895_000.0] {
+            let mut tracks = Vec::new();
+            let mut originals = Vec::new();
+            let mut recovered = Vec::new();
+            for orthogonal in [false, true] {
+                let (track, event, times, frequencies) = sparse_tail_observations(start, orthogonal, 12);
+                let mut old = event.clone();
+                (old.tr_t, old.tr_f) = time_target_subsample(&times, &frequencies, MAX_TRACE_SAMPLES);
+                (old.q_t, old.q_f) = time_target_subsample(&times, &frequencies, 40);
+                let mut filled = event;
+                (filled.tr_t, filled.tr_f) = subsample_full_trace(&times, &frequencies, MAX_TRACE_SAMPLES);
+                (filled.q_t, filled.q_f) = subsample(&times, &frequencies, 40);
+                assert_eq!(filled.q_t, old.q_t);
+                assert_eq!(filled.q_f, old.q_f);
+                assert_eq!(filled.tr_t.len(), MAX_TRACE_SAMPLES);
+                assert_eq!(filled.n_eff, old.n_eff);
+                tracks.push(track);
+                originals.push(old);
+                recovered.push(filled);
+            }
+            let mut p = SearchParams::new(
+                start, start, 1300.0,
+                BBox::new(lat - 0.0007, lon - 0.001, lat + 0.0007, lon + 0.001),
+            );
+            p.refine_half_m = 100.0;
+            let mut case = TwoCase { tracks, events: originals, p, t_s: start, obs: (lat, lon) };
+            let lost = run_case(&case, medium);
+            assert!(lost.funnel.truncated.is_empty());
+            assert!(lost.candidates.is_empty(), "time targets alone must lose the locating pair");
+            case.events = recovered;
+            let restored = run_case(&case, medium);
+            assert!(restored.funnel.truncated.is_empty());
+            assert!(restored.funnel.quick_passed > 0 && restored.funnel.fine_passed > 0);
+            let answer = restored.candidates.first().unwrap_or_else(|| {
+                panic!("observed ridges must reach the full search: {:?}", restored.funnel)
+            });
+            assert_eq!(answer.events.len(), 2);
+            assert!(haversine_m(lat, lon, answer.lat, answer.lon) < 50.0, "{answer:?}");
+            assert!((answer.t_start_utc - start).abs() < 0.1, "{answer:?}");
+            assert!(answer.events.iter().all(|matched| matched.chi < 4.0 && matched.coverage > 0.9));
         }
     }
 

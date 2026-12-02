@@ -2589,6 +2589,16 @@ Design notes:
   `locate` keeps at most 24 independent events after final grouping, with a warning if a better representative
   changes the grouping enough to exceed that limit. Original detection ranks still determine the measurement-line
   gate; grouping does not give a newly reached weak event the status of an earlier one.
+- **Sparse tails cannot waste the trace's observation allowance.** Time-uniform sampling can repeatedly
+  select the same endpoint beside a long unobserved gap, leaving a dense observed ridge with only a few
+  retained points. The search keeps those original selections and fills unused slots from actual observations
+  between them, without exceeding its existing 360-point full-trace limit. The 40-point quick sample and its
+  established full-trace fallback retain their previous behavior.
+  Original timestamp/frequency pairs and endpoints remain intact; no gap receives invented observations.
+  Ordinary samples that already fill the allowance retain their exact output. Coverage, residual, clock and
+  confidence thresholds are unchanged, and effective information remains capped by the measured fit's
+  original estimate. Gapped traces can change scores and chance calibration; real-recording replays remain
+  necessary to establish their effect on accuracy and confidence.
 - **Hypotheses are compact.** Each is 20 bytes (a `u32` track index and four `f32`). The budgets are sized from
   physical memory: a tenth of RAM, capped at what a 32 GiB machine gets, 172 M hypotheses (3.4 GB). More would
   overflow the comparison budgets below and lower the grade, so every machine from 32 GiB up runs the same search.
