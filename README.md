@@ -2980,13 +2980,16 @@ sibling measurement and disabled free reseeding. Existing measurement gates rema
 
 The native defect reproduction retained 805 points from the original detection, with
 0.006533 Hz fit RMS; the refined detection failed the existing eight-second coverage gate.
-A provisional recovery implementation passed the three-case physical regression and the
-existing accepted-primary and refused-family controls. The final version additionally
-preserves all refined sibling attempts before original-seed retries and adds the physical
-harmonic-priority case. That final version, merged with the later faint-ridge count recovery,
-has not yet run natively: final compiler attempts were killed before the executor disconnected.
-Pinned rustfmt parsed the merged source, and both independent changes were preserved exactly
-in the merge. These are synthetic checks, not field accuracy results.
+After the executor recovered, the final measurement source introduced at `b34bf48`
+compiled with the pinned toolchain and passed the full four-case physical regression
+(246.82 s). Both `harmonic_family_preserves_a_usable_primary_unchanged` and
+`harmonic_family_preserves_refusal_when_its_siblings_fail` also passed (146.97 s combined).
+These runs include the final refined-sibling priority and the later faint-ridge count recovery.
+The test binary also contained an unpublished curve-matching experiment; these results apply
+to the three named measurement tests, not the entire core suite. The experiment was excluded
+from the published changes. Pinned rustfmt parsed the merged measurement source. Workspace
+checks, release selftest and recording replays remain outstanding; these synthetic checks
+do not establish field accuracy.
 
 ### Restore aircraft omitted by an incomplete processed cache
 
@@ -2999,7 +3002,10 @@ raw hit ahead of a complete wider copy, a certified regional union or an expande
 Gapped and partially parsed unions must preserve the old usable catalogue. Successful repairs
 are compared with a fresh complete build, and the source raw files must remain byte-identical.
 Pinned rustfmt parsing, diff checks and independent source review completed. Native execution
-of this expanded data regression and full workspace checks remain outstanding.
+of this expanded data regression remains blocked: both the normal test build and a metadata-only
+`cargo check -p fdop-data --tests` attempt stopped when the compiler for unchanged dependency
+`asupersync 0.6.2` was killed with SIGKILL. Neither reached `fdop-data` or emitted a source
+diagnostic. The 62 scenarios have not run, and full workspace checks remain outstanding.
 
 ### Recover a two-flight location hidden by the first coarse join
 

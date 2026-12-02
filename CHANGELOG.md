@@ -39,8 +39,11 @@ optional MLAT, adding complete covering, complete regional-union and expanded-ai
 partial covering hits, gapped unions, and incomplete unions. Successful outputs must match a
 fresh complete build; failed repairs retain the original catalogue and raw inputs remain
 byte-identical. The exact changed files passed pinned rustfmt parsing and git diff --check;
-independent review found no blocking issue. Native data regression execution, full workspace
-checks and recording replays remain outstanding. No field accuracy or runtime claim is made.
+independent review found no blocking issue. Both the ordinary native test build and the later
+metadata-only `cargo check -p fdop-data --tests` attempt terminated inside unchanged
+`asupersync 0.6.2` with SIGKILL, without a source diagnostic. Neither reached this crate,
+so the 62 scenarios remain unrun. Full workspace checks and recording replays remain
+outstanding. No field accuracy or runtime claim is made.
 
 ### Recover aircraft lost during survey refinement
 
@@ -58,12 +61,14 @@ The deterministic physical PCM regression covers a 300 Hz, 90 m/s, 900 m pass be
 interrupted neighbor, a preserved accepted refinement, an absent-aircraft control, established
 harmonic priority, both measurement entry points and disabled reseeding. Native reproduction
 measured 805 original-seed points with 0.006533 Hz fit RMS while the refined seed failed the
-unchanged eight-second side-coverage gate. The provisional three-case implementation and two
-existing family-preservation controls passed natively. The final ordering correction and fourth
-physical case have not run: subsequent compiler attempts were killed with SIGKILL, followed by
-an executor outage. Pinned rustfmt parsed the final source after its conflict-free merge with the later
-fitted-faint-ridge recovery; both sets of changes are preserved exactly.
-Full workspace checks, selftest and recording replays remain outstanding.
+unchanged eight-second side-coverage gate. After the executor recovered, the final merged
+measurement source introduced in `b34bf48` compiled with the pinned toolchain and passed the
+four-case physical regression in 246.82 s. The existing accepted-primary and refused-family
+preservation controls also passed, in 146.97 s combined. These runs include the final sibling-
+priority correction and the later fitted-faint-ridge recovery. The working test binary also
+contained an unpublished curve-matching experiment, excluded from the commits; only the
+three named measurement tests are reported as passed. Pinned rustfmt parsed the merged source.
+Full workspace checks, release selftest and recording replays remain outstanding.
 
 Separately, the pinned core test binary at `bf43aac` passed the extended competing-assignment
 regression, both join-recovery controls, the exhausted-pair-budget control and the existing
