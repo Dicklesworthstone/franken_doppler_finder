@@ -116,7 +116,9 @@ pub struct MeasureParams {
     /// again from what that finds ([`reseeded_rounds`]). If that fails, a steep fit beyond the
     /// primary speed bank whose sole refusal is side coverage or the central drop can continue
     /// from its fitted spectral geometry. A remaining coverage refusal can try qualified raw
-    /// main-window observations where the short window refused a peak; every gate must pass.
+    /// main-window observations where the short window refused a peak. Family measurement can
+    /// also retry its original detection after survey refinement loses the ridge; every gate
+    /// must pass.
     pub free_reseed: bool,
 }
 
@@ -154,7 +156,8 @@ pub struct EventQuality {
     pub ok: bool,
     /// The detection's curve was refused and this event was recovered from its observed ridge:
     /// by free tracing, or a bounded guided continuation of a fast fitted ridge with renewed
-    /// spectral support, or raw main-window observations after short-window refusals
+    /// spectral support, raw main-window observations after short-window refusals, or the
+    /// original detected seed after survey refinement lost its ridge
     /// ([`MeasureParams::free_reseed`]). This remains the same detected event.
     pub reseeded: bool,
     pub reasons: Vec<String>,
@@ -453,6 +456,36 @@ pub fn measure(x: &[f32], sr: u32, det: &Detection, id: &str, p: &MeasureParams)
     measure_with_fit(x, sr, det, id, p, true, prepare_constant_velocity)
 }
 
+/// Survey intensity can favour a louder interrupted neighbour over a complete ridge.
+/// Keep the original detected curve available only when refinement lost its ridge;
+/// every accepted measurement and complete physical refusal keeps its original path.
+fn can_retry_original(det: &Detection, first: &MeasuredEvent, p: &MeasureParams) -> bool {
+    let refined = &first.detection;
+    p.free_reseed
+        && !first.is_aircraft_like()
+        && lost_ridge(first, p)
+        && [refined.f0, refined.v, refined.d, refined.t0r] != [det.f0, det.v, det.d, det.t0r]
+}
+
+fn measure_original(
+    x: &[f32],
+    sr: u32,
+    det: &Detection,
+    id: &str,
+    p: &MeasureParams,
+) -> Option<MeasuredEvent> {
+    let mut recovered = measure(x, sr, det, id, p);
+    if recovered.is_aircraft_like() {
+        recovered.quality.reseeded = true;
+        recovered.fit.as_mut().unwrap().warnings.push(
+            "survey refinement lost the ridge; recovered from the original detection with every aircraft measurement gate passed".into(),
+        );
+        Some(recovered)
+    } else {
+        None
+    }
+}
+
 /// Refine and measure a detection family's primary, then try its detected harmonics only if
 /// the primary cannot supply an aircraft event. A strong survey harmonic can lose its ridge
 /// around the CPA while another harmonic of the same pass remains measurable.
@@ -461,8 +494,10 @@ pub fn measure(x: &[f32], sr: u32, det: &Detection, id: &str, p: &MeasureParams)
 /// CPA ([`lost_ridge`]): a sibling of the same pass shares its speed and distance, so a sibling
 /// that passes where such a primary was refused (fit RMS) or fell under the aircraft bounds is a
 /// different curve, not a recovery. Otherwise the first usable sibling, strongest survey score
-/// first, supplies the family's one event; if none succeeds, keep the primary's refusal. The
-/// selected detection retains its `harmonic_of` link, so callers can distinguish
+/// first, supplies the family's one event. Only after all these attempts fail may a changed
+/// seed whose refinement lost the ridge retry its original detected curve, primary first.
+/// If those retries fail, keep the primary's refusal. The selected detection retains its
+/// `harmonic_of` link, so callers can distinguish
 /// a recovery from an event measured by the primary alone when grading the expanded search.
 pub fn measure_family(
     x: &[f32],
@@ -481,6 +516,10 @@ pub fn measure_family(
     if first.is_aircraft_like() || !lost_ridge(&first, p) {
         return first;
     }
+    let mut retry = Vec::new();
+    if can_retry_original(primary, &first, p) {
+        retry.push(primary);
+    }
     let mut siblings: Vec<_> = detections
         .iter()
         .filter(|d| d.harmonic_of == Some(primary.id))
@@ -489,6 +528,16 @@ pub fn measure_family(
     for sibling in siblings {
         let recovered = attempt(sibling);
         if recovered.is_aircraft_like() {
+            return recovered;
+        }
+        if can_retry_original(sibling, &recovered, p) {
+            retry.push(sibling);
+        }
+    }
+    // Established harmonic recovery keeps priority, including its selected tone
+    // and measurement. Original seeds add an aircraft only after that path fails.
+    for det in retry {
+        if let Some(recovered) = measure_original(x, sr, det, id, p) {
             return recovered;
         }
     }
@@ -543,6 +592,11 @@ pub fn measure_independent_sibling(
 ) -> MeasuredEvent {
     let refined = crate::detect::refine(survey, sibling, p.c);
     let mut result = measure(x, sr, &refined, id, p);
+    if can_retry_original(sibling, &result, p)
+        && let Some(recovered) = measure_original(x, sr, sibling, id, p)
+    {
+        result = recovered;
+    }
     if result.is_aircraft_like() {
         let family = sibling.harmonic_of.unwrap_or(sibling.id);
         if measured.iter().any(|m| {
@@ -2432,6 +2486,120 @@ mod tests {
         assert_eq!(crate::search::independent_measured_events(&events, 0.0).len(), 2);
         events.reverse();
         assert_eq!(crate::search::independent_measured_events(&events, 0.0).len(), 2);
+    }
+
+    #[test]
+    fn original_seed_recovers_a_complete_aircraft_after_survey_refinement_loses_its_ridge() {
+        let (sr, c) = (4000u32, 343.0);
+        let seed = Detection {
+            id: 1,
+            t0r: 45.0,
+            f0: 300.0,
+            v: 90.0,
+            d: 900.0,
+            score: 8.0,
+            score_approach: 8.0,
+            score_recede: 8.0,
+            half_s: 30.0,
+            harmonic_of: None,
+            harmonics: Vec::new(),
+            from_contrast: false,
+        };
+        let p = MeasureParams::default();
+        for (present, harmonic, offset, amplitude, gap) in [
+            (true, false, 6.0, 0.30, 10.0),
+            (true, false, 8.0, 0.45, 12.0),
+            (false, false, 6.0, 0.30, 10.0),
+            (true, true, 6.0, 0.30, 10.0),
+        ] {
+            let (mut noise, mut phases) = (789u64, [0.0f64; 3]);
+            let x: Vec<f32> = (0..sr as usize * 90)
+                .map(|i| {
+                    noise ^= noise << 13;
+                    noise ^= noise >> 7;
+                    noise ^= noise << 17;
+                    let t = i as f64 / sr as f64;
+                    let mut value = 0.3 * (2.0 * noise as f64 / u64::MAX as f64 - 1.0);
+                    for (k, f0) in [seed.f0, seed.f0 + offset, 0.5 * seed.f0].into_iter().enumerate() {
+                        phases[k] += std::f64::consts::TAU
+                            * cv_curve(t, f0, seed.v, seed.d, seed.t0r - seed.d / c, c)
+                            / sr as f64;
+                        if (k == 0 && present)
+                            || (k == 1 && (t - seed.t0r).abs() >= gap)
+                            || (k == 2 && harmonic)
+                        {
+                            value += [0.10, amplitude, 0.06][k] * phases[k].sin();
+                        }
+                    }
+                    value as f32
+                })
+                .collect();
+            let (_, linear) = survey(&x, sr, &DetectParams::default()).unwrap();
+            let refined = refine(&linear, &seed, c);
+            let original = measure(&x, sr, &seed, "e1", &p);
+            let first = measure(&x, sr, &refined, "e1", &p);
+            let sibling = Detection {
+                id: 7, f0: 0.5 * seed.f0, harmonic_of: Some(seed.id), ..seed.clone()
+            };
+            let detections = if harmonic { vec![seed.clone(), sibling.clone()] } else { vec![seed.clone()] };
+            let selected = measure_family(&x, sr, &linear, &seed, &detections, "e1", &p);
+            if harmonic {
+                // The existing refined harmonic must keep priority even when
+                // the original primary could also recover a usable measurement.
+                let existing = measure(&x, sr, &refine(&linear, &sibling, c), "e1", &p);
+                assert!(original.is_aircraft_like());
+                assert!(!first.is_aircraft_like() && lost_ridge(&first, &p));
+                assert!(existing.is_aircraft_like(), "{:?}", existing.quality);
+                assert_eq!(serde_json::to_value(&selected).unwrap(),
+                    serde_json::to_value(&existing).unwrap());
+                assert_eq!(selected.spec.as_ref().unwrap().db,
+                    existing.spec.as_ref().unwrap().db);
+            } else if present && offset == 6.0 {
+                // The loud neighbour draws the survey's intensity score away from
+                // the complete pass. Both are actual PCM curves and the failure
+                // must be the unchanged CPA support gate, not a mocked fit result.
+                assert!(original.is_aircraft_like(), "{:?}", original.quality);
+                assert!(!first.is_aircraft_like() && lost_ridge(&first, &p), "{:?}", first.quality);
+                assert!(selected.is_aircraft_like() && selected.quality.reseeded);
+                assert_eq!(serde_json::to_value(&selected.detection).unwrap(),
+                    serde_json::to_value(&seed).unwrap());
+                assert_eq!(selected.trace.t, original.trace.t);
+                assert_eq!(selected.trace.f, original.trace.f);
+                assert_eq!(selected.trace.snr, original.trace.snr);
+                let fit = selected.fit.as_ref().unwrap();
+                let b = fit.best;
+                assert!((b.f0 - seed.f0).abs() < 0.3, "{b:?}");
+                assert!((b.v - seed.v).abs() < 4.0, "{b:?}");
+                assert!((b.d / seed.d - 1.0).abs() < 0.08, "{b:?}");
+                assert!((b.t0r - seed.t0r).abs() < 0.3, "{b:?}");
+                assert!(fit.warnings.iter().any(|w| w.contains("original detection")));
+                let sibling = Detection { id: 7, harmonic_of: Some(99), ..seed.clone() };
+                let independent = measure_independent_sibling(
+                    &x, sr, &linear, &sibling, &[], "e2", &p,
+                );
+                assert!(independent.is_aircraft_like() && independent.quality.reseeded);
+                assert_eq!(independent.detection.id, sibling.id);
+                assert_eq!(independent.detection.harmonic_of, sibling.harmonic_of);
+                assert_eq!(independent.trace.f, selected.trace.f);
+
+                let disabled = MeasureParams { free_reseed: false, ..p.clone() };
+                let before = measure(&x, sr, &refined, "e1", &disabled);
+                let unchanged = measure_family(
+                    &x, sr, &linear, &seed, std::slice::from_ref(&seed), "e1", &disabled,
+                );
+                assert_eq!(serde_json::to_value(&unchanged).unwrap(),
+                    serde_json::to_value(&before).unwrap());
+            } else {
+                // An accepted refinement keeps every result; with the true pass
+                // absent, trying the original seed cannot fabricate an aircraft.
+                assert_eq!(first.is_aircraft_like(), present, "{:?}", first.quality);
+                assert_eq!(original.is_aircraft_like(), present, "{:?}", original.quality);
+                assert_eq!(serde_json::to_value(&selected).unwrap(),
+                    serde_json::to_value(&first).unwrap());
+                assert_eq!(selected.spec.as_ref().unwrap().db,
+                    first.spec.as_ref().unwrap().db);
+            }
+        }
     }
 
     #[test]

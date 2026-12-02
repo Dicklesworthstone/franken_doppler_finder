@@ -19,6 +19,35 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+### Recover aircraft lost during survey refinement
+
+A brighter interrupted neighbor can pull survey refinement away from an otherwise measurable
+aircraft ridge. Family measurement now retains the original detected seeds as a bounded fallback.
+It first preserves the established refined primary and sibling attempts, then retries eligible
+original seeds in the same order only when free reseeding is enabled, refinement changed the
+physical seed, and the refined measurement lost its ridge. A recovered event must pass every
+existing aircraft measurement gate. The independent-sibling path retains its distinct-motion
+check. Successful refinements, complete physical refusals and the original refusal after failed
+recovery keep their existing behavior. Detection identity and harmonic links are preserved;
+accepted original-seed recovery records the existing reseeded flag and an explicit fit warning.
+
+The deterministic physical PCM regression covers a 300 Hz, 90 m/s, 900 m pass beside a louder
+interrupted neighbor, a preserved accepted refinement, an absent-aircraft control, established
+harmonic priority, both measurement entry points and disabled reseeding. Native reproduction
+measured 805 original-seed points with 0.006533 Hz fit RMS while the refined seed failed the
+unchanged eight-second side-coverage gate. The provisional three-case implementation and two
+existing family-preservation controls passed natively. The final ordering correction and fourth
+physical case have not run: subsequent compiler attempts were killed with SIGKILL, followed by
+an executor outage. The final source parsed with pinned rustfmt before its conflict-free merge
+with the later fitted-faint-ridge recovery; both sets of changes are preserved exactly.
+Full workspace checks, selftest and recording replays remain outstanding.
+
+Separately, the pinned core test binary at `bf43aac` passed the extended competing-assignment
+regression, both join-recovery controls, the exhausted-pair-budget control and the existing
+two-flyover search. That full-search control reported about 0.2 m synthetic position error,
+a 75 m radius and no truncation. Those passes precede the later fine-terrain changes and
+do not establish field accuracy.
+
 ### Recover fitted faint ridges that fall short of the event minimum
 
 The final main-window observation retry now includes fitted traces with fewer than the existing

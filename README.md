@@ -2547,9 +2547,15 @@ Design notes:
   of its frequency drop followed. A primary that was traced but refused for another reason (such as its
   fit RMS) or measured below the aircraft limits keeps its own result: on the recordings
   checked, every sibling chosen over such a primary measured the pass worse. The first usable sibling
-  supplies the family's single event. If none passes, the
-  original primary refusal remains. The recovered detection retains its `harmonic_of` link and always
-  counts as measured past the old line, including when the primary had a strong survey score.
+  supplies the family's single event. If all refined attempts fail, a changed survey seed that
+  lost its ridge can retry from its original detection when free reseeding is enabled. Original
+  primary and sibling seeds are tried in their established order, after every ordinary refined
+  attempt. Each recovery must pass every aircraft measurement gate; otherwise the original
+  primary refusal remains. This can recover a complete aircraft when survey refinement follows
+  a brighter interrupted neighboring curve. Accepted refinements and complete physical refusals
+  retain their existing path. A recovered original seed is marked `reseeded` with a fit warning.
+  The recovered detection retains its `harmonic_of` link and always counts as measured past the
+  old line, including when the primary had a strong survey score.
   If fewer than two independent aircraft remain, an unused sibling of a complete refused
   primary can also be measured as a separate event. It must have distinct two-sided observed
   motion from every complete refused member of that family. The primary remains refused;
@@ -2958,6 +2964,24 @@ second weather wait; a larger footprint can require another archive download.
 
 ## Testing
 
+### Recover a complete aircraft lost during survey refinement
+
+`original_seed_recovers_a_complete_aircraft_after_survey_refinement_loses_its_ridge`
+uses deterministic PCM with a 300 Hz, 90 m/s pass at 900 m and a louder, interrupted
+neighboring tone. It covers recovery from the original detection, unchanged accepted
+refinement, absence of the true aircraft, established harmonic priority, independent
+sibling measurement and disabled free reseeding. Existing measurement gates remain intact.
+
+The native defect reproduction retained 805 points from the original detection, with
+0.006533 Hz fit RMS; the refined detection failed the existing eight-second coverage gate.
+A provisional recovery implementation passed the three-case physical regression and the
+existing accepted-primary and refused-family controls. The final version additionally
+preserves all refined sibling attempts before original-seed retries and adds the physical
+harmonic-priority case. That final version, merged with the later faint-ridge count recovery,
+has not yet run natively: final compiler attempts were killed before the executor disconnected.
+The source parsed with pinned rustfmt before that merge, and both independent changes were
+preserved exactly in the merge. These are synthetic checks, not field accuracy results.
+
 ### Restore aircraft omitted by an incomplete processed cache
 
 `completed_raw_repairs_restore_aircraft_hidden_by_a_partially_parsed_day` exercises real
@@ -2987,10 +3011,12 @@ for those same two observed curves. It requires that candidate to remain unchang
 crossing-flight assignment recovers the synthetic observer, including reversed event/track
 orientation and zero-budget exclusion controls. This extension uses the actual quick/fine
 scorers and recovery helpers; it does not execute the whole `run()` regeneration route.
-Independent source review and numerical checking of the reflected join-cell geometry completed.
-The extended native regression, workspace checks, `fdop selftest` and recording replays remain
-unrun because the execution environment is unavailable. The earlier five passes do not validate
-these later changes.
+At `bf43aac`, the extended native regression, both join-recovery controls, the exhausted-pair-
+budget control and `two_synthetic_flyovers_locate_the_observer` passed with the pinned compiler.
+The full-search control again reported about 0.2 m synthetic position error, a 75 m radius and
+no truncation. These five passes validate that assignment-recovery version; they precede the
+later fine-terrain recovery and do not validate it. Workspace checks, `fdop selftest` and
+recording replays remain unrun.
 
 ### Recover acceleration and turns at the edges of a flight track
 
