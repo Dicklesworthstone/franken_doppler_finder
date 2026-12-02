@@ -2405,6 +2405,9 @@ Design notes:
   A band wider than that budget still needs one complete column; parallel FFT scratch is separate.
   The final spectrogram still scales with recording length, but a second complete spectrogram and a
   separate allocation for every frame are no longer retained. Frequency bins and frame centres are unchanged.
+  Digitally empty windows from delayed tracks, timestamp gaps or silent channels keep their exact
+  −200 dB power floor without running an FFT. Partly observed windows, arbitrarily faint samples
+  and nonfinite input retain the full transform path; the recording clock and missing-data masks stay intact.
 - **Robust fits choose their winner with the robust objective.** Multiple starting geometries
   are solved with soft-L1 loss at a 0.5 Hz transition scale, and now compete using that same loss.
   A few large jumps to an unrelated ridge must not select a different aircraft merely by

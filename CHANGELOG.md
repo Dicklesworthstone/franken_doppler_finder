@@ -19,6 +19,26 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+### Avoid transforming digitally empty audio windows
+
+Spectrogram construction now writes the exact existing -200 dB power floor directly for
+windows whose PCM samples are all zero. Delayed tracks, timestamp gaps and silent channels
+retain every frame and its recording time without spending an FFT on each empty window.
+Partly observed windows, nonfinite samples, subnormal samples and nonzero samples at the
+Hann window's zero endpoint still take the full transform path. Scratch and output buffers
+retain their existing bounded allocation and are completely overwritten on reuse.
+
+The direct-frame bitwise regression now includes a physical aircraft signal between long
+silent intervals, signed zeros, nonfinite input, the smallest positive f32 and a Hann-edge
+sample, alongside its existing block-boundary and frequency-grid cases. All nine cases
+passed the native direct-frame regression with actual pinned FFT, Rayon and serialization
+dependencies in 0.41 s. This component build compiles the production modules unchanged;
+only an unrelated track test requiring the full search optimizer is omitted from its
+test module. Independent source review, pinned rustfmt parsing and git diff --check passed.
+Full core builds were interrupted in unchanged numerical dependencies by resource failures
+and two executor outages. Workspace checks, release selftest and recording replays remain
+outstanding. No end-to-end timing or field-accuracy improvement is claimed.
+
 ### Prefer complete raw coverage over partially parsed cache hits
 
 An exact or smaller covering raw checkpoint with unreadable trace members no longer hides

@@ -396,6 +396,13 @@ pub fn stft_band_db(
             || vec![0.0f64; nfft],
             |buf, (i, col)| {
                 let s = (first + i) * hop;
+                // Timestamp gaps and delayed tracks can contain hours of digital silence.
+                // Keep their complete time grid and exact power floor without an FFT.
+                // A partly supported window or nonfinite sample still takes the full path.
+                if x[s..s + nwin].iter().all(|&sample| sample == 0.0) {
+                    col.fill(-200.0);
+                    return;
+                }
                 for (k, b) in buf.iter_mut().enumerate() {
                     *b = if k < nwin {
                         x[s + k] as f64 * w[k]
@@ -874,15 +881,45 @@ mod tests {
         let hop = 16usize;
         // A single frame, multiple full blocks with a tail, nonzero frequency
         // origins, zero padding, and a wide band that hits the byte budget first.
-        for (nfr, fmin, fmax, df_max, offset) in [
-            (1usize, 40.0, 160.0, 1.0, -4.25),
-            (513, 0.0, 256.0, 1.0, 23.125),
-            (257, 37.0, 181.0, 0.5, 0.0),
-            (259, 0.0, 256.0, 0.0625, 2000.0),
+        for (nfr, fmin, fmax, df_max, offset, source) in [
+            (1usize, 40.0, 160.0, 1.0, -4.25, "chirp"),
+            (513, 0.0, 256.0, 1.0, 23.125, "chirp"),
+            (257, 37.0, 181.0, 0.5, 0.0, "chirp"),
+            (259, 0.0, 256.0, 0.0625, 2000.0, "chirp"),
+            (513, 37.0, 181.0, 0.5, 23.125, "gapped aircraft"),
+            (259, 0.0, 256.0, 1.0, -4.25, "signed silence"),
+            (1, 0.0, 256.0, 1.0, 0.0, "nonfinite"),
+            (1, 0.0, 256.0, 1.0, 0.0, "tiny signal"),
+            (1, 0.0, 256.0, 1.0, 0.0, "hann edge"),
         ] {
             let mut rng = 0x1234_5678u32;
             let x: Vec<f32> = (0..nwin + (nfr - 1) * hop)
                 .map(|i| {
+                    match source {
+                        "gapped aircraft" => {
+                            // Starts and ends inside a block, so both transition frames
+                            // and scratch reused after a silent block are exercised.
+                            if !(4123..6139).contains(&i) {
+                                return 0.0;
+                            }
+                            let t = i as f64 / sr as f64;
+                            let tau = crate::physics::retarded_tau(
+                                t,
+                                10.0 - 900.0 / 343.0,
+                                90.0,
+                                900.0,
+                                343.0,
+                            );
+                            let range = crate::physics::cv_radial(tau, 90.0, 900.0).0;
+                            return (900.0 / range * (std::f64::consts::TAU * 100.0 * tau).sin())
+                                as f32;
+                        }
+                        "signed silence" => return if i % 2 == 0 { 0.0 } else { -0.0 },
+                        "nonfinite" => return if i == 63 { f32::NAN } else { 0.0 },
+                        "tiny signal" => return if i == 63 { f32::from_bits(1) } else { 0.0 },
+                        "hann edge" => return if i == 0 { 1.0 } else { 0.0 },
+                        _ => {}
+                    }
                     rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
                     let noise = rng as f64 / u32::MAX as f64 - 0.5;
                     let t = i as f64 / sr as f64;
@@ -914,14 +951,23 @@ mod tests {
                 for k in 0..nwin {
                     buf[k] = x[ti * hop + k] as f64 * w[k];
                 }
-                let fft = fsci_fft::rfft(&buf, &opts).unwrap();
+                let fft = fsci_fft::rfft(&buf, &opts).unwrap_or_else(|error| {
+                    // The public STFT already represents rejected nonfinite FFTs
+                    // by its power floor; ordinary oracle failures remain errors.
+                    assert_eq!(source, "nonfinite", "{error:?}");
+                    Vec::new()
+                });
                 for (fi, k) in (b0..=b1).enumerate() {
-                    let (re, im) = fft[k];
+                    let (re, im) = if source == "nonfinite" && fft.is_empty() {
+                        (0.0, 0.0)
+                    } else {
+                        fft[k]
+                    };
                     let expected = (10.0 * ((re * re + im * im) / norm + 1e-20).log10()) as f32;
                     assert_eq!(
                         actual.at(fi, ti).to_bits(),
                         expected.to_bits(),
-                        "frame {ti}, bin {k}, {nfr} frames, df_max {df_max}"
+                        "frame {ti}, bin {k}, {nfr} frames, df_max {df_max}, {source}"
                     );
                 }
                 assert_eq!(
