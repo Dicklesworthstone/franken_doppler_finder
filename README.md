@@ -2748,14 +2748,17 @@ allowance runs out, the funnel records the cut and the margin gate fails. Recove
 at most 4,096 pending seeds, without collecting raw pairs; its hash keys and accepted cells
 still grow with the input. Hypothesis clouds are released after both passes.
 
-If every established fine-stage attempt fails and the preceding comparisons were complete,
-the search also revisits raw joins hidden behind quick-passing representatives. It regenerates
-only event pairs that had quick survivors, holding at most two hypothesis clouds at a time.
-A retried cell closes only after the unchanged exact fine scorer accepts a location. Recovery
-uses the remaining quick and fine budgets, records any unchecked work as truncation, and
-continues comparing the other eligible pairs after a success. Existing positive fine results
-do not need this fallback. Its extra hypothesis-generation and scoring cost has not been
-benchmarked on real recordings.
+After the established fine-stage attempts complete without truncation, the search also
+revisits raw joins for aircraft assignments whose quick checks passed but whose fine grids all
+failed. A fine survivor for different aircraft, including different flights matched to the same
+two measured events, no longer suppresses that recovery. Existing candidates stay in the normal
+confirmation, refinement and margin comparison. Successful assignments are excluded before
+recovery spends either budget. Only affected event pairs regenerate their clouds, at most two
+clouds at once, and unique assignment keys are released before confirmation. A retried cell closes
+only after the unchanged exact fine scorer accepts a location. Remaining quick/fine limits and
+truncation warnings still apply. This does not exhaust other places or CPA visits for an
+assignment that already has a fine solution. Additional generation, scoring and assignment-set
+memory have not been benchmarked on real recordings.
 
 A fine-stage cell (1 km in position and 20 s in clock) retains its other quick-passing
 seeds. Every original representative runs first, followed by the established failed-cell
@@ -2961,11 +2964,21 @@ and exact scorers recover the two aircraft through another raw join in the same 
 relative and Unix clocks, reflected geometry, both budget limits and an incompatible-curve
 control. This is a physical search regression with constructed eligible hypotheses.
 
-The pinned-toolchain core test binary compiled, and this regression, both join-recovery
-controls, the exhausted-pair-budget control and `two_synthetic_flyovers_locate_the_observer`
-passed natively with an unoptimized test profile. The existing full-search control reported
-about 0.2 m of synthetic position error, a 75 m radius and no truncation. These five focused
-tests do not replace the full workspace suite, `fdop selftest`, or real-recording replays.
+At `66bff30`, the pinned-toolchain core test binary compiled, and the original version of
+this regression, both join-recovery controls, the exhausted-pair-budget control and
+`two_synthetic_flyovers_locate_the_observer` passed natively with an unoptimized test profile.
+The existing full-search control reported about 0.2 m of synthetic position error, a 75 m radius
+and no truncation.
+
+The regression now also constructs a parallel-flight assignment with a competing mirror location
+for those same two observed curves. It requires that candidate to remain unchanged while the
+crossing-flight assignment recovers the synthetic observer, including reversed event/track
+orientation and zero-budget exclusion controls. This extension uses the actual quick/fine
+scorers and recovery helpers; it does not execute the whole `run()` regeneration route.
+Independent source review and numerical checking of the reflected join-cell geometry completed.
+The extended native regression, workspace checks, `fdop selftest` and recording replays remain
+unrun because the execution environment is unavailable. The earlier five passes do not validate
+these later changes.
 
 ### Recover acceleration and turns at the edges of a flight track
 

@@ -19,6 +19,32 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+### Recover competing aircraft assignments beside an existing fine solution
+
+Raw-join recovery now considers each aircraft assignment that passed quick scoring but produced
+no fine solution. Previously any fine candidate anywhere suppressed this recovery, including
+a wrong-flight explanation for the very same two measured events. Canonical event-to-track
+mappings keep failed assignments eligible while successful assignments skip recovery before
+budget accounting. Existing candidates remain available for ordinary confirmation, refinement
+and margin comparison. Original pair order, remaining quick/fine budgets and the at-most-two
+regenerated-cloud lifetime are retained. Unique assignment metadata is released before
+confirmation and is not collected when a prior cut already rules out recovery.
+
+The physical regression extends `fine_search_recovers_a_raw_join_hidden_by_a_quick_success`
+with a parallel-flight mirror candidate for the same two curves and recovery of the crossing
+assignment, preserving the rival unchanged. It covers reversed event/track orientation,
+relative and Unix clocks, reflected geometry, actual excluded raw alternatives with zero
+budgets, and the existing incompatible-curve control. Independent source review found no
+blocking code issue; a numerical join-cell check caught and corrected the reflected control's
+cell boundary before publication. These are component checks, not a new end-to-end result.
+
+Native execution of the extension, workspace checks, selftest and right-date/wrong-date field
+replays remain unrun because the execution environment is unavailable. Earlier native passes
+at `66bff30` apply only to the preceding version. This recovery can add comparison work and
+assignment-set memory within the existing budgets; no speedup or field accuracy claim is made.
+It still does not exhaust other locations or CPA visits of an assignment already solved by
+the ordinary fine stage.
+
 ### Recover missing aircraft from completed local raw repairs
 
 A processed ADS-B day that recorded unreadable trace members no longer permanently hides
