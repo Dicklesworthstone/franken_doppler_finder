@@ -1653,6 +1653,7 @@ pub(crate) mod tests {
         let (aircraft, stats) = read(&rows, &sp);
         assert_eq!(stats.kept_aircraft, 1, "no reported knot is inside the box");
         assert_eq!(aircraft[0].points.len(), 4);
+        let original_points = aircraft[0].points.clone();
         let store =
             crate::build::build_store(vec![(aircraft, stats)], &sp, vec!["synthetic".into()]);
         assert_eq!(store.legs.len(), 1);
@@ -1670,18 +1671,33 @@ pub(crate) mod tests {
         let cropped = cached.filtered(&sp.bbox, T0 + 89.0, T0 + 91.0);
         assert_eq!(cropped.legs.len(), 1, "cache slicing lost the crossing");
         assert_eq!(cropped.legs[0].points, store.legs[0].points);
-        assert!(
-            cached
-                .filtered(&sp.bbox, T0 + 35.0, T0 + 45.0)
-                .legs
-                .is_empty()
-        );
-        let missed_time = IngestSpec {
+        // A clipped chord is not a bound on a curved path at the same time.
+        // Preserve candidate anchors; the exact track model decides their timing.
+        let candidate = cached.filtered(&sp.bbox, T0 + 35.0, T0 + 45.0);
+        assert_eq!(candidate.legs.len(), 1);
+        assert_eq!(candidate.legs[0].points, store.legs[0].points);
+        let candidate_time = IngestSpec {
             t_start: T0 + 35.0,
             t_end: T0 + 45.0,
             ..sp
         };
-        assert!(read(&rows, &missed_time).0.is_empty());
+        let possible = read(&rows, &candidate_time).0;
+        assert_eq!(possible.len(), 1);
+        assert_eq!(possible[0].points, original_points);
+        for (lo, hi) in [(-20.0, -10.0), (190.0, 200.0)] {
+            let outside = IngestSpec {
+                t_start: T0 + lo,
+                t_end: T0 + hi,
+                ..sp
+            };
+            assert!(read(&rows, &outside).0.is_empty());
+            assert!(
+                cached
+                    .filtered(&sp.bbox, outside.t_start, outside.t_end)
+                    .legs
+                    .is_empty()
+            );
+        }
 
         // A restart or an intervening ground report is not an airborne crossing.
         let mut restart = rows.clone();
@@ -1743,7 +1759,20 @@ pub(crate) mod tests {
             store.filtered(&sp.bbox, sp.t_start, sp.t_end).legs[0].points,
             store.legs[0].points
         );
-        for (lo, hi) in [(-10.0, -1.0), (29.0, 40.0), (0.0, 1.0), (27.0, 28.0)] {
+        for (lo, hi) in [(0.0, 1.0), (13.5, 14.5), (14.0, 14.0), (27.0, 28.0)] {
+            let (cropped, stats) = read(
+                &rows,
+                &IngestSpec {
+                    t_start: T0 + lo,
+                    t_end: T0 + hi,
+                    ..sp
+                },
+            );
+            assert_eq!(stats.kept_aircraft, 1, "{lo}..{hi}");
+            assert_eq!(cropped.len(), 1);
+            assert_eq!(cropped[0].points, full.0[0].points);
+        }
+        for (lo, hi) in [(-10.0, -1.0), (29.0, 40.0)] {
             assert!(
                 read(
                     &rows,

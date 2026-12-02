@@ -520,8 +520,13 @@ mod tests {
             assert_eq!(result.legs[0].points.as_ptr(), buffer);
             assert_eq!(result.legs[0].points, store.legs[0].points);
         }
-        // Time and space must overlap on the same portion of the segment.
-        assert!(store.filtered(&bbox, 100.0, 110.0).legs.is_empty());
+        // Endpoint coordinates cannot locate a curved path at a fraction of its
+        // observation interval. Keep its anchors for the exact track model.
+        let candidate = store.filtered(&bbox, 100.0, 110.0);
+        assert_eq!(candidate.legs.len(), 1);
+        assert_eq!(candidate.legs[0].points, bracket);
+        assert!(store.filtered(&bbox, -20.0, -10.0).legs.is_empty());
+        assert!(store.filtered(&bbox, 310.0, 320.0).legs.is_empty());
         // A time-only crop between knots also needs both interpolation anchors.
         let timed = store.filtered(&store.meta.bbox, 145.0, 155.0);
         assert_eq!(timed.legs[0].points, bracket);
@@ -618,8 +623,27 @@ mod tests {
         let got_owned = owned.into_filtered(&bbox, 0.0, 28.0);
         assert_eq!(got_owned.legs[0].points, got.legs[0].points);
         assert_eq!(got_owned.legs[0].points.as_ptr(), buffer);
-        for time in [(-10.0, -1.0), (29.0, 40.0), (0.0, 1.0), (27.0, 28.0)] {
+        for time in [(0.0, 1.0), (13.5, 14.5), (14.0, 14.0), (27.0, 28.0)] {
+            let cropped = store.filtered(&bbox, time.0, time.1);
+            assert_eq!(cropped.legs.len(), 1, "{time:?}");
+            assert_eq!(cropped.legs[0].points, store.legs[0].points);
+            assert_eq!((cropped.meta.t_start, cropped.meta.t_end), time);
+            let owned = store.clone();
+            let buffer = owned.legs[0].points.as_ptr();
+            let moved = owned.into_filtered(&bbox, time.0, time.1);
+            assert_eq!(moved.legs.len(), 1);
+            assert_eq!(moved.legs[0].points, cropped.legs[0].points);
+            assert_eq!(moved.legs[0].points.as_ptr(), buffer);
+        }
+        for time in [(-10.0, -1.0), (29.0, 40.0)] {
             assert!(store.filtered(&bbox, time.0, time.1).legs.is_empty());
+            assert!(
+                store
+                    .clone()
+                    .into_filtered(&bbox, time.0, time.1)
+                    .legs
+                    .is_empty()
+            );
         }
         assert!(
             store

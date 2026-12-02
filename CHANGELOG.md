@@ -64,6 +64,36 @@ with pinned rustfmt. This is not a new real-recording accuracy result.
 
 - ADS-B release discovery now records whether GitHub was queried after the publication window closed. A copied early listing can no longer hide a later feed because its file modification time changed. Existing listings remain readable offline and refresh on their next online lookup.
 
+### Preserve turning-flight support in narrow time windows
+
+The shared archive and processed-store crop now checks time overlap separately from the full
+endpoint coordinate rectangle. Clipping that rectangle along a straight chord could discard a
+supported turn during a narrow request, even though its actual path entered the requested region.
+The exact timed-chord predicate remains unchanged. Additional candidates keep their original
+observations and still pass through the existing motion, flight-boundary, acoustic and clock checks.
+For a time-ordered leg, only intervals crossing the requested time boundaries gain extra anchors.
+
+A physical regression covers full-span, one-second and point-in-time windows through wider-cache
+reuse, the final crop, accepted reported tangents, interior closest approach and retarded emission.
+Adjacent ingestion/store tests check exact anchor retention, consuming-buffer reuse, disjoint times,
+dateline handling and separate flight legs. Older prefilter assertions now distinguish possible
+curved motion from an exact straight-chord crossing.
+
+Validation: all eight focused native BBox/geodesy tests passed using the actual production code,
+with serialization derives omitted in a standalone harness. The new physical regression fails
+when only the old selector is restored. An independent numerical reconstruction, including f32
+velocity reports, puts the accepted Hermite path about 126.715 m inside both region edges and
+recovers its interior CPA and emission time. Independent JavaScript geometry checks passed 15,021
+assertions over boundary controls and 5,000 generated segments, preserving prior candidates and
+full-interval behavior. These are component checks, not a new end-to-end location or field result.
+
+The baseline workspace formatting check found pre-existing drift; the modified BBox file passes
+its focused formatting check, and git diff --check passes. Clippy, workspace tests and release
+selftest were attempted through RCH but stopped before compilation on an unavailable fsci-fft
+dependency. Native ingestion/cache integration tests and real right-date, wrong-date and field
+replays remain unrun. Previously discarded cache observations are not restored, and arbitrary
+Hermite excursions beyond the endpoint rectangle remain outside this selection bound.
+
 ### Retain turning-flight candidates that miss a straight archive crop
 
 Raw archive ingestion and processed-store cropping now retain the original endpoints of a candidate

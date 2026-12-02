@@ -5472,46 +5472,54 @@ mod tests {
             (2026, 9, 8),
             vec![leg.clone()],
         );
-        let spec = fdop_data::IngestSpec {
-            bbox: region,
-            t_start: start,
-            t_end: start + duration,
-            geoid_n_m: fdop_data::geoid::DEFAULT_GEOID_M,
-            keep_unknown: true,
-            include_jets: false,
-        };
-        let opts = fdop_data::FetchOptions {
-            offline: true,
-            ..Default::default()
-        };
-        // Reuse a wider processed day, then apply the final exact request crop.
-        let store = fdop_data::fetch_window(&spec, &a.cache, &opts).unwrap();
-        assert_eq!(store.legs.len(), 1);
-        assert_eq!(store.legs[0].points, leg.points);
-        let models = build_track_models(&store, false);
-        assert_eq!(models.len(), 1);
-        let model = &models[0];
-        assert_eq!(model.reported_vel_frac, 1.0);
         let middle = start + duration / 2.0;
-        let local = enu.from_ecef(model.pos_at(middle));
-        let expected = -50.0 + 50.0 * duration / 8.0;
-        assert!((local[0] - expected).abs() < 0.01, "{local:?}");
-        assert!((local[1] - expected).abs() < 0.01, "{local:?}");
-        let (lat, lon, _) = fdop_types::geo::ecef_to_geodetic(model.pos_at(middle));
-        assert!(region.contains(lat, lon));
-        let observer = geodetic_to_ecef(lat, lon, fdop_types::MIC_HEIGHT_M);
-        let cpa = model.cpa_near(observer, middle, duration).unwrap();
-        assert!(cpa.interior);
-        assert!((cpa.t_e - middle).abs() < 0.01);
-        assert!(model.gap_at(cpa.t_e)
-            <= SearchParams::new(start, start, duration, region).max_gap_s);
-        let prop = track::Prop::still(343.0);
-        let received = cpa.t_e + prop.travel(cpa.rv, cpa.d);
-        let (emitted, distance, ratio) =
-            model.solve_emission_p(received, observer, &prop, None).unwrap();
-        assert!((emitted - cpa.t_e).abs() < 1e-5);
-        assert!((distance - cpa.d).abs() < 0.01);
-        assert!((ratio - 1.0).abs() < 1e-4);
+        for (t_start, t_end) in [
+            (start, start + duration),
+            (middle - 0.5, middle + 0.5),
+            (middle, middle),
+        ] {
+            let spec = fdop_data::IngestSpec {
+                bbox: region,
+                t_start,
+                t_end,
+                geoid_n_m: fdop_data::geoid::DEFAULT_GEOID_M,
+                keep_unknown: true,
+                include_jets: false,
+            };
+            let opts = fdop_data::FetchOptions {
+                offline: true,
+                ..Default::default()
+            };
+            // Reuse a wider processed day, then apply the final exact request crop.
+            let store = fdop_data::fetch_window(&spec, &a.cache, &opts).unwrap();
+            assert_eq!(store.legs.len(), 1);
+            assert_eq!(store.legs[0].points, leg.points);
+            let models = build_track_models(&store, false);
+            assert_eq!(models.len(), 1);
+            let model = &models[0];
+            assert_eq!(model.reported_vel_frac, 1.0);
+            let local = enu.from_ecef(model.pos_at(middle));
+            let expected = -50.0 + 50.0 * duration / 8.0;
+            assert!((local[0] - expected).abs() < 0.01, "{local:?}");
+            assert!((local[1] - expected).abs() < 0.01, "{local:?}");
+            let (lat, lon, _) = fdop_types::geo::ecef_to_geodetic(model.pos_at(middle));
+            assert!(region.contains(lat, lon));
+            let observer = geodetic_to_ecef(lat, lon, fdop_types::MIC_HEIGHT_M);
+            let cpa = model.cpa_near(observer, middle, duration).unwrap();
+            assert!(cpa.interior);
+            assert!((cpa.t_e - middle).abs() < 0.01);
+            assert!(
+                model.gap_at(cpa.t_e)
+                    <= SearchParams::new(start, start, duration, region).max_gap_s
+            );
+            let prop = track::Prop::still(343.0);
+            let received = cpa.t_e + prop.travel(cpa.rv, cpa.d);
+            let (emitted, distance, ratio) =
+                model.solve_emission_p(received, observer, &prop, None).unwrap();
+            assert!((emitted - cpa.t_e).abs() < 1e-5);
+            assert!((distance - cpa.d).abs() < 0.01);
+            assert!((ratio - 1.0).abs() < 1e-4);
+        }
     }
 
     #[test]
