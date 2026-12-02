@@ -2627,6 +2627,13 @@ Design notes:
   can therefore reach fine scoring at both plausible recording times, where another event can distinguish
   them. Each flight pair still gets its best cell scored before its next; the comparison budgets, truncation
   warnings and confidence gates are unchanged.
+- **Fine terrain can recover a missing two-flight search.** If ordinary coarse-terrain allocation
+  leaves fewer than two nonempty hypothesis clouds, the search retries empty clouds using the fine
+  terrain and remaining driver and hypothesis capacity. Recovered clouds use fine-ground chance
+  calibration; any pair involving one uses a common fine-ground observer for quick scoring.
+  Deferred raw-join recovery retains the same terrain choice. Memory overflows remain explicit
+  comparison cuts. Searches that already have two ordinary driver clouds keep their existing path;
+  this recovery does not revisit terrain omissions within those otherwise searchable runs.
 - **Parallel, and repeatable up to exact ties.** rayon runs the STFT frames, the template bank, tracing and
   every search stage. Each FFT is pinned to one worker so it does not nest inside rayon. Null sampling uses a
   fixed hash. Candidates with exactly equal scores can come out in a different order from run to run.

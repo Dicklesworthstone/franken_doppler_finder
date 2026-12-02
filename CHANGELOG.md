@@ -19,6 +19,34 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+### Recover low flyovers lost to coarse terrain before a pair can form
+
+When ordinary hypothesis allocation leaves fewer than two nonempty driver clouds, the search
+now retries originally empty clouds using the available fine terrain. Coarse elevation can
+otherwise put a valid low pass outside its fitted range before the fine scorer sees it.
+Ordinary clouds keep allocation priority, and recovery uses only remaining driver and memory
+capacity. Counting-only retries at zero storage capacity preserve honest budget cuts.
+
+Recovered clouds use fine-ground chance calibration. Both flights in a recovered or mixed pair
+use one common fine-ground observer for quick scoring, and deferred raw joins regenerate each
+cloud with its original terrain. Geometry, trace, clock, coverage, confidence and budget thresholds
+are unchanged. Existing searches with two ordinary drivers retain their path. Terrain losses
+inside nonempty clouds, or after two ordinary drivers already exist, remain outside this recovery.
+
+The two physical regressions cover perpendicular 70/85 m/s flyovers over 200 m of missed local
+relief, relative and Unix clocks, both-missing and mixed original/recovered clouds, driver/memory/
+quick/fine budgets, invalid terrain, wrong clocks and exact preservation of an existing pair.
+The prior search produced no hypotheses for either low pass. Native production-component runs
+now recover the synthetic observer within 0.170 m, with zero clock error and no comparison cut.
+They use actual fdop-types, search, track and physics code, with sequential dispatch and uncalled
+measured-event conversions omitted; this is a search-component result, not an audio-to-location run.
+
+The full native fdop-types suite also passed all 48 tests, including the earlier turning-flight
+store regressions. Nine unchanged native analytic tracer controls passed, closing their previously
+blocked check. Pinned formatting of changed search ranges, git diff --check and independent review
+passed. Complete core/workspace checks, CLI selftest and field replays remain unverified: the core
+build was killed compiling pinned fsci-linalg, and the lighter check later exhausted disk space.
+
 ### Preserve current soundings when nearby stations have different coverage
 
 Preferred radiosonde stations can supply complementary or overlapping launch times. The

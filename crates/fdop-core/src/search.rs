@@ -4399,6 +4399,7 @@ pub fn run(inp: &SearchInputs, p: &SearchParams, progress: &(dyn Fn(&str) + Sync
     let t_base = p.start_lo - 86_400.0;
     let mut hyps: Vec<Option<Vec<Hyp>>> = Vec::with_capacity(evs.len());
     let mut nulls: Vec<EventNull> = Vec::with_capacity(evs.len());
+    let mut fine_terrain = vec![false; evs.len()];
     let mut total = 0usize;
     let mut budget_demotions = Vec::new();
     for e in &evs {
@@ -4443,6 +4444,68 @@ pub fn run(inp: &SearchInputs, p: &SearchParams, progress: &(dyn Fn(&str) + Sync
         hyps.push(set.stored);
         nulls.push(null);
     }
+    // A coarse elevation can reject every physical range above local relief before
+    // the fine DEM is consulted. Finish ordinary allocation first. Recover only when
+    // no ordinary pair exists, so a new cloud cannot displace an existing join or fine
+    // candidate at a later budget. Memory-demoted and nonempty clouds stay untouched.
+    let mut drivers = hyps.iter().flatten().filter(|h| !h.is_empty()).count();
+    if drivers < 2 && p.max_events >= 2 && !std::ptr::eq(inp.coarse_dem, inp.fine_dem) {
+        for (ei, ev) in evs.iter().enumerate() {
+            let cap = p
+                .max_hyp_per_event
+                .min(p.max_hyp_total.saturating_sub(total));
+            if drivers >= p.max_events {
+                break;
+            }
+            if !hyps[ei].as_ref().is_some_and(Vec::is_empty) {
+                continue;
+            }
+            // A zero cap still counts without retaining a cloud. A real omitted
+            // alternative must mark comparison truncation, as in ordinary allocation.
+            let set = hypotheses(ev, tracks, p, &frame, inp.fine_dem, atmo, t_base, cap);
+            if set.count == 0 {
+                continue;
+            }
+            nulls[ei] = calibrate(ev, &set, tracks, p, &frame, inp.fine_dem, atmo, t_base);
+            fine_terrain[ei] = true;
+            warnings.push(format!(
+                "{}: coarse terrain supplied no hypotheses; fine terrain found {} candidate hypotheses",
+                ev.id, set.count
+            ));
+            if let Some(cloud) = &set.stored {
+                total += cloud.len();
+                drivers += 1;
+            } else {
+                budget_demotions.push(format!(
+                    "fine-terrain hypotheses {}: {} exceed the available budget of {cap}",
+                    ev.id, set.count
+                ));
+                warnings.push(format!(
+                    "{}: {} fine-terrain hypotheses did not fit the hypothesis budget ({cap} left), so it only confirms; narrow the region or dates to let it drive the search",
+                    ev.id, set.count
+                ));
+            }
+            hyps[ei] = set.stored;
+        }
+    }
+    // Both assignments in a recovered pair need one common fine-ground observer.
+    // Ordinary pairs keep their exact coarse scorer. Retain the same selection for
+    // deferred raw-join recovery; its clouds are rebuilt using each event's own DEM.
+    let finer_inputs = fine_terrain.iter().any(|&fine| fine).then(|| SearchInputs {
+        events: inp.events.clone(),
+        tracks,
+        heard_times: inp.heard_times.clone(),
+        coarse_dem: inp.fine_dem,
+        fine_dem: inp.fine_dem,
+        atmo,
+    });
+    let pair_inputs = |ei: usize, ej: usize| {
+        if fine_terrain[ei] || fine_terrain[ej] {
+            finer_inputs.as_ref().unwrap_or(inp)
+        } else {
+            inp
+        }
+    };
     funnel.hypotheses = evs
         .iter()
         .zip(&hyps)
@@ -4489,7 +4552,7 @@ pub fn run(inp: &SearchInputs, p: &SearchParams, progress: &(dyn Fn(&str) + Sync
                 if k.is_multiple_of(500_000) && k > 0 {
                     progress(&format!("quick check {k}/{joined_so_far} joined so far"));
                 }
-                quick_candidate(j, &frame, &evs, inp, p)
+                quick_candidate(j, &frame, &evs, pair_inputs(j.ei, j.ej), p)
             })
             .collect::<Vec<_>>()
     };
@@ -4692,7 +4755,11 @@ pub fn run(inp: &SearchInputs, p: &SearchParams, progress: &(dyn Fn(&str) + Sync
                     tracks,
                     p,
                     &frame,
-                    inp.coarse_dem,
+                    if fine_terrain[ei] {
+                        inp.fine_dem
+                    } else {
+                        inp.coarse_dem
+                    },
                     atmo,
                     t_base,
                     funnel.hypotheses[ei].1.unwrap_or(0),
@@ -4715,7 +4782,7 @@ pub fn run(inp: &SearchInputs, p: &SearchParams, progress: &(dyn Fn(&str) + Sync
                 b,
                 &frame,
                 &evs,
-                inp,
+                pair_inputs(a, b),
                 p,
                 &nulls,
                 Some(&pending_assignments),
@@ -11961,6 +12028,212 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn fine_terrain_recovers_flyovers_missing_from_the_coarse_cloud() {
+        let (lat, lon) = (40.876466, -73.524951);
+        let enu = Enu::new(lat, lon, 0.0);
+        let coarse = FlatElevation(0.0);
+        let fine = FlatElevation(200.0);
+        let atmo = fdop_types::atmo::UniformAtmosphere(fdop_types::atmo::Medium::still(343.0));
+        let prop = Prop::still(343.0);
+        let x = observer(lat, lon, &fine).x;
+        let (mlat, mlon) = fdop_types::geo::m_per_deg(lat);
+        for (start, mixed) in [
+            (0.0, false),
+            (1_788_895_000.0, false),
+            (0.0, true),
+            (1_788_895_000.0, true),
+        ] {
+            let mut tracks = Vec::new();
+            let mut events = Vec::new();
+            // The coarse surface misses 200 m of local relief. Both sources remain
+            // well above the recorder; their complete physical traces retain the
+            // ordinary generous distance intervals and model-error noise floor.
+            for (key, mut position, velocity, when, tone) in [
+                ("A", [0.0, 175.0, 420.0], [70.0, 0.0, 0.0], 120.0, 112.7),
+                ("B", [175.0, 0.0, 480.0], [0.0, 85.0, 0.0], 360.0, 149.3),
+            ] {
+                if mixed && key == "B" {
+                    // A higher pass still has an ordinary coarse cloud. Its driver
+                    // allocation must precede the earlier event's fine-terrain retry.
+                    position[2] = 1000.0;
+                }
+                let mut track = straight_track(
+                    &enu,
+                    position,
+                    velocity,
+                    start + when,
+                    start - 200.0,
+                    start + 800.0,
+                    5.0,
+                );
+                track.key = key.into();
+                let mut event =
+                    synth_event(key, &track, x, start, tone, prop.c, start + when, &prop);
+                event.sigma_hz = 0.002 * event.f0;
+                let cpa = track.cpa_nearest_time(x, start + when, 30.0).unwrap();
+                assert!(cpa.d >= 250.0 && gates_ok(&event, &cpa, &prop, 0.0));
+                tracks.push(track);
+                events.push(event);
+            }
+            let mut p = SearchParams::new(
+                start,
+                start,
+                600.0,
+                BBox::new(
+                    lat - 40.0 / mlat,
+                    lon - 40.0 / mlon,
+                    lat + 40.0 / mlat,
+                    lon + 40.0 / mlon,
+                ),
+            );
+            p.refine_half_m = 100.0;
+            let frame = Frame::new(&p.region);
+            for event in &events {
+                let cloud = |dem: &dyn Elevation| {
+                    hypotheses(
+                        event,
+                        &tracks,
+                        &p,
+                        &frame,
+                        dem,
+                        &atmo,
+                        start - 86_400.0,
+                        10_000,
+                    )
+                };
+                assert_eq!(cloud(&coarse).count > 0, mixed && event.id == "B");
+                assert!(
+                    cloud(&fine).count > 0,
+                    "fine terrain supplies physical hypotheses"
+                );
+            }
+            let assign = [(0, 0, start + 120.0), (1, 1, start + 360.0)];
+            let truth = eval_point(
+                &observer(lat, lon, &fine),
+                &assign,
+                &events,
+                &tracks,
+                &p,
+                &atmo,
+                true,
+                true,
+                false,
+            )
+            .expect("both observed flyovers pass the exact geometry and shared-clock checks");
+            assert!(truth.chis.iter().all(|fit| fit.chi < 0.1 && fit.cov == 1.0));
+            let input = SearchInputs {
+                heard_times: events.iter().map(|event| event.t_rec).collect(),
+                events,
+                tracks: &tracks,
+                coarse_dem: &coarse,
+                fine_dem: &fine,
+                atmo: &atmo,
+            };
+            let result = run(&input, &p, &|_| {});
+            let winner = result.candidates.first().unwrap_or_else(|| {
+                panic!(
+                    "fine-supported flyovers were lost at {start}: {:?}",
+                    result.funnel
+                )
+            });
+            assert!(haversine_m(lat, lon, winner.lat, winner.lon) < 10.0);
+            assert!((winner.t_start_utc - start).abs() < 0.1);
+            assert!(result.funnel.truncated.is_empty());
+            for key in ["A", "B"] {
+                assert!(winner.events.iter().any(|matched| matched.event == key
+                    && matched.flight == key
+                    && matched.chi < 0.1
+                    && matched.coverage == 1.0));
+            }
+            assert_eq!(
+                result
+                    .warnings
+                    .iter()
+                    .filter(|w| w.contains("fine terrain found"))
+                    .count(),
+                if mixed { 1 } else { 2 }
+            );
+            if start == 0.0 {
+                for limit in ["drivers", "hypotheses", "quick", "fine"] {
+                    let mut limited = p.clone();
+                    match limit {
+                        "drivers" => limited.max_events = 1,
+                        "hypotheses" => limited.max_hyp_total = 1,
+                        "quick" => limited.max_quick = 0,
+                        _ => limited.max_fine = 0,
+                    }
+                    let refused = run(&input, &limited, &|_| {});
+                    assert!(refused.candidates.is_empty(), "{limit}, mixed={mixed}");
+                    assert!(!refused.margin_passes(0.0));
+                    if limit == "drivers" {
+                        assert!(refused.funnel.truncated.is_empty());
+                        assert!(
+                            !refused
+                                .warnings
+                                .iter()
+                                .any(|w| w.contains("fine terrain found"))
+                        );
+                    } else {
+                        assert!(!refused.funnel.truncated.is_empty(), "{limit}");
+                    }
+                    if limit == "hypotheses" && mixed {
+                        assert_eq!(refused.funnel.hypotheses[0].1, None);
+                        assert_eq!(refused.funnel.hypotheses[1].1, Some(1));
+                    }
+                }
+                let unavailable = FlatElevation(1000.0);
+                let mut invalid = SearchInputs {
+                    events: input.events.clone(),
+                    tracks: &tracks,
+                    heard_times: input.heard_times.clone(),
+                    coarse_dem: &coarse,
+                    fine_dem: &unavailable,
+                    atmo: &atmo,
+                };
+                assert!(run(&invalid, &p, &|_| {}).candidates.is_empty());
+                invalid.fine_dem = &fine;
+                let mut wrong_clock = p.clone();
+                wrong_clock.start_lo = start + 30.0;
+                wrong_clock.start_hi = start + 30.0;
+                assert!(run(&invalid, &wrong_clock, &|_| {}).candidates.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn fine_terrain_recovery_preserves_an_existing_coarse_pair() {
+        let mut case = compact_fine_grid_case(0.0, false);
+        let coarse = FlatElevation(0.0);
+        let identical_fine = FlatElevation(0.0);
+        let atmo = fdop_types::atmo::UniformAtmosphere(fdop_types::atmo::Medium::still(343.0));
+        let mut input = SearchInputs {
+            events: case.events.clone(),
+            tracks: &case.tracks,
+            heard_times: case.events.iter().map(|event| event.t_rec).collect(),
+            coarse_dem: &coarse,
+            fine_dem: &coarse,
+            atmo: &atmo,
+        };
+        let original = run(&input, &case.p, &|_| {});
+        assert!(!original.candidates.is_empty());
+        let count = original
+            .funnel
+            .hypotheses
+            .iter()
+            .map(|(_, n)| n.unwrap())
+            .sum();
+        case.p.max_events = 2;
+        case.p.max_hyp_total = count;
+        let original = run(&input, &case.p, &|_| {});
+        input.fine_dem = &identical_fine;
+        let unchanged = run(&input, &case.p, &|_| {});
+        assert_eq!(
+            serde_json::to_value(&unchanged).unwrap(),
+            serde_json::to_value(&original).unwrap()
+        );
     }
 
     #[test]
