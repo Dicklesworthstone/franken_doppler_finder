@@ -1064,10 +1064,10 @@ fn raob_url(t: f64, station: &str) -> String {
     format!("{IEM_RAOB}?ts={y:04}{m:02}{d:02}{hh:02}00&station={station}")
 }
 
-/// Recovery stations supply only launches absent from every nearer station. Blend
-/// those observations at their actual times: clamping each station first would let
-/// a nearer stale sounding overwhelm the observation that recovered the missing launch.
-/// With no recovery, retain the established preferred-station blend exactly.
+/// Blend differing station coverage at the observed launch times. Clamping each
+/// station first would let a stale sounding dilute another station's actual observation,
+/// even when both stations belong to the preferred nearby group. Matching launch axes
+/// without farther-station recovery retain the established spatial blend exactly.
 fn raob_source(
     stations: Vec<StationSoundings>,
     source: String,
@@ -1079,7 +1079,12 @@ fn raob_source(
         .flat_map(|(_, _, series)| series.iter().map(|(t, _)| *t as i64))
         .collect::<BTreeSet<_>>()
         .len();
-    let mut out = if recovered_launches == 0 || stations.len() == 1 {
+    // Each station contains at most one validated profile for each requested launch.
+    // A shorter series therefore lacks an observation available at another station.
+    let different_launches = stations
+        .iter()
+        .any(|(_, _, series)| series.len() < observed);
+    let mut out = if (recovered_launches == 0 && !different_launches) || stations.len() == 1 {
         WeatherSource::complete(ScatteredAtmosphere::new(stations, source).map_err(DataError)?)
     } else {
         let count = stations.len();
@@ -1110,6 +1115,10 @@ fn raob_source(
         out.warnings.push(format!(
             "radiosondes: recovered {recovered_launches} launch time(s) unavailable at nearer stations; using observed launch-time profiles with spatial interpolation before interpolation in slowness and wind"
         ));
+    } else if different_launches {
+        out.warnings.push(
+            "radiosondes: contributing stations cover different launch times; using observed launch-time profiles with spatial interpolation before interpolation in slowness and wind".into(),
+        );
     }
     if observed < required_launches {
         out.warnings.push(format!(
@@ -1222,8 +1231,8 @@ fn raob_atmosphere_with_progress(
                 n_ok += 1;
                 alias_recoveries += usize::from(index > 0);
                 // A later sounding or station can stall past the pipeline deadline.
-                // Publish only already validated profiles, with the same temporal
-                // recovery as the final result if farther stations supplied missing launches.
+                // Publish only already validated profiles, with the same treatment
+                // of differing observed launch coverage as the final result.
                 let mut available = stations.clone();
                 available.push((*la, *lo, series.clone()));
                 let mut ids = used.clone();
@@ -5127,6 +5136,36 @@ mod tests {
         // Bits select the three nominal launches at each synthetic station.
         // All five stations have fixtures; the fifth must remain outside the budget.
         for (label, masks, second_offset, owners, tried, usable, recovered, missing) in [
+            (
+                "preferred-middle",
+                [5, 2, 7, 7, 7],
+                0.15,
+                Some([0, 1, 0]),
+                6,
+                3,
+                0,
+                0,
+            ),
+            (
+                "preferred-successive",
+                [1, 6, 7, 7, 7],
+                0.15,
+                Some([0, 1, 1]),
+                6,
+                3,
+                0,
+                0,
+            ),
+            (
+                "preferred-incomplete",
+                [1, 2, 0, 0, 4],
+                0.15,
+                Some([0, 1, 1]),
+                8,
+                2,
+                0,
+                1,
+            ),
             ("middle", [5, 7, 7, 7, 7], 0.3, Some([0, 1, 0]), 4, 3, 1, 0),
             (
                 "successive",
@@ -5324,6 +5363,103 @@ mod tests {
                 weather.atmo.medium(lat, lon, day + 43_200.0, 30.0, 5000.0),
                 atmosphere.medium(lat, lon, day + 43_200.0, 30.0, 5000.0)
             );
+        }
+    }
+
+    #[test]
+    fn preferred_radiosonde_launches_preserve_observed_wind_and_temperature() {
+        use fdop_types::atmo::sound_speed;
+
+        let day = 20_000.0 * 86_400.0;
+        let (lat, lon) = (40.876466, -73.524951);
+        let levels = |temperature, east, north| {
+            (0..6)
+                .map(|i| Level {
+                    z_msl: 100.0 + 1200.0 * f64::from(i),
+                    t_c: temperature,
+                    rh: 0.5,
+                    wind_e: east,
+                    wind_n: north,
+                })
+                .collect()
+        };
+        let stations = vec![
+            (lat - 0.1, lon, vec![(day, levels(0.0, 20.0, 4.0))]),
+            (
+                lat + 0.1,
+                lon,
+                vec![(day + 43_200.0, levels(30.0, -20.0, -4.0))],
+            ),
+        ];
+        // Equally near stations belong to the preferred group. Clamping each
+        // station before blending fabricates calm at both observed launches.
+        let previous = ScatteredAtmosphere::new(stations.clone(), String::new()).unwrap();
+        assert!(previous.medium(lat, lon, day, 100.0, 5000.0).wind_e.abs() < 1e-9);
+        for (overlap, reverse) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut ordered = stations.clone();
+            if overlap {
+                // A complete station does not license extending the other station's
+                // lone launch backwards. At the shared launch, retain both observations.
+                ordered[0].2.push((day + 43_200.0, levels(0.0, 20.0, 4.0)));
+            }
+            if reverse {
+                ordered.reverse();
+            }
+            let source = raob_source(ordered, "preferred stations".into(), 0, 2).unwrap();
+            let bounds = source.atmo.medium_bounds().unwrap();
+            for phase in [0.0_f64, 1.0, 0.5, -0.25, 0.25, 0.75, 1.25] {
+                let actual = source.medium(lat, lon, day + phase * 43_200.0, 100.0, 5000.0);
+                let w = phase.clamp(0.0, 1.0) * if overlap { 0.5 } else { 1.0 };
+                let expected_c =
+                    1.0 / ((1.0 - w) / sound_speed(0.0, 0.5) + w / sound_speed(30.0, 0.5));
+                assert!((actual.c - expected_c).abs() < 1e-8, "{phase}: {actual:?}");
+                assert!(
+                    (actual.wind_e - (20.0 - 40.0 * w)).abs() < 1e-8,
+                    "{phase}: {actual:?}"
+                );
+                assert!(
+                    (actual.wind_n - (4.0 - 8.0 * w)).abs() < 1e-8,
+                    "{phase}: {actual:?}"
+                );
+                assert_enclosed(bounds, actual);
+            }
+            assert!(source.describe().contains("observed launch-time slices"));
+            assert!(
+                source
+                    .warnings
+                    .iter()
+                    .any(|w| w.contains("different launch times"))
+            );
+        }
+
+        // Complete and identically incomplete preferred axes retain the previous
+        // interpolation and rounding, including the shared missing-launch policy.
+        for times in [
+            vec![day, day + 43_200.0, day + 86_400.0],
+            vec![day, day + 86_400.0],
+            vec![day],
+        ] {
+            let aligned: Vec<_> = stations
+                .iter()
+                .map(|(la, lo, series)| {
+                    (
+                        *la,
+                        *lo,
+                        times.iter().map(|&t| (t, series[0].1.clone())).collect(),
+                    )
+                })
+                .collect();
+            let previous = ScatteredAtmosphere::new(aligned.clone(), String::new()).unwrap();
+            let source = raob_source(aligned, "aligned preferred stations".into(), 0, 3).unwrap();
+            assert!(!source.describe().contains("observed launch-time slices"));
+            assert_eq!(source.atmo.medium_bounds(), previous.medium_bounds());
+            for phase in [-0.25, 0.0, 0.5, 1.0, 1.5, 2.0, 2.25] {
+                let sample = |a: &dyn Atmosphere| {
+                    let m = a.medium(lat, lon, day + phase * 43_200.0, 100.0, 5000.0);
+                    [m.c.to_bits(), m.wind_e.to_bits(), m.wind_n.to_bits()]
+                };
+                assert_eq!(sample(&source), sample(&previous));
+            }
         }
     }
 

@@ -1998,15 +1998,17 @@ Preferred and recovery attempts share the existing limit of four stations. Compl
 coverage keeps its original blend and does not request farther stations. Recovery also works
 offline when the alternative profiles are cached.
 
-After a farther station supplies a missing launch, the atmosphere combines actual observations
-at each launch time, then interpolates sound slowness and wind between those times. A nearer
-station's older sounding cannot dilute a newly recovered launch by being treated as current.
+Whenever contributing stations cover different launch times, the atmosphere combines actual
+observations at each launch time, then interpolates sound slowness and wind between those times.
+This also applies when nearby preferred stations supply complementary or overlapping coverage:
+one station's older sounding cannot dilute another station's current observation. Farther-station
+recovery uses the same model.
 Progressive weather results use the same temporal model as the final result. The description
 names contributing stations and counts requested and usable soundings; warnings identify
-recovered and still-missing launch times. If recovery remains incomplete, the existing policy
+different station coverage, recovered launches and still-missing launch times. If recovery remains incomplete, the existing policy
 interpolates across missing launches and extends the nearest sounding beyond observed times,
-with a warning recording that limitation. Without a farther-station contribution, the
-preferred-only interpolation is retained.
+with a warning recording that limitation. Preferred stations with matching observed launch
+times retain their existing interpolation exactly, including shared gaps in coverage.
 A measured zero-speed radiosonde wind remains calm even without a direction tag, including
 wind-only levels between temperature observations. Nonzero winds need a finite direction
 from 0 through 360 degrees; missing or malformed vectors remain missing and can only be

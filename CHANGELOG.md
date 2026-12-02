@@ -19,6 +19,29 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+### Preserve current soundings when nearby stations have different coverage
+
+Preferred radiosonde stations can supply complementary or overlapping launch times. The
+atmosphere now combines their actual observations at each launch before interpolating sound
+slowness and wind. Previously this temporal model was used only after a farther station
+recovered a launch; incomplete preferred coverage could clamp a stale sounding into the
+current blend, even turning two opposing measured winds into artificial calm at both launches.
+Matching preferred launch axes retain their previous interpolation and rounding exactly.
+Station selection, request counts, the four-station budget and missing-launch policy are unchanged.
+Progressive weather results use the same corrected model and report differing station coverage.
+
+The physical profile regression covers complementary and overlapping preferred coverage,
+station order, observed launches, intermediate times, endpoint extension and certified bounds.
+Complete and identically incomplete preferred axes retain bit-exact output. Three additional
+cached cases exercise the existing public fallback/progress regression. Twenty focused native
+tests passed with the actual atmospheric interpolation, provider selection and geodesy code;
+only serialization imports/derives were omitted from the standalone extraction. Restoring
+only the previous provider selector makes the new physical regression fail at an observed
+launch. The changed ranges were formatted with pinned rustfmt and git diff --check passed.
+The full fdop-data integration regression, workspace checks, selftest and field replays remain
+unrun for this change. Pinned dependencies are now available, but the attempted core native
+build was killed with SIGKILL while compiling fsci-linalg before reaching this project's tests.
+
 ### Recover competing aircraft assignments beside an existing fine solution
 
 Raw-join recovery now considers each aircraft assignment that passed quick scoring but produced
