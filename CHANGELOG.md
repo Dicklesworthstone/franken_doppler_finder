@@ -19,6 +19,39 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+### Recover fitted faint ridges that fall short of the event minimum
+
+The final main-window observation retry now includes fitted traces with fewer than the existing
+minimum number of points. Previously it admitted an unfitted trace below 20 points or a fit
+missing side/drop coverage, but a fitted 20–79-point trace's additional count refusal blocked
+the retry even when the main spectrum retained the missing ridge. Eligibility still requires
+only count, side or drop failures. Solver, RMS, speed, distance and CPA-drift refusals retain
+their original path. The 80-point minimum, peak/SNR tests, fit and geometry gates, continuous
+support on both sides and optional calibration acceptance remain unchanged.
+
+The new physical-PCM regression uses a faint 600 Hz, 200 m/s pass at 8 km CPA in 24 seconds
+of audio. It keeps the existing free reseeding and continuation enabled, requires the old
+measurement path to remain fitted but short, and requires recovery to produce a qualified
+independent event whose original search intervals contain the known pass. The existing
+pass/noise/hum/dark-drop fixture defaults remain bitwise identical.
+
+Seven focused native checks passed using the exact retry predicates and production quality,
+drop and continuous-support code with supplied fit data; they do not execute the native
+optimizer. An independent numerical reproduction using production tracing/peak selection,
+NumPy STFT and a SciPy reproduction of the fitting stages retained 79 observations on the
+old path versus 162 after the retry and optional calibration. Its physical-ridge RMS was
+0.37248 Hz with more than ten seconds of continuous support on each side. The fitted speed
+and range remained uncertain (about 5.8% and 10.6% below truth); the existing conservative
+search intervals contained truth. These are component and numerical checks, not a native
+end-to-end pass or a field accuracy claim. Independent source review found no blocking issue.
+
+The full native PCM regression remains unrun: the core build was killed while compiling
+fsci-linalg, and the later check ran out of disk space. Final workspace clippy/test and release
+selftest attempts could not start offline because advisory-lock 0.3.0 was not cached. Pinned
+rustfmt accepts the changed ranges and git diff --check passes; whole-workspace formatting
+still reports pre-existing differences outside these changes. Reference and field replays
+remain unrun, and real-recording runtime has not been measured.
+
 ### Recover low flyovers lost to coarse terrain before a pair can form
 
 When ordinary hypothesis allocation leaves fewer than two nonempty driver clouds, the search

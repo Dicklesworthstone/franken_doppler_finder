@@ -2473,7 +2473,10 @@ Design notes:
   the original final frequency tolerance. A real tone's skirts are wider than a pure tone's; at twice, they filled the
   reference once the band narrowed, and later rounds dropped steep frames whose ridge stood 8–14 dB up.
   After the existing measurement attempts still lack observed ridge coverage, one final bounded retry
-  can recover a faint pass from the original main spectrum. A short-window refusal may use a locally
+  can recover a faint pass from the original main spectrum. This includes a fitted trace with 20–79
+  observations that misses the unchanged 80-point event minimum; it must gain qualified observations
+  and pass the same final gates. An additional fit, geometry or solver refusal still prevents this retry.
+  A short-window refusal may use a locally
   supported raw main-window vertex that passes the main window's original, tighter position band,
   full-curve integration, SNR and robust-z requirements. Successful short-window observations retain
   their exact values. The complete retry must pass every fit and aircraft gate with continuous

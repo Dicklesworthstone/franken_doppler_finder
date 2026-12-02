@@ -1102,9 +1102,11 @@ fn continued_rounds(
 }
 
 /// Try the original detection once with raw main-window evidence for refused short frames.
-/// This is only an observation recovery: solver failures and complete ridges refused for fit
-/// or geometry remain untouched. The caller keeps its original measurement unless this whole
-/// candidate, including optional metrology, supplies a continuously observed aircraft pass.
+/// This is only an observation recovery: too few fitted points, missing sides or a missing
+/// drop can be repaired by qualified main-window observations. Solver failures and ridges
+/// refused for fit or geometry remain untouched. The caller keeps its original measurement
+/// unless this whole candidate, including optional metrology, supplies a continuously observed
+/// aircraft pass.
 fn main_window_recovered_rounds(
     fr: &Frames,
     first: &Guided,
@@ -1119,9 +1121,11 @@ fn main_window_recovered_rounds(
     let coverage_only = first.reasons.is_empty()
         && first.prepared.as_ref().is_some_and(|f| {
             let g = gate(&first.trace, f.inlier_times(), &f.best(), det.t0r, span, p);
+            let lacks_points = first.trace.len() < p.min_points;
             let lacks_side = g.span_approach_s < p.min_side_s || g.span_recede_s < p.min_side_s;
             let lacks_drop = g.drop_traversed < p.min_drop_traversed;
-            let failures = usize::from(lacks_side) + usize::from(lacks_drop);
+            let failures =
+                usize::from(lacks_points) + usize::from(lacks_side) + usize::from(lacks_drop);
             failures > 0 && g.reasons.len() == failures
         });
     if !partial && !coverage_only {
@@ -1630,9 +1634,18 @@ mod tests {
     }
 
     fn faint_short_window_scene(kind: &str, amplitude: f64) -> (Vec<f32>, Detection) {
-        let (sr, c, f0, v, d, t0r) = (4000u32, 343.0, 300.0, 150.0, 1000.0_f64, 30.0);
-        let (mut phase, mut seed) = (0.0, 77u32);
-        let x = (0..sr as usize * 60)
+        faint_short_window_scene_at(kind, amplitude, [300.0, 150.0, 1000.0, 30.0], 60, 77)
+    }
+
+    fn faint_short_window_scene_at(
+        kind: &str,
+        amplitude: f64,
+        [f0, v, d, t0r]: [f64; 4],
+        duration_s: usize,
+        mut seed: u32,
+    ) -> (Vec<f32>, Detection) {
+        let (sr, c, mut phase) = (4000u32, 343.0, 0.0);
+        let x = (0..sr as usize * duration_s)
             .map(|i| {
                 let heard = i as f64 / sr as f64;
                 // Independently solve arrival = emission + range/c, then integrate
@@ -1658,7 +1671,7 @@ mod tests {
                 seed ^= seed >> 17;
                 seed ^= seed << 5;
                 let amplitude = if kind == "noise"
-                    || (kind == "dark_drop" && (20.0..=40.0).contains(&heard))
+                    || (kind == "dark_drop" && (t0r - 10.0..=t0r + 10.0).contains(&heard))
                 {
                     0.0
                 } else {
@@ -1676,7 +1689,7 @@ mod tests {
             score: 10.0,
             score_approach: 10.0,
             score_recede: 10.0,
-            half_s: 30.0,
+            half_s: duration_s as f64 / 2.0,
             harmonic_of: None,
             harmonics: Vec::new(),
             from_contrast: false,
@@ -1798,6 +1811,71 @@ mod tests {
             / recovered.trace.len() as f64)
             .sqrt();
         assert!(rms < 0.5, "physical-ridge RMS {rms}");
+        assert_eq!(
+            crate::search::independent_measured_events(std::slice::from_ref(&recovered), 0.0).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn fitted_short_ridge_recovers_qualified_main_window_observations() {
+        let (x, det) =
+            faint_short_window_scene_at("pass", 0.0066, [600.0, 200.0, 8000.0, 12.0], 24, 42);
+        let p = MeasureParams::default();
+        // The short window yields enough observations to fit, but fewer than the
+        // unchanged event minimum. Keep free reseeding and continuation enabled:
+        // their ordinary guided rounds still lose this faint ridge's CPA support.
+        let original = measure_with_recovery(
+            &x,
+            4000,
+            &det,
+            "fitted_short",
+            &p,
+            true,
+            false,
+            prepare_constant_velocity,
+        );
+        assert!(!original.is_aircraft_like(), "{:?}", original.quality);
+        assert!(original.fit.is_some());
+        assert!(
+            (MIN_GUIDED_POINTS..p.min_points).contains(&original.trace.len()),
+            "fixture must reach the fitted point-count refusal: {:?}",
+            original.quality
+        );
+        assert!(!original.quality.reseeded);
+
+        let recovered = measure(&x, 4000, &det, "fitted_short", &p);
+        assert!(recovered.is_aircraft_like(), "{:?}", recovered.quality);
+        assert!(recovered.quality.reseeded);
+        assert!(recovered.quality.n_points >= p.min_points);
+        assert!(recovered.quality.span_approach_s >= p.min_side_s);
+        assert!(recovered.quality.span_recede_s >= p.min_side_s);
+        assert!(recovered.quality.drop_traversed >= p.min_drop_traversed);
+        assert!(recovered.quality.rmse_hz <= p.max_rmse_hz);
+        let truth = model_fn(det.f0, det.v, det.d, det.t0r, p.c);
+        let rms = (recovered
+            .trace
+            .t
+            .iter()
+            .zip(&recovered.trace.f)
+            .map(|(&t, &f)| (f - truth(t)).powi(2))
+            .sum::<f64>()
+            / recovered.trace.len() as f64)
+            .sqrt();
+        assert!(rms < 0.5, "physical-ridge RMS {rms}");
+        // This short, faint arc need not identify the exact speed or range. Its
+        // original search intervals must still admit the independently known pass.
+        let event = crate::search::SearchEvent::from_measured(&recovered, 0.0).unwrap();
+        assert!(
+            (event.v_gate[0]..=event.v_gate[1]).contains(&det.v),
+            "{event:?}"
+        );
+        assert!(
+            (event.d_gate[0]..=event.d_gate[1]).contains(&det.d),
+            "{event:?}"
+        );
+        assert!((event.f0 - det.f0).abs() <= event.f0_tol);
+        assert!((event.t_rec - det.t0r).abs() <= event.t_tol);
         assert_eq!(
             crate::search::independent_measured_events(std::slice::from_ref(&recovered), 0.0).len(),
             1
