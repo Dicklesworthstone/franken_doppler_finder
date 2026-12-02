@@ -5,7 +5,9 @@
 //! only to the geoid re-references GNSS heights without discarding the completed ingest.
 //! After an exact miss, a covering spatial checkpoint can supply a narrower retry. An
 //! ordinary request may also remove known jets from a certified jet-inclusive raw feed;
-//! every ordinary checkpoint keeps priority, and all other identity fields still match.
+//! ordinary checkpoints keep priority within the fully parsed or partial choices, and
+//! all other identity fields still match. Fully parsed covering or regional-union views
+//! take priority over a partial hit; otherwise its usable reports remain available.
 //! When no one checkpoint covers a retry, compatible regional views may jointly supply it:
 //! their certified rectangle union must cover every requested location before reconciliation.
 
@@ -177,17 +179,31 @@ pub(crate) fn load(
     context: DayContext,
 ) -> Result<Option<(Vec<RawAircraft>, IngestStats)>, DataError> {
     let exact = path(dir, rel, spec);
+    // A completed download may still contain unreadable trace members. Retain its
+    // usable reports, but first look for a fully parsed view of the same release.
+    let mut partial = None;
     let mut first_error = match load_path(&exact, rel, spec, context, Coverage::Exact) {
-        Ok(Some((_, aircraft, stats))) => return Ok(Some((aircraft, stats))),
+        Ok(Some((_, aircraft, stats))) if stats.parse_errors == 0 => {
+            return Ok(Some((aircraft, stats)));
+        }
+        Ok(Some((_, aircraft, stats))) => {
+            partial = Some((aircraft, stats));
+            None
+        }
         Ok(None) => None,
         Err(e) => Some(e),
     };
     let entries = match std::fs::read_dir(dir.join("raw")) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return first_error.map_or(Ok(None), Err);
+            return partial.map_or_else(|| first_error.map_or(Ok(None), Err), |p| Ok(Some(p)));
         }
-        Err(e) => return Err(first_error.unwrap_or_else(|| e.into())),
+        Err(e) => {
+            return partial.map_or_else(
+                || Err(first_error.unwrap_or_else(|| e.into())),
+                |p| Ok(Some(p)),
+            );
+        }
     };
     let feed = format!(
         "{}{}",
@@ -210,8 +226,8 @@ pub(crate) fn load(
             candidates.push((label != feed, bbox.area_km2(), candidate, bbox));
         }
     }
-    // Preserve the existing exact/covering ordinary preference before trying the
-    // broader aircraft policy, even when its bbox is a closer fit.
+    // Within the fully parsed and partial choices separately, preserve ordinary
+    // aircraft-policy preference and then the smallest covering rectangle.
     candidates.sort_by(|a, b| {
         a.0.cmp(&b.0)
             .then_with(|| a.1.total_cmp(&b.1))
@@ -230,7 +246,12 @@ pub(crate) fn load(
                 if from_expanded {
                     remove_known_jets(&mut aircraft, &mut stats);
                 }
-                return Ok(Some((aircraft, stats)));
+                if stats.parse_errors == 0 {
+                    return Ok(Some((aircraft, stats)));
+                }
+                if partial.is_none() {
+                    partial = Some((aircraft, stats));
+                }
             }
             Ok(None) => {}
             Err(e) => {
@@ -243,45 +264,54 @@ pub(crate) fn load(
     // Keep all their original reports for the ordinary builder's duplicate, boundary
     // and altitude reconciliation. A bounding hull would hide gaps: prove the union
     // from the embedded, fully validated identities before publishing any combined part.
-    let mut covered = Vec::new();
-    let mut aircraft = Vec::new();
-    let mut stats = IngestStats::default();
-    for (from_expanded, _, candidate, _) in candidates {
-        let cached_spec = IngestSpec {
-            include_jets: spec.include_jets || from_expanded,
-            ..*spec
-        };
-        match load_path(
-            &candidate,
-            rel,
-            &cached_spec,
-            context,
-            Coverage::Intersecting,
-        ) {
-            Ok(Some((bbox, mut retained, mut selection))) => {
-                if from_expanded {
-                    remove_known_jets(&mut retained, &mut selection);
+    for fully_parsed in [true, false] {
+        let mut covered = Vec::new();
+        let mut aircraft = Vec::new();
+        let mut stats = IngestStats::default();
+        let mut skipped_partial = false;
+        for &(from_expanded, _, ref candidate, _) in &candidates {
+            let cached_spec = IngestSpec {
+                include_jets: spec.include_jets || from_expanded,
+                ..*spec
+            };
+            match load_path(candidate, rel, &cached_spec, context, Coverage::Intersecting) {
+                Ok(Some((bbox, mut retained, mut selection))) => {
+                    if fully_parsed && selection.parse_errors > 0 {
+                        skipped_partial = true;
+                        continue;
+                    }
+                    if from_expanded {
+                        remove_known_jets(&mut retained, &mut selection);
+                    }
+                    covered.push(bbox);
+                    aircraft.extend(retained);
+                    // Every view counted the same archive. Do not multiply its
+                    // bytes or parse diagnostics; selection counters still describe
+                    // the retained inputs, as with other overlapping raw parts.
+                    stats.bytes = stats.bytes.max(selection.bytes);
+                    stats.members = stats.members.max(selection.members);
+                    stats.parse_errors = stats.parse_errors.max(selection.parse_errors);
+                    (selection.bytes, selection.members, selection.parse_errors) = (0, 0, 0);
+                    stats.add(&selection);
+                    // A lone exact-filename identity mismatch keeps its previous miss.
+                    if covered.len() > 1 && covers_union(&covered, spec.bbox) {
+                        return Ok(Some((aircraft, stats)));
+                    }
                 }
-                covered.push(bbox);
-                aircraft.extend(retained);
-                // Every view counted the same complete archive. Do not multiply its
-                // bytes or parse diagnostics; selection counters still describe the
-                // retained inputs, as with the builder's other overlapping raw parts.
-                stats.bytes = stats.bytes.max(selection.bytes);
-                stats.members = stats.members.max(selection.members);
-                stats.parse_errors = stats.parse_errors.max(selection.parse_errors);
-                (selection.bytes, selection.members, selection.parse_errors) = (0, 0, 0);
-                stats.add(&selection);
-                // A lone exact-filename identity mismatch keeps its previous miss.
-                if covered.len() > 1 && covers_union(&covered, spec.bbox) {
-                    return Ok(Some((aircraft, stats)));
+                Ok(None) => {}
+                Err(e) => {
+                    first_error
+                        .get_or_insert_with(|| DataError(format!("{}: {e}", candidate.display())));
                 }
             }
-            Ok(None) => {}
-            Err(e) => {
-                first_error
-                    .get_or_insert_with(|| DataError(format!("{}: {e}", candidate.display())));
-            }
+        }
+        if let Some(partial) = partial.take() {
+            return Ok(Some(partial));
+        }
+        // Only an unavailable fully parsed union requires the original partial
+        // union path. Do not retain two decoded unions or reread a clean-only miss.
+        if !skipped_partial {
+            break;
         }
     }
     first_error.map_or(Ok(None), Err)

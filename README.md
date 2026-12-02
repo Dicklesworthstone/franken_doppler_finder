@@ -1640,14 +1640,15 @@ stay unchanged, and track construction keeps its existing motion checks. This re
 vertical motion for interpolation instead of forcing it to be reconstructed from sparse heights.
 
 Reuse requires the exact release metadata and ordered assets, time filter,
-unknown-aircraft policy and midnight-context version. The exact spatial checkpoint with
-the requested jet policy takes priority. If it is absent, incompatible or unreadable, a
-retry for a narrower region can reuse the smallest usable completed raw checkpoint
-covering that region with the same jet policy. Both its filename and embedded coverage
-must contain the request; a filename alone is not proof.
+unknown-aircraft policy and midnight-context version. A fully parsed exact spatial checkpoint
+with the requested jet policy takes priority. Otherwise, reuse prefers a fully parsed covering
+checkpoint over an exact or smaller covering copy with unreadable trace members. Within the
+same completeness tier, ordinary checkpoints keep priority over jet-inclusive copies, then the
+smallest covering rectangle wins. Both its filename and embedded coverage must contain the
+request; a filename alone is not proof.
 
-An ordinary search can also reuse a completed `--include-jets` raw checkpoint after all
-usable ordinary checkpoints have been considered. Its embedded identity must certify the
+An ordinary search can also reuse a completed `--include-jets` raw checkpoint after the
+ordinary covering checkpoints in the same completeness tier have been considered. Its embedded identity must certify the
 jet-inclusive ingest. Known jets are removed before cross-feed/type reconciliation and
 regional altitude correction, and retained-aircraft/point counts are recomputed. This
 preserves the ordinary ingestion policy without downloading the completed feeds again.
@@ -1656,16 +1657,21 @@ request. A processed jet-inclusive day store cannot satisfy an ordinary request 
 because its altitude corrections may already incorporate the jets. Source checkpoints
 and processed stores remain unchanged.
 
-If no exact or single covering checkpoint is usable, two or more compatible
-completed regional checkpoints can supply a wider request together. Their embedded
+If no fully parsed exact or single covering checkpoint is usable, two or more compatible,
+fully parsed regional checkpoints can supply a wider request together. Their embedded
 coverage must jointly cover the entire requested rectangle, with no tolerance for
 uncovered strips or holes hidden by rounded filenames. Release, time, midnight
 context and aircraft-policy checks still apply to every contributing view; expanded
 views lose known jets before an ordinary build. All original observations reach the
 existing flight-boundary, duplicate and altitude reconciliation. Archive-wide bytes,
 member counts and parse errors count once across these views of the same release;
-retained-input counters still describe the combined inputs. Earlier exact and
+retained-input counters still describe the combined inputs. Fully parsed exact and
 single-covering successes keep priority, including their rounded-name behavior.
+If no complete view covers the request, the original partial exact or covering copy remains
+usable with its parse warning; otherwise the previous partial-union fallback remains available.
+A complete regional union can therefore repair a partial exact hit without mixing damaged
+members into the repair. Only one decoded union is held at a time, and a second union pass
+is needed only when the complete pass excluded partially parsed components.
 
 All retained raw reports still enter the ordinary altitude and boundary reconciliation
 before the final requested-region filter. This also lets an offline retry recover a
@@ -2979,18 +2985,21 @@ existing accepted-primary and refused-family controls. The final version additio
 preserves all refined sibling attempts before original-seed retries and adds the physical
 harmonic-priority case. That final version, merged with the later faint-ridge count recovery,
 has not yet run natively: final compiler attempts were killed before the executor disconnected.
-The source parsed with pinned rustfmt before that merge, and both independent changes were
-preserved exactly in the merge. These are synthetic checks, not field accuracy results.
+Pinned rustfmt parsed the merged source, and both independent changes were preserved exactly
+in the merge. These are synthetic checks, not field accuracy results.
 
 ### Restore aircraft omitted by an incomplete processed cache
 
 `completed_raw_repairs_restore_aircraft_hidden_by_a_partially_parsed_day` exercises real
 synthetic tar ingestion, raw checkpoints, processed stores and the public offline fetch path.
-Its 38 scenarios cover prod/staging with optional MLAT, restoration of the missing aircraft,
+Its 62 scenarios cover prod/staging with optional MLAT, restoration of the missing aircraft,
 unavailable or incompatible repairs, unchanged complete caches, and preservation of the original
-catalogue when optional publication fails. Successful repairs are compared with a fresh build
-of the complete feeds. Independent source review found no blocking issue; the native regression
-and workspace checks have not run because the execution environment became unavailable.
+catalogue when optional publication fails. The additional cases put a partial exact or covering
+raw hit ahead of a complete wider copy, a certified regional union or an expanded-aircraft copy.
+Gapped and partially parsed unions must preserve the old usable catalogue. Successful repairs
+are compared with a fresh complete build, and the source raw files must remain byte-identical.
+Pinned rustfmt parsing, diff checks and independent source review completed. Native execution
+of this expanded data regression and full workspace checks remain outstanding.
 
 ### Recover a two-flight location hidden by the first coarse join
 

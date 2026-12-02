@@ -19,6 +19,29 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+### Prefer complete raw coverage over partially parsed cache hits
+
+An exact or smaller covering raw checkpoint with unreadable trace members no longer hides
+fully parsed local coverage. The loader keeps a complete exact hit, then searches complete
+covering copies and certified complete regional unions before accepting its original partial
+fallback. Ordinary aircraft-policy preference is preserved within each completeness tier;
+expanded-aircraft copies still remove known jets before normal reconciliation. Every release,
+asset, time, context, coverage and unknown-aircraft identity check remains in force.
+
+This lets offline processed-day repair restore aircraft from a wider checkpoint or a complete
+union even when a damaged exact raw copy is present. Gaps or partial union components cannot
+claim complete recovery. If no complete alternative exists, the old usable partial copy or
+partial-union path remains available. Inputs are unchanged, only one decoded union is retained
+at a time, and the second union pass runs only when the first skipped partial components.
+
+The public offline-fetch regression grows from 38 to 62 scenarios across prod/staging and
+optional MLAT, adding complete covering, complete regional-union and expanded-aircraft repairs,
+partial covering hits, gapped unions, and incomplete unions. Successful outputs must match a
+fresh complete build; failed repairs retain the original catalogue and raw inputs remain
+byte-identical. The exact changed files passed pinned rustfmt parsing and git diff --check;
+independent review found no blocking issue. Native data regression execution, full workspace
+checks and recording replays remain outstanding. No field accuracy or runtime claim is made.
+
 ### Recover aircraft lost during survey refinement
 
 A brighter interrupted neighbor can pull survey refinement away from an otherwise measurable
@@ -38,8 +61,8 @@ measured 805 original-seed points with 0.006533 Hz fit RMS while the refined see
 unchanged eight-second side-coverage gate. The provisional three-case implementation and two
 existing family-preservation controls passed natively. The final ordering correction and fourth
 physical case have not run: subsequent compiler attempts were killed with SIGKILL, followed by
-an executor outage. The final source parsed with pinned rustfmt before its conflict-free merge
-with the later fitted-faint-ridge recovery; both sets of changes are preserved exactly.
+an executor outage. Pinned rustfmt parsed the final source after its conflict-free merge with the later
+fitted-faint-ridge recovery; both sets of changes are preserved exactly.
 Full workspace checks, selftest and recording replays remain outstanding.
 
 Separately, the pinned core test binary at `bf43aac` passed the extended competing-assignment

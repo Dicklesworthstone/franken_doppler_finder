@@ -2350,7 +2350,8 @@ mod tests {
                 for problem in [
                     "none", "missing raw", "partial raw", "wrong release", "short time",
                     "narrow region", "unknown policy", "missing MLAT", "complete processed",
-                    "publication",
+                    "publication", "covering raw", "partial covering raw", "union raw",
+                    "gapped raw union", "partial raw union", "expanded raw",
                 ] {
                     if problem == "missing MLAT" && !include_mlat {
                         continue;
@@ -2421,6 +2422,10 @@ mod tests {
                     assert!(expected.legs.iter().any(|leg| leg.icao == "d4e5f6"));
                     let mut raw_spec = f.spec;
                     let mut release = f.releases[0].clone();
+                    let alternative_raw = matches!(
+                        problem, "covering raw" | "partial covering raw" | "union raw"
+                            | "gapped raw union" | "partial raw union" | "expanded raw"
+                    );
                     match problem {
                         "wrong release" => {
                             release.tag = crate::adsblol::tag_for(2026, 9, 8, main, 1);
@@ -2430,13 +2435,64 @@ mod tests {
                         "short time" => raw_spec.t_start += 1.0,
                         "narrow region" => raw_spec.bbox.east -= 0.1,
                         "unknown policy" => raw_spec.keep_unknown = false,
+                        "partial covering raw" => {
+                            raw_spec.bbox = bbox_key(&f.spec.bbox.padded_km(10.0)).0;
+                        }
                         _ => {}
                     }
                     if problem != "missing raw" {
+                        let partial = problem == "partial raw" || alternative_raw;
+                        let raw_part = if partial {
+                            ingest_day_reader(
+                                damaged.as_slice(), main.label(), &raw_spec, &|_| {}, context,
+                            ).unwrap()
+                        } else {
+                            complete_part.clone()
+                        };
                         crate::raw_cache::save(
                             &f.dir, &release, &raw_spec, context,
-                            if problem == "partial raw" { &damaged_part } else { &complete_part },
+                            &raw_part,
                         ).unwrap();
+                    }
+                    let mut raw_before = Vec::new();
+                    if alternative_raw {
+                        let partial_path = crate::raw_cache::path(&f.dir, &release, &raw_spec);
+                        raw_before.push((partial_path.clone(), std::fs::read(partial_path).unwrap()));
+                        assert_eq!(crate::raw_cache::load(&f.dir, &release, &f.spec, context)
+                            .unwrap().unwrap().1.parse_errors, 1);
+                        let mut copies = Vec::new();
+                        if matches!(problem, "union raw" | "gapped raw union" | "partial raw union") {
+                            let b = f.spec.bbox;
+                            let middle = 0.5 * (b.west + b.east);
+                            let gap = if problem == "gapped raw union" { 0.05 } else { 0.0 };
+                            copies.extend([
+                                (IngestSpec {
+                                    bbox: BBox::new(b.south, b.west, b.north, middle - gap),
+                                    ..f.spec
+                                }, false),
+                                (IngestSpec {
+                                    bbox: BBox::new(b.south, middle + gap, b.north, b.east),
+                                    ..f.spec
+                                }, problem == "partial raw union"),
+                            ]);
+                        } else {
+                            copies.push((IngestSpec {
+                                bbox: bbox_key(&f.spec.bbox.padded_km(20.0)).0,
+                                include_jets: problem == "expanded raw",
+                                ..f.spec
+                            }, false));
+                        }
+                        for (copy_spec, partial) in copies {
+                            let bytes = if partial { &damaged } else { &complete };
+                            let part = ingest_day_reader(
+                                bytes.as_slice(), main.label(), &copy_spec, &|_| {}, context,
+                            ).unwrap();
+                            crate::raw_cache::save(
+                                &f.dir, &release, &copy_spec, context, &part,
+                            ).unwrap();
+                            let copy_path = crate::raw_cache::path(&f.dir, &release, &copy_spec);
+                            raw_before.push((copy_path.clone(), std::fs::read(copy_path).unwrap()));
+                        }
                     }
                     let opts = FetchOptions {
                         offline: true, include_mlat, ..Default::default()
@@ -2458,7 +2514,9 @@ mod tests {
                     assert_eq!(notes.iter().any(|note| note.as_str().unwrap()
                         .contains("could not publish the fully parsed local repair")),
                         problem == "publication");
-                    if problem == "none" {
+                    if matches!(problem, "none" | "covering raw" | "partial covering raw"
+                        | "union raw" | "expanded raw")
+                    {
                         assert_same_legs(&got.legs, &expected.legs);
                         let published = TrackStore::load(&path).unwrap();
                         assert_eq!(published.meta.stats["parse_errors"], 0);
@@ -2480,6 +2538,9 @@ mod tests {
                         assert_eq!(notes.iter().any(|note| note.as_str().unwrap()
                             .contains("trace members could not be parsed")),
                             problem != "complete processed");
+                    }
+                    for (raw_path, before) in raw_before {
+                        assert_eq!(std::fs::read(raw_path).unwrap(), before);
                     }
                 }
             }
