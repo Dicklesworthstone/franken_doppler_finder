@@ -568,8 +568,7 @@ impl Atmosphere for TimeSliceAtmosphere {
             .is_some_and(|step| !step.is_finite() || step <= 0.0)
             || self.slices.iter().any(|(t, _)| !t.is_finite())
             || self.slices.windows(2).any(|w| {
-                w[0].0 >= w[1].0
-                    || self.interval_s.is_some_and(|step| w[1].0 - w[0].0 != step)
+                w[0].0 >= w[1].0 || self.interval_s.is_some_and(|step| w[1].0 - w[0].0 != step)
             })
         {
             return None;
@@ -1560,11 +1559,13 @@ mod tests {
 
     #[test]
     fn hourly_bounds_require_supported_times_and_every_slice_certificate() {
-        let grid = |times: &[f64]| TimeSliceAtmosphere {
-            slices: times.iter().map(|&t| (t, test_soundings())).collect(),
-            source: "test hourly grid".into(),
-            interval_s: Some(3600.0),
-            extend_endpoints: false,
+        let grid = |times: &[f64]| {
+            TimeSliceAtmosphere {
+                slices: times.iter().map(|&t| (t, test_soundings())).collect(),
+                source: "test hourly grid".into(),
+                interval_s: Some(3600.0),
+                extend_endpoints: false,
+            }
         };
         for times in [
             vec![],
@@ -5126,24 +5127,48 @@ mod tests {
         // Bits select the three nominal launches at each synthetic station.
         // All five stations have fixtures; the fifth must remain outside the budget.
         for (label, masks, second_offset, owners, tried, usable, recovered, missing) in [
+            ("middle", [5, 7, 7, 7, 7], 0.3, Some([0, 1, 0]), 4, 3, 1, 0),
             (
-                "middle", [5, 7, 7, 7, 7], 0.3, Some([0, 1, 0]), 4, 3, 1, 0,
+                "successive",
+                [1, 2, 4, 7, 7],
+                0.3,
+                Some([0, 1, 2]),
+                6,
+                3,
+                2,
+                0,
             ),
             (
-                "successive", [1, 2, 4, 7, 7], 0.3, Some([0, 1, 2]), 6, 3, 2, 0,
+                "incomplete",
+                [1, 2, 0, 0, 4],
+                0.3,
+                Some([0, 1, 1]),
+                7,
+                2,
+                1,
+                1,
             ),
             (
-                "incomplete", [1, 2, 0, 0, 4], 0.3, Some([0, 1, 1]), 7, 2, 1, 1,
+                "no-recovery",
+                [1, 0, 0, 0, 6],
+                0.3,
+                Some([0, 0, 0]),
+                9,
+                1,
+                0,
+                2,
             ),
             (
-                "no-recovery", [1, 0, 0, 0, 6], 0.3, Some([0, 0, 0]), 9, 1, 0, 2,
+                "complete",
+                [7, 7, 7, 7, 7],
+                0.3,
+                Some([0, 0, 0]),
+                3,
+                3,
+                0,
+                0,
             ),
-            (
-                "complete", [7, 7, 7, 7, 7], 0.3, Some([0, 0, 0]), 3, 3, 0, 0,
-            ),
-            (
-                "complete-blend", [7, 7, 7, 7, 7], 0.15, None, 6, 6, 0, 0,
-            ),
+            ("complete-blend", [7, 7, 7, 7, 7], 0.15, None, 6, 6, 0, 0),
         ] {
             let offsets = [0.1, second_offset, 0.5, 0.6, 0.7];
             let (dir, _) = weather_test_cache(IEM_RAOB_NETWORK, label);
@@ -5189,20 +5214,32 @@ mod tests {
                 source.contains(&format!("{usable} of {tried} soundings usable")),
                 "{label}: {source}"
             );
-            assert!(!source.contains("KEEE"), "{label}: exceeded the station budget");
+            assert!(
+                !source.contains("KEEE"),
+                "{label}: exceeded the station budget"
+            );
             assert_eq!(
-                atmosphere.warnings.iter().any(|w| w.contains("launch time(s) unavailable")),
+                atmosphere
+                    .warnings
+                    .iter()
+                    .any(|w| w.contains("launch time(s) unavailable")),
                 recovered > 0,
                 "{label}: {:?}",
                 atmosphere.warnings
             );
             if recovered > 0 {
-                assert!(atmosphere.warnings.iter().any(|w| w.contains(&format!(
-                    "recovered {recovered} launch time(s)"
-                ))));
+                assert!(
+                    atmosphere
+                        .warnings
+                        .iter()
+                        .any(|w| w.contains(&format!("recovered {recovered} launch time(s)")))
+                );
             }
             assert_eq!(
-                atmosphere.warnings.iter().any(|w| w.contains("requested launch times remain")),
+                atmosphere
+                    .warnings
+                    .iter()
+                    .any(|w| w.contains("requested launch times remain")),
                 missing > 0,
                 "{label}: {:?}",
                 atmosphere.warnings
@@ -5246,12 +5283,15 @@ mod tests {
             for phase in [-0.25, 0.0, 0.25, 0.5, 1.0, 1.5, 1.75, 2.0, 2.25] {
                 let time = day + phase * 43_200.0;
                 for heights in [(30.0, 1000.0), (2500.0, 6000.0)] {
-                    let sample = |a: &dyn Atmosphere| {
-                        a.medium(lat, lon, time, heights.0, heights.1)
-                    };
+                    let sample =
+                        |a: &dyn Atmosphere| a.medium(lat, lon, time, heights.0, heights.1);
                     let actual = sample(&atmosphere);
                     assert_enclosed(bounds, actual);
-                    assert_eq!(sample(&last_update), actual, "{label}: progress lost recovery");
+                    assert_eq!(
+                        sample(&last_update),
+                        actual,
+                        "{label}: progress lost recovery"
+                    );
                     if let Some(previous) = &previous {
                         assert_eq!(actual, sample(previous), "{label}: changed complete blend");
                     }
@@ -5264,8 +5304,7 @@ mod tests {
                         let c = 1.0
                             / ((1.0 - w) / sound_speed(10.0 + 10.0 * a, 1.0)
                                 + w / sound_speed(10.0 + 10.0 * b, 1.0));
-                        let wind = ((1.0 - w) * (20.0 + 30.0 * a)
-                            + w * (20.0 + 30.0 * b)) * KT;
+                        let wind = ((1.0 - w) * (20.0 + 30.0 * a) + w * (20.0 + 30.0 * b)) * KT;
                         assert!((actual.c - c).abs() < 1e-8, "{label}: {actual:?} vs {c}");
                         assert!(
                             (actual.wind_e - wind).abs() < 1e-8,

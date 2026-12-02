@@ -1375,6 +1375,8 @@ fn join_batches(
 /// Keep every successful first representative, then try alternatives in the same raw order.
 /// Each pending cell owns at most one seed: resolve it before accepting another, without
 /// storing raw pairs. Only this added work is limited by the remaining quick-check budget.
+/// The consumer returns per-seed success and may stop after finding an unchecked fine
+/// proposal beyond its remaining budget; that stop is also an incomplete comparison.
 #[allow(clippy::too_many_arguments)]
 fn recover_joined(
     hi: &[Hyp],
@@ -1387,7 +1389,7 @@ fn recover_joined(
     t_base: f64,
     accepted: &mut std::collections::HashSet<JoinCell>,
     budget: usize,
-    mut consume: impl FnMut(&[Joined]) -> Vec<bool>,
+    mut consume: impl FnMut(&[Joined]) -> (Vec<bool>, bool),
 ) -> (usize, bool) {
     if hi.is_empty() || hj.is_empty() {
         return (0, false);
@@ -1414,9 +1416,9 @@ fn recover_joined(
                      accepted: &mut std::collections::HashSet<JoinCell>,
                      attempted: &mut usize| {
         if ready.is_empty() {
-            return;
+            return false;
         }
-        let passed = consume(ready);
+        let (passed, stop) = consume(ready);
         assert_eq!(passed.len(), ready.len());
         *attempted += ready.len();
         for (j, passed) in ready.iter().zip(passed) {
@@ -1426,6 +1428,7 @@ fn recover_joined(
         }
         ready.clear();
         pending.clear();
+        stop
     };
     let mut previous_b = None;
     let mut previous_pair = None;
@@ -1468,8 +1471,11 @@ fn recover_joined(
                             // checked that representative in the original pass.
                             continue;
                         }
-                        if pending.contains(&k) {
-                            flush(&mut ready, &mut pending, accepted, &mut attempted);
+                        if pending.contains(&k)
+                            && flush(&mut ready, &mut pending, accepted, &mut attempted)
+                        {
+                            truncated = true;
+                            break 'scan;
                         }
                         if accepted.contains(&k) {
                             continue;
@@ -1482,15 +1488,18 @@ fn recover_joined(
                         }
                         pending.insert(k);
                         ready.push(j);
-                        if ready.len() == JOIN_OUTPUT_SEEDS {
-                            flush(&mut ready, &mut pending, accepted, &mut attempted);
+                        if ready.len() == JOIN_OUTPUT_SEEDS
+                            && flush(&mut ready, &mut pending, accepted, &mut attempted)
+                        {
+                            truncated = true;
+                            break 'scan;
                         }
                     }
                 }
             }
         }
     }
-    flush(&mut ready, &mut pending, accepted, &mut attempted);
+    truncated |= flush(&mut ready, &mut pending, accepted, &mut attempted);
     (attempted, truncated)
 }
 
@@ -4220,6 +4229,108 @@ fn fine_periphery_candidate(
     ))
 }
 
+/// The unchanged quick scorer, shared by the original join and deferred fine recovery.
+fn quick_candidate(
+    j: &Joined,
+    frame: &Frame,
+    evs: &[SearchEvent],
+    inp: &SearchInputs,
+    p: &SearchParams,
+) -> Option<(Joined, f64)> {
+    let (lat, lon) = frame.latlon(j.e, j.n);
+    if !p.region.contains(lat, lon) {
+        return None;
+    }
+    let o = observer(lat, lon, inp.coarse_dem);
+    let assign = [(j.ei, j.ti, j.te_i), (j.ej, j.tj, j.te_j)];
+    let pe = eval_point(&o, &assign, evs, inp.tracks, p, inp.atmo, true, true, true)?;
+    let worst = pe.chis.iter().map(|c| c.chi).fold(0.0, f64::max);
+    let score = pe
+        .chis
+        .iter()
+        .zip(&assign)
+        .map(|(c, a)| ev_weight(&evs[a.0]) * (1.0 - c.chi / p.quick_chi).max(0.0))
+        .sum();
+    (worst <= p.quick_chi).then_some((*j, score))
+}
+
+#[derive(Default)]
+struct FineJoinRecovery {
+    candidates: Vec<Candidate>,
+    joined: usize,
+    quick_passed: usize,
+    fine_scored: usize,
+    quick_cut: bool,
+    fine_cut: bool,
+}
+
+/// Only an exact fine-grid success closes a retried join cell. A loose quick fit
+/// cannot certify its other raw seeds, whose grids or CPA visits may differ.
+#[allow(clippy::too_many_arguments)]
+fn recover_failed_fine_pair(
+    hi: &[Hyp],
+    hj: &[Hyp],
+    ei: usize,
+    ej: usize,
+    frame: &Frame,
+    evs: &[SearchEvent],
+    inp: &SearchInputs,
+    p: &SearchParams,
+    nulls: &[EventNull],
+    quick_budget: usize,
+    fine_budget: usize,
+) -> FineJoinRecovery {
+    let mut out = FineJoinRecovery::default();
+    let r_join = p.along_step_m.hypot(p.cross_step_m) + 120.0;
+    let tt = evs[ei].t_tol + evs[ej].t_tol + p.along_dt_max + p.cross_step_m / p.c + 2.0;
+    let (joined, cut) = recover_joined(
+        hi,
+        hj,
+        ei,
+        ej,
+        r_join,
+        tt,
+        SAME_FLIGHT_MIN_DT_S,
+        p.start_lo - 86_400.0,
+        &mut std::collections::HashSet::new(),
+        quick_budget,
+        |batch| {
+            let checked: Vec<_> = batch
+                .par_iter()
+                .map(|j| quick_candidate(j, frame, evs, inp, p))
+                .collect();
+            let survivors: Vec<_> = checked
+                .into_iter()
+                .enumerate()
+                .filter_map(|(k, result)| result.map(|(j, _)| (k, j)))
+                .collect();
+            out.quick_passed += survivors.len();
+            let n = survivors
+                .len()
+                .min(fine_budget.saturating_sub(out.fine_scored));
+            // Reaching the limit alone is complete. A further quick-passing seed
+            // establishes that a real fine proposal remains unchecked.
+            out.fine_cut = n < survivors.len();
+            let scored: Vec<_> = survivors[..n]
+                .par_iter()
+                .map(|(_, j)| fine_candidate(j, frame, evs, inp, p, nulls))
+                .collect();
+            out.fine_scored += n;
+            let mut passed = vec![false; batch.len()];
+            for ((k, _), candidate) in survivors[..n].iter().zip(scored) {
+                if let Some(candidate) = candidate {
+                    passed[*k] = true;
+                    out.candidates.push(candidate);
+                }
+            }
+            (passed, out.fine_cut)
+        },
+    );
+    out.joined = joined;
+    out.quick_cut = cut && !out.fine_cut;
+    out
+}
+
 pub fn run(inp: &SearchInputs, p: &SearchParams, progress: &(dyn Fn(&str) + Sync)) -> SearchResult {
     let c = p.c;
     let frame = Frame::new(&p.region);
@@ -4330,21 +4441,7 @@ pub fn run(inp: &SearchInputs, p: &SearchParams, progress: &(dyn Fn(&str) + Sync
                 if k.is_multiple_of(500_000) && k > 0 {
                     progress(&format!("quick check {k}/{joined_so_far} joined so far"));
                 }
-                let (la, lo) = frame.latlon(j.e, j.n);
-                if !p.region.contains(la, lo) {
-                    return None;
-                }
-                let o = observer(la, lo, inp.coarse_dem);
-                let assign = [(j.ei, j.ti, j.te_i), (j.ej, j.tj, j.te_j)];
-                let pe = eval_point(&o, &assign, &evs, tracks, p, atmo, true, true, true)?;
-                let worst = pe.chis.iter().map(|c| c.chi).fold(0.0, f64::max);
-                let qs: f64 = pe
-                    .chis
-                    .iter()
-                    .zip(&assign)
-                    .map(|(c, a)| ev_weight(&evs[a.0]) * (1.0 - c.chi / p.quick_chi).max(0.0))
-                    .sum();
-                (worst <= p.quick_chi).then_some((*j, qs))
+                quick_candidate(j, &frame, &evs, inp, p)
             })
             .collect::<Vec<_>>()
     };
@@ -4416,7 +4513,7 @@ pub fn run(inp: &SearchInputs, p: &SearchParams, progress: &(dyn Fn(&str) + Sync
                 let checked = check_batch(batch, funnel.joined);
                 let passed = checked.iter().map(Option::is_some).collect();
                 quick.extend(checked.into_iter().flatten());
-                passed
+                (passed, false)
             },
         );
         if recovered > 0 {
@@ -4448,6 +4545,22 @@ pub fn run(inp: &SearchInputs, p: &SearchParams, progress: &(dyn Fn(&str) + Sync
     }
     funnel.quick_passed = quick.len();
     progress(&format!("quick check passed: {}", quick.len()));
+    // Remember only the event pairs, not their potentially multi-gigabyte clouds.
+    // Regeneration is deferred until every established fine attempt has failed.
+    let quick_pairs: std::collections::HashSet<_> =
+        quick.iter().map(|(j, _)| (j.ei, j.ej)).collect();
+    let retry_pairs: Vec<_> = pairs
+        .iter()
+        .filter_map(|&(_, _, i, j)| {
+            if quick_pairs.contains(&(i, j)) {
+                Some((i, j))
+            } else if quick_pairs.contains(&(j, i)) {
+                Some((j, i))
+            } else {
+                None
+            }
+        })
+        .collect();
     let mut fine_in = ranked_fine_seeds(quick);
     if fine_in.len() > p.max_fine {
         funnel
@@ -4508,9 +4621,72 @@ pub fn run(inp: &SearchInputs, p: &SearchParams, progress: &(dyn Fn(&str) + Sync
             p.max_fine
         ));
     }
+    let mut fine = fine;
+    if fine.is_empty() && !retry_pairs.is_empty() && funnel.truncated.is_empty() {
+        for (a, b) in retry_pairs {
+            progress(&format!(
+                "retrying raw join alternatives {}x{} after empty fine search",
+                evs[a].id, evs[b].id
+            ));
+            // At most these two old clouds are live, and each retains its original
+            // allowance. Neither calibration nor the hypothesis funnel is repeated.
+            let rebuild = |ei: usize| {
+                hypotheses(
+                    &evs[ei],
+                    tracks,
+                    p,
+                    &frame,
+                    inp.coarse_dem,
+                    atmo,
+                    t_base,
+                    funnel.hypotheses[ei].1.unwrap_or(0),
+                )
+                .stored
+            };
+            let (Some(hi), Some(hj)) = (rebuild(a), rebuild(b)) else {
+                let note = format!(
+                    "fine join recovery {}x{}: regenerated hypotheses exceeded their original allowance",
+                    evs[a].id, evs[b].id
+                );
+                warnings.push(note.clone());
+                funnel.truncated.push(note);
+                break;
+            };
+            let recovered = recover_failed_fine_pair(
+                &hi,
+                &hj,
+                a,
+                b,
+                &frame,
+                &evs,
+                inp,
+                p,
+                &nulls,
+                p.max_quick.saturating_sub(funnel.joined),
+                p.max_fine.saturating_sub(funnel.fine_scored),
+            );
+            funnel.joined += recovered.joined;
+            funnel.quick_passed += recovered.quick_passed;
+            funnel.fine_scored += recovered.fine_scored;
+            fine.extend(recovered.candidates);
+            progress(&format!(
+                "fine join alternatives {}x{}: {} quick checks, {} grids",
+                evs[a].id, evs[b].id, recovered.joined, recovered.fine_scored
+            ));
+            if recovered.quick_cut || recovered.fine_cut {
+                let stage = if recovered.fine_cut { "fine" } else { "quick" };
+                let note = format!(
+                    "fine join recovery {}x{}: {stage} budget exhausted; raw join alternatives remain unchecked",
+                    evs[a].id, evs[b].id
+                );
+                warnings.push(note.clone());
+                funnel.truncated.push(note);
+                break;
+            }
+        }
+    }
     funnel.fine_passed = fine.len();
     progress(&format!("fine survivors: {}", fine.len()));
-    let mut fine = fine;
     fine.sort_by(|a, b| {
         b.score
             .total_cmp(&a.score)
@@ -6136,7 +6312,7 @@ mod tests {
                 budget,
                 |batch| {
                     checked.extend_from_slice(batch);
-                    batch.iter().map(|j| j.e >= 175.0).collect()
+                    (batch.iter().map(|j| j.e >= 175.0).collect(), false)
                 },
             );
             assert_eq!(count, budget.min(2));
@@ -6165,6 +6341,45 @@ mod tests {
             );
             assert_eq!(actual, (0, false));
             assert_eq!(accepted, std::collections::HashSet::from([cell]));
+        }
+    }
+
+    #[test]
+    fn join_recovery_stops_when_the_consumer_has_unchecked_fine_work() {
+        let h = Hyp {
+            trk: 0,
+            t_e: 100.0,
+            e: 100.0,
+            n: 100.0,
+            t_s: 200.0,
+        };
+        let hi: Vec<_> = [100.0, 200.0, 300.0]
+            .into_iter()
+            .map(|e| Hyp { e, ..h })
+            .collect();
+        let hj = [Hyp { trk: 1, ..h }];
+        // Exercise both the final flush and a flush before another seed in the same cell.
+        for n in [2, 3] {
+            let mut seen = Vec::new();
+            let result = recover_joined(
+                &hi[..n],
+                &hj,
+                0,
+                1,
+                600.0,
+                20.0,
+                30.0,
+                0.0,
+                &mut std::collections::HashSet::new(),
+                10,
+                |batch| {
+                    seen.extend_from_slice(batch);
+                    (vec![false; batch.len()], true)
+                },
+            );
+            assert_eq!(result, (1, true));
+            assert_eq!(seen.len(), 1);
+            assert_eq!(seen[0].e, 150.0);
         }
     }
 
@@ -6214,7 +6429,7 @@ mod tests {
                 1,
                 |batch| {
                     checked.extend_from_slice(batch);
-                    vec![false; batch.len()]
+                    (vec![false; batch.len()], false)
                 },
             ),
             (1, false),
@@ -6241,7 +6456,7 @@ mod tests {
                 2,
                 |batch| {
                     checked.extend(batch.iter().map(|j| j.e));
-                    batch.iter().map(|j| j.e > 100.5).collect()
+                    (batch.iter().map(|j| j.e > 100.5).collect(), false)
                 },
             ),
             (2, false)
@@ -6273,7 +6488,7 @@ mod tests {
                     assert_eq!(j.e, 150.0);
                     checked += 1;
                 }
-                vec![false; batch.len()]
+                (vec![false; batch.len()], false)
             },
         );
         assert_eq!(actual, (5000, true));
@@ -11983,6 +12198,180 @@ mod tests {
                 ["join alternatives AxB: budget 1 exhausted"]
             );
             assert!(!cut.margin_passes(3.0));
+        }
+    }
+
+    #[test]
+    fn fine_search_recovers_a_raw_join_hidden_by_a_quick_success() {
+        let (lat, lon) = (40.876466, -73.524951);
+        let enu = Enu::new(lat, lon, 0.0);
+        let dem = FlatElevation(0.0);
+        let atmo = fdop_types::atmo::UniformAtmosphere(fdop_types::atmo::Medium::still(343.0));
+        let prop = Prop::still(343.0);
+        let x = observer(lat, lon, &dem).x;
+        let (mlat, mlon) = fdop_types::geo::m_per_deg(lat);
+        for (base, sign) in [(0.0, 1.0), (1_788_895_000.0, -1.0)] {
+            let start = base + 10.0;
+            let (clat, clon, _) = enu.to_geodetic([-sign * 595.0, -sign * 595.0, 0.0]);
+            let region = BBox::new(
+                clat - 2500.0 / mlat,
+                clon - 2500.0 / mlon,
+                clat + 2500.0 / mlat,
+                clon + 2500.0 / mlon,
+            );
+            let p = SearchParams::new(start - 10.0, start + 10.0, 600.0, region);
+            let frame = Frame::new(&region);
+            let t_base = p.start_lo - 86_400.0;
+            let mut tracks = Vec::new();
+            let mut events = Vec::new();
+            for (key, position, velocity, when, tone) in [
+                (
+                    "A",
+                    [0.0, sign * 1000.0, 800.0 + MIC_HEIGHT_M],
+                    [sign * 200.0, 0.0, 0.0],
+                    120.0,
+                    300.0,
+                ),
+                (
+                    "B",
+                    [sign * 1000.0, 0.0, 800.0 + MIC_HEIGHT_M],
+                    [0.0, sign * 200.0, 0.0],
+                    360.0,
+                    420.0,
+                ),
+            ] {
+                let mut tr = straight_track(
+                    &enu,
+                    position,
+                    velocity,
+                    start + when,
+                    start - 200.0,
+                    start + 800.0,
+                    5.0,
+                );
+                tr.key = key.into();
+                let mut ev = synth_event(key, &tr, x, start, tone, 343.0, start + when, &prop);
+                ev.sigma_hz = 0.002 * tone;
+                ev.f0_tol = 0.04 * tone;
+                ev.tr_t = (0..360)
+                    .map(|k| ev.t_rec - 20.0 + 40.0 * k as f64 / 359.0)
+                    .collect();
+                ev.tr_f = ev
+                    .tr_t
+                    .iter()
+                    .map(|&t| tone * tr.solve_emission_p(start + t, x, &prop, None).unwrap().2)
+                    .collect();
+                (ev.q_t, ev.q_f) = subsample(&ev.tr_t, &ev.tr_f, 40);
+                tracks.push(tr);
+                events.push(ev);
+            }
+            // These are physically eligible hypotheses, not supplied scoring outcomes.
+            // Both original offsets are within the unchanged 25% distance allowance.
+            // Their midpoint lies 590 m from truth on each axis; its ±500 m fine grid
+            // misses the real observer even though the looser quick check accepts it.
+            let hyp = |i: usize, east: f64, north: f64| {
+                let (la, lo, _) = enu.to_geodetic([sign * east, sign * north, 0.0]);
+                let o = observer(la, lo, &dem);
+                let cpa = tracks[i]
+                    .cpa_nearest_time(o.x, start + [120.0, 360.0][i], 150.0)
+                    .unwrap();
+                assert!(gates_ok(&events[i], &cpa, &prop, 0.0));
+                let (e, n) = frame.en(la, lo);
+                Hyp {
+                    trk: i as u32,
+                    t_e: (cpa.t_e - t_base) as f32,
+                    e: e as f32,
+                    n: n as f32,
+                    t_s: (cpa.t_r_fit_p(&prop) - events[i].t_rec - t_base) as f32,
+                }
+            };
+            let hi = [hyp(0, -795.0, -385.0), hyp(0, 0.0, 0.0)];
+            let hj = [hyp(1, -385.0, -795.0), hyp(1, 0.0, 0.0)];
+            let r = p.along_step_m.hypot(p.cross_step_m) + 120.0;
+            let tt =
+                events[0].t_tol + events[1].t_tol + p.along_dt_max + p.cross_step_m / p.c + 2.0;
+            let original = join(&hi, &hj, 0, 1, r, tt, SAME_FLIGHT_MIN_DT_S, t_base);
+            assert_eq!(original.len(), 1);
+            let inp = SearchInputs {
+                events: events.clone(),
+                tracks: &tracks,
+                heard_times: events.iter().map(|ev| ev.t_rec).collect(),
+                coarse_dem: &dem,
+                fine_dem: &dem,
+                atmo: &atmo,
+            };
+            assert!(quick_candidate(&original[0], &frame, &events, &inp, &p).is_some());
+            assert!(
+                fine_candidate(&original[0], &frame, &events, &inp, &p, &[]).is_none(),
+                "the initial exact grid must reproduce the loss at epoch {base}"
+            );
+            let mut accepted =
+                std::collections::HashSet::from([joined_cell(&original[0]).unwrap()]);
+            assert_eq!(
+                recover_joined(
+                    &hi,
+                    &hj,
+                    0,
+                    1,
+                    r,
+                    tt,
+                    SAME_FLIGHT_MIN_DT_S,
+                    t_base,
+                    &mut accepted,
+                    10,
+                    |_| { panic!("the preceding quick-only recovery suppresses this entire cell") }
+                ),
+                (0, false)
+            );
+            let recovered =
+                recover_failed_fine_pair(&hi, &hj, 0, 1, &frame, &events, &inp, &p, &[], 1, 1);
+            assert_eq!(
+                (
+                    recovered.joined,
+                    recovered.quick_passed,
+                    recovered.fine_scored
+                ),
+                (1, 1, 1)
+            );
+            assert!(!recovered.quick_cut && !recovered.fine_cut);
+            assert_eq!(recovered.candidates.len(), 1);
+            let answer = &recovered.candidates[0];
+            assert!(haversine_m(answer.lat, answer.lon, lat, lon) < 1.0);
+            assert!((answer.t_start_utc - start).abs() < 0.05);
+            for key in ["A", "B"] {
+                assert!(answer.events.iter().any(|m| m.event == key
+                    && m.flight == key
+                    && m.chi < 0.01
+                    && m.coverage >= 0.99));
+            }
+            for (quick, fine) in [(0, 1), (1, 0)] {
+                let limited = recover_failed_fine_pair(
+                    &hi,
+                    &hj,
+                    0,
+                    1,
+                    &frame,
+                    &events,
+                    &inp,
+                    &p,
+                    &[],
+                    quick,
+                    fine,
+                );
+                assert!(limited.candidates.is_empty());
+                assert!(limited.joined <= quick && limited.fine_scored <= fine);
+                assert_eq!(limited.quick_cut, quick == 0);
+                assert_eq!(limited.fine_cut, fine == 0);
+            }
+            let mut wrong = events.clone();
+            wrong[1].tr_f.reverse();
+            (wrong[1].q_t, wrong[1].q_f) = subsample(&wrong[1].tr_t, &wrong[1].tr_f, 40);
+            let rejected =
+                recover_failed_fine_pair(&hi, &hj, 0, 1, &frame, &wrong, &inp, &p, &[], 10, 10);
+            assert!(
+                rejected.candidates.is_empty(),
+                "a rising second curve cannot locate this pair"
+            );
         }
     }
 

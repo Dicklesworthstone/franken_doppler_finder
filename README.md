@@ -2737,6 +2737,15 @@ allowance runs out, the funnel records the cut and the margin gate fails. Recove
 at most 4,096 pending seeds, without collecting raw pairs; its hash keys and accepted cells
 still grow with the input. Hypothesis clouds are released after both passes.
 
+If every established fine-stage attempt fails and the preceding comparisons were complete,
+the search also revisits raw joins hidden behind quick-passing representatives. It regenerates
+only event pairs that had quick survivors, holding at most two hypothesis clouds at a time.
+A retried cell closes only after the unchanged exact fine scorer accepts a location. Recovery
+uses the remaining quick and fine budgets, records any unchecked work as truncation, and
+continues comparing the other eligible pairs after a success. Existing positive fine results
+do not need this fallback. Its extra hypothesis-generation and scoring cost has not been
+benchmarked on real recordings.
+
 A fine-stage cell (1 km in position and 20 s in clock) retains its other quick-passing
 seeds. Every original representative runs first, followed by the established failed-cell
 recovery: failed cells take turns until each finds its first successful grid. Then any
@@ -2922,6 +2931,20 @@ second weather wait; a larger footprint can require another archive download.
 ---
 
 ## Testing
+
+### Recover a two-flight location hidden by the first coarse join
+
+`fine_search_recovers_a_raw_join_hidden_by_a_quick_success` reproduces a coarse seed
+that passes the quick check but whose fine grid misses the observer. The real emission model
+and exact scorers recover the two aircraft through another raw join in the same cell, with
+relative and Unix clocks, reflected geometry, both budget limits and an incompatible-curve
+control. This is a physical search regression with constructed eligible hypotheses.
+
+The pinned-toolchain core test binary compiled, and this regression, both join-recovery
+controls, the exhausted-pair-budget control and `two_synthetic_flyovers_locate_the_observer`
+passed natively with an unoptimized test profile. The existing full-search control reported
+about 0.2 m of synthetic position error, a 75 m radius and no truncation. These five focused
+tests do not replace the full workspace suite, `fdop selftest`, or real-recording replays.
 
 ### Recover acceleration and turns at the edges of a flight track
 

@@ -19,6 +19,25 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+### Recover two-flight solutions suppressed by a coarse join
+
+A quick-passing representative could suppress every other raw join in its 600 m / 20 s cell,
+even when its exact fine grid missed the supported location. After an otherwise complete
+fine search yields no candidate, the search now regenerates only event pairs with prior quick
+survivors and tests their later raw joins through the existing quick and exact fine scorers.
+Only exact success closes a retried cell. Two regenerated hypothesis clouds are live at most;
+the remaining quick/fine budgets, cut warnings and rival comparisons still apply. Existing
+positive fine results retain their prior path.
+
+The pinned nightly built the complete fdop-core library test binary. Five focused native tests
+passed: the new physical raw-join recovery, the two join-recovery controls, the exhausted-pair
+budget control and the existing full two-synthetic-flyover location test. The last reported
+about 0.2 m of synthetic position error, radius 75 m, with no truncation. Validation used one Cargo
+job, disabled debug/incremental output and opt-level 0 for the test profile and dependencies.
+The changed Rust ranges were formatted with the pinned rustfmt, and git diff --check passed.
+Workspace-wide tests/Clippy, fdop selftest and reference/wrong-date field replays have not run;
+there is no new real-recording accuracy or performance claim.
+
 ### Recover missing radiosonde launches from additional stations
 
 A partially usable nearby station no longer prevents recovery of missing 00Z/12Z launches.
@@ -31,10 +50,11 @@ Progressive results use the same recovered atmosphere, and warnings expose remai
 The offline regression `radiosondes_recover_missing_launches_without_stale_spatial_dilution`
 covers six coverage patterns, sequential station recovery, the station budget, physical sound
 speed and wind, certified bounds, progressive results and the public weather fallback path.
-Independent numerical checks verify request counts and the stale-profile counterexample.
-Native Rust tests remain unrun: pinned dependency compilation was killed with SIGKILL under
-shared memory pressure, followed by loss of the execution environment. This is not a new
-real-recording accuracy result.
+Independent source review and numerical checks verify request counts and the stale-profile
+counterexample. The native weather regression remains unrun: both the fdop-data test build
+and its lighter tests-only compile check were killed with SIGKILL while compiling the pinned
+asupersync 0.6.2 dependency, even with one build job and opt-level 0. The changed source parsed
+with pinned rustfmt. This is not a new real-recording accuracy result.
 
 - `fdop mute` now checks the FFmpeg process that reads the source and produces the staged export for explicitly skipped HLS segments as well as decoder errors. A structurally valid MP4 or M4A produced from a damaged input is withheld when FFmpeg reports the loss.
 
