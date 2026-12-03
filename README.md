@@ -1744,7 +1744,12 @@ Cached day stores are scanned one leg at a time to summarize each aircraft acros
 then rewound on the same open files to retain every leg of aircraft that may intersect the requested
 region and time. Combining bounds before selection preserves a flight crossing the region between two
 UTC days; keeping the whole aircraft also preserves merge keys, feed preference and interpolation
-anchors. Original day metadata and altitude references remain available even when no aircraft from a
+anchors. Summaries also keep each original leg's first and last report. When separate cached legs
+can join across a gap shorter than 30 seconds, their reported-turn envelope remains eligible even
+if the turn leaves both separate day boxes. The normal merger decides continuity and recomputes
+boundary hints before the final crop; the selector changes no stored report or flight boundary.
+This adds two reports per original leg to the summaries, rather than retaining their full point
+arrays. Original day metadata and altitude references remain available even when no aircraft from a
 day is selected. This reduces retained track data for selective requests. A cached file containing
 selected aircraft is decompressed twice, so broad requests may save little memory and pay for the extra
 scan. When the merged catalogue is cropped to the requested window, complete flight legs keep their point buffers and discarded legs release theirs as the crop proceeds. The binary store format is unchanged.
@@ -2994,6 +2999,22 @@ second weather wait; a larger footprint can require another archive download.
 ---
 
 ## Testing
+
+### Keep turning aircraft when cached UTC days join
+
+`cached_midnight_turns_keep_the_cross_day_motion_envelope` compares selective cache loading
+with the existing full merge and crop for a physical turn split across midnight. It exercises
+published and scanned cache summaries, both day orders, virtual regional unions, other visits
+in archive padding, the public offline fetch path, and unchanged source-cache bytes. Short
+boundary hints follow the merger's existing policy; stale or incomplete motion, unsupported
+speeds and gaps of 30 seconds or more retain their existing refusal.
+
+The geometric reproduction ran in JavaScript: the 28-second central Hermite segment extends
+about 406 m beyond its endpoints, while each separate day's two-second envelope adds only
+60 m. A separate numerical translation of the boundary-pair selection agreed with exhaustive
+pairing in 2,000 deterministic cases. These are numerical checks, not native Rust results.
+The new Rust regression, workspace checks, release selftest and recording replays remain unrun
+because the execution environment went offline. No field-accuracy or runtime gain is claimed.
 
 ### Recover a complete aircraft lost during survey refinement
 

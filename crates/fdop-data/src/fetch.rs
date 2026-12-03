@@ -21,7 +21,7 @@ use crate::ingest::{
 };
 use fdop_types::BBox;
 use fdop_types::engine::EngineClass;
-use fdop_types::store::{FlightLeg, StoreMeta, TrackStore, alt_src};
+use fdop_types::store::{FlightLeg, StoreMeta, TrackPoint, TrackStore, alt_src};
 use fdop_types::time::{civil_from_days, days_from_civil};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::File;
@@ -285,12 +285,16 @@ pub fn import_archives(
 
 /// A conservative envelope of every report for one aircraft. Whole-aircraft selection
 /// preserves leg joins and key counters, including legs outside the final requested slice.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct AircraftBounds {
     t0: f64,
     t1: f64,
     bbox: BBox,
     uncertain: bool,
+    // Only original leg boundaries can form a new segment when stores merge.
+    // Retain two reports per leg, not its full point arrays.
+    starts: Vec<TrackPoint>,
+    ends: Vec<TrackPoint>,
 }
 
 impl Default for AircraftBounds {
@@ -305,6 +309,8 @@ impl Default for AircraftBounds {
                 f64::NEG_INFINITY,
             ),
             uncertain: false,
+            starts: Vec::new(),
+            ends: Vec::new(),
         }
     }
 }
@@ -315,6 +321,13 @@ impl AircraftBounds {
         self.t1 = self.t1.max(other.t1);
         self.bbox = self.bbox.union(&other.bbox);
         self.uncertain |= other.uncertain;
+        // A newly joined turn may leave both stores' existing coordinate boxes.
+        // Keep either chronological ordering; final merge/crop still decides
+        // whether these original legs actually share uninterrupted support.
+        extend_boundary_turns(&mut self.bbox, &self.ends, &other.starts);
+        extend_boundary_turns(&mut self.bbox, &other.ends, &self.starts);
+        self.starts.extend_from_slice(&other.starts);
+        self.ends.extend_from_slice(&other.ends);
     }
 
     fn overlaps(&self, spec: &IngestSpec) -> bool {
@@ -337,6 +350,48 @@ impl AircraftBounds {
                             spec.bbox.east + shift,
                         )
                     })))
+    }
+}
+
+fn reported_turn_bounds(a: &TrackPoint, b: &TrackPoint) -> Option<BBox> {
+    use fdop_types::store::pt_flags;
+    if (a.flags | b.flags) & pt_flags::STALE != 0
+        || a.flags & pt_flags::NEW_LEG_AFTER != 0
+        || b.flags & pt_flags::NEW_LEG != 0
+    {
+        return None;
+    }
+    BBox::reported_turn_bounds(
+        (a.t, a.lat, a.lon),
+        (b.t, b.lat, b.lon),
+        (a.gs_mps as f64, b.gs_mps as f64),
+        (a.track_deg as f64, b.track_deg as f64),
+    )
+}
+
+fn extend_boundary_turns(bbox: &mut BBox, ends: &[TrackPoint], starts: &[TrackPoint]) {
+    if ends.is_empty() || starts.is_empty() {
+        return;
+    }
+    // The shared reported-turn bound admits only intervals shorter than 30 s.
+    // Sorting references avoids comparing every visit against every other day.
+    let mut starts: Vec<_> = starts.iter().filter(|p| p.t.is_finite()).collect();
+    starts.sort_by(|a, b| a.t.total_cmp(&b.t));
+    for a in ends.iter().filter(|p| p.t.is_finite()) {
+        let lo = starts.partition_point(|b| b.t <= a.t);
+        let hi = starts.partition_point(|b| b.t - a.t < 30.0);
+        for b in &starts[lo..hi] {
+            // The merger recomputes leg hints and may join these sub-30 s
+            // boundaries. Preserve that candidate; its final merge and crop
+            // remain responsible for actual flight continuity.
+            let mut end = *a;
+            let mut start = **b;
+            end.flags &= !fdop_types::store::pt_flags::NEW_LEG_AFTER;
+            start.flags &= !fdop_types::store::pt_flags::NEW_LEG;
+            if let Some(turn) = reported_turn_bounds(&end, &start) {
+                *bbox = bbox.union(&turn);
+            }
+        }
     }
 }
 
@@ -375,20 +430,12 @@ fn include_leg_bounds(bounds: &mut HashMap<String, AircraftBounds>, leg: &Flight
     // The deferred read must retain the same reported turns as the final store
     // crop. Endpoint-only summaries would discard their aircraft before loading.
     for pair in leg.points.windows(2) {
-        let (a, c) = (pair[0], pair[1]);
-        if (a.flags | c.flags) & fdop_types::store::pt_flags::STALE == 0
-            && a.flags & fdop_types::store::pt_flags::NEW_LEG_AFTER == 0
-            && c.flags & fdop_types::store::pt_flags::NEW_LEG == 0
-            && let Some(turn) = BBox::reported_turn_bounds(
-                (a.t, a.lat, a.lon),
-                (c.t, c.lat, c.lon),
-                (a.gs_mps as f64, c.gs_mps as f64),
-                (a.track_deg as f64, c.track_deg as f64),
-            )
-        {
+        if let Some(turn) = reported_turn_bounds(&pair[0], &pair[1]) {
             b.bbox = b.bbox.union(&turn);
         }
     }
+    b.starts.extend(leg.points.first().copied());
+    b.ends.extend(leg.points.last().copied());
 }
 
 enum CachedDaySource {
@@ -8477,6 +8524,267 @@ mod tests {
     }
 
     #[test]
+    fn cached_midnight_turns_keep_the_cross_day_motion_envelope() {
+        use fdop_types::geo::{Enu, add, ecef_to_geodetic, scale, sub};
+        use fdop_types::store::pt_flags;
+
+        let (lat, lon) = (40.876466, -73.524951);
+        let midnight = fdop_types::time::unix_from_utc(2026, 9, 9, 0, 0, 0.0);
+        let frame = Enu::new(lat, lon, 0.0);
+        // Two nearby reports in each archive bracket a much longer turn across
+        // midnight. The 2 s day envelopes miss its 28 s Hermite midpoint by 346 m.
+        let states: Vec<_> = [-16.0_f64, -14.0, 14.0, 16.0]
+            .into_iter()
+            .map(|t| {
+                let angle = 0.05 * t;
+                let p = frame.to_ecef([1800.0 * angle.sin(), 1800.0 * angle.cos(), 1200.0]);
+                let v = frame.vec_to_ecef([90.0 * angle.cos(), -90.0 * angle.sin(), 0.0]);
+                let (la, lo, altitude) = ecef_to_geodetic(p);
+                let local = Enu::new(la, lo, 0.0).vec_from_ecef(v);
+                (
+                    TrackPoint {
+                        t: midnight + t,
+                        lat: la,
+                        lon: lo,
+                        alt_m: altitude as f32,
+                        gs_mps: local[0].hypot(local[1]) as f32,
+                        track_deg: local[0].atan2(local[1]).to_degrees() as f32,
+                        vrate_mps: local[2] as f32,
+                        alt_src: alt_src::GEOM,
+                        flags: 0,
+                    },
+                    p,
+                    v,
+                )
+            })
+            .collect();
+        let midpoint = add(
+            scale(add(states[1].1, states[2].1), 0.5),
+            scale(sub(states[1].2, states[2].2), 28.0 / 8.0),
+        );
+        let (query_lat, query_lon, _) = ecef_to_geodetic(midpoint);
+        let want = IngestSpec {
+            bbox: BBox::new(
+                query_lat - 0.000_01,
+                query_lon - 0.000_01,
+                query_lat + 0.000_01,
+                query_lon + 0.000_01,
+            ),
+            t_start: midnight - 1.0,
+            t_end: midnight + 1.0,
+            geoid_n_m: 0.0,
+            keep_unknown: true,
+            include_jets: false,
+        };
+        let mut stores: Vec<_> = (0..2)
+            .map(|i| {
+                let day = (2026, 9, 8 + i as u32);
+                let start = midnight + (i as f64 - 1.0) * 86_400.0;
+                let leg = FlightLeg {
+                    key: format!("000001_day{i}"),
+                    icao: "000001".into(),
+                    reg: String::new(),
+                    typ: "PC12".into(),
+                    engine: EngineClass::Turboprop,
+                    source: "prod".into(),
+                    points: states[i * 2..i * 2 + 2].iter().map(|s| s.0).collect(),
+                };
+                TrackStore {
+                    meta: StoreMeta {
+                        version: 1,
+                        bbox: BBox::new(lat - 0.1, lon - 0.1, lat + 0.1, lon + 0.1),
+                        t_start: start - DAY_CACHE_PAD_S,
+                        t_end: start + 86_400.0 + DAY_CACHE_PAD_S,
+                        geoid_n_m: 0.0,
+                        sources: vec![crate::adsblol::tag_for(day.0, day.1, day.2, Feed::Prod, 0)],
+                        stats: serde_json::json!({
+                            "midnight_context": day_context(day),
+                            "files": 1,
+                            "parse_errors": 0,
+                            "include_jets": false,
+                        }),
+                        created_unix: start,
+                    },
+                    legs: vec![leg],
+                }
+            })
+            .collect();
+        // Padded day stores can contain other visits on either side of midnight.
+        // Global first/last endpoints would miss the central connection; keeping
+        // every original leg also preserves the full merge's numbering and keys.
+        for (i, store) in stores.iter_mut().enumerate() {
+            let mut remote = store.legs[0].clone();
+            remote.key.push_str("_remote");
+            for (j, p) in remote.points.iter_mut().enumerate() {
+                p.t = midnight + if i == 0 { 600.0 } else { -610.0 } + j as f64 * 10.0;
+                p.lat = lat - 0.04;
+                p.lon = lon + j as f64 * 0.001;
+                p.track_deg = 90.0;
+            }
+            store.legs.push(remote);
+        }
+        let summarize = |store: &TrackStore| {
+            let mut bounds = HashMap::new();
+            for leg in &store.legs {
+                include_leg_bounds(&mut bounds, leg);
+            }
+            bounds.remove("000001").unwrap()
+        };
+        for store in &stores {
+            assert!(!summarize(store).overlaps(&want));
+        }
+        let expected = merge_stores(stores.clone(), DAY_JOIN_GAP_S)
+            .into_filtered(&want.bbox, want.t_start, want.t_end);
+        assert_eq!(expected.legs.len(), 1);
+        assert_eq!(expected.legs[0].points.len(), 4);
+
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let cache = std::env::temp_dir().join(format!(
+            "fdop-midnight-turn-{}-{nonce}",
+            std::process::id(),
+        ));
+        let paths: Vec<_> = stores
+            .iter()
+            .enumerate()
+            .map(|(i, store)| {
+                day_dir(&cache, (2026, 9, 8 + i as u32))
+                    .join(format!("prod_{}.fdtrk", bbox_key(&store.meta.bbox).1))
+            })
+            .collect();
+        let published: Vec<_> = stores
+            .iter()
+            .zip(&paths)
+            .map(|(store, path)| CachedDay::publish(store.clone(), path).unwrap())
+            .collect();
+        let before: Vec<_> = paths.iter().map(|p| std::fs::read(p).unwrap()).collect();
+        let check = |days| {
+            let selected = load_selected_stores(days, &want).unwrap();
+            assert!(selected.iter().all(|s| s.legs.len() == 2));
+            let got = merge_stores(selected, DAY_JOIN_GAP_S)
+                .into_filtered(&want.bbox, want.t_start, want.t_end);
+            assert_same_legs(&got.legs, &expected.legs);
+        };
+        check(published);
+        for regional in [false, true] {
+            for reverse in [false, true] {
+                let mut days = Vec::new();
+                for (i, store) in stores.iter().enumerate() {
+                    if regional {
+                        let parts = store
+                            .legs
+                            .iter()
+                            .enumerate()
+                            .map(|(j, leg)| {
+                                let mut part = store.clone();
+                                part.legs = vec![leg.clone()];
+                                let path = cache.join(format!("region-{i}-{j}.fdtrk"));
+                                CachedDay::publish(part, &path).unwrap()
+                            })
+                            .collect();
+                        days.push(CachedDay::regions(
+                            parts,
+                            &want,
+                            day_context((2026, 9, 8 + i as u32)),
+                        ));
+                    } else {
+                        days.push(CachedDay::scan(&paths[i]).unwrap());
+                    }
+                }
+                if reverse {
+                    days.reverse();
+                }
+                check(days);
+            }
+        }
+        let got = fetch_window(
+            &want,
+            &cache,
+            &FetchOptions {
+                offline: true,
+                include_mlat: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(got.meta.stats["cache_hits"], 2);
+        assert_same_legs(&got.legs, &expected.legs);
+        for (path, bytes) in paths.iter().zip(before) {
+            assert_eq!(std::fs::read(path).unwrap(), bytes);
+        }
+
+        // Short seam hints can disappear under the existing merge policy. The
+        // selector must retain whatever the full production merge would keep.
+        for end_hint in [false, true] {
+            let mut marked = stores.clone();
+            if end_hint {
+                marked[0].legs[0].points[1].flags |= pt_flags::NEW_LEG_AFTER;
+            } else {
+                marked[1].legs[0].points[0].flags |= pt_flags::NEW_LEG;
+            }
+            let full = merge_stores(marked.clone(), DAY_JOIN_GAP_S)
+                .into_filtered(&want.bbox, want.t_start, want.t_end);
+            assert_eq!(full.legs.len(), 1);
+            let days = marked
+                .into_iter()
+                .enumerate()
+                .map(|(i, store)| {
+                    let path = cache.join(format!("hint-{end_hint}-{i}.fdtrk"));
+                    CachedDay::publish(store, &path).unwrap()
+                })
+                .collect();
+            let got = merge_stores(
+                load_selected_stores(days, &want).unwrap(),
+                DAY_JOIN_GAP_S,
+            )
+            .into_filtered(&want.bbox, want.t_start, want.t_end);
+            assert_same_legs(&got.legs, &full.legs);
+        }
+
+        for reason in [
+            "stale", "speed", "heading", "supersonic", "straight", "gap", "restart_gap", "ground_gap",
+        ] {
+            let mut bad = stores.clone();
+            match reason {
+                "stale" => bad[0].legs[0].points[1].flags |= pt_flags::STALE,
+                "speed" => bad[0].legs[0].points[1].gs_mps = f32::NAN,
+                "heading" => bad[0].legs[0].points[1].track_deg = f32::NAN,
+                "supersonic" => {
+                    bad[0].legs[0].points[1].gs_mps = fdop_types::C_SOUND as f32 + 1.0;
+                }
+                "straight" => {
+                    bad[1].legs[0].points[0].track_deg = bad[0].legs[0].points[1].track_deg;
+                }
+                "gap" | "restart_gap" | "ground_gap" => {
+                    for p in &mut bad[1].legs[0].points {
+                        p.t += 2.0;
+                    }
+                    if reason == "restart_gap" {
+                        bad[1].legs[0].points[0].flags |= pt_flags::NEW_LEG;
+                    } else if reason == "ground_gap" {
+                        bad[0].legs[0].points[1].flags |= pt_flags::NEW_LEG_AFTER;
+                    }
+                }
+                _ => unreachable!(),
+            }
+            let mut combined = summarize(&bad[0]);
+            combined.extend(&summarize(&bad[1]));
+            assert!(!combined.overlaps(&want), "{reason}");
+            let full = merge_stores(bad, DAY_JOIN_GAP_S)
+                .into_filtered(&want.bbox, want.t_start, want.t_end);
+            assert!(full.legs.is_empty(), "{reason}");
+        }
+        let mut one_source = stores[0].clone();
+        one_source.legs.extend(stores[1].legs.clone());
+        assert!(
+            !summarize(&one_source).overlaps(&want),
+            "separate original legs in one store must not acquire a new turn"
+        );
+    }
+
+    #[test]
     fn cached_subset_matches_the_full_cross_day_merge_and_metadata() {
         let (mut spec, original) = cached_subset_fixture();
         let nonce = std::time::SystemTime::now()
@@ -8750,6 +9058,7 @@ mod tests {
             t1: spec.t_end,
             bbox: BBox::new(-1.0, -179.0, 1.0, 179.0),
             uncertain: false,
+            ..Default::default()
         };
         let dateline = IngestSpec {
             bbox: BBox::new(-0.5, 179.5, 0.5, 180.0),

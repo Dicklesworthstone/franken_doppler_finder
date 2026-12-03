@@ -19,6 +19,30 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+### Retain turning aircraft across cached-day boundaries
+
+Deferred cache selection now keeps the first and last report of every original flight leg
+and includes eligible short-turn envelopes between separate source summaries. A turn split
+across UTC midnight can otherwise leave both day boxes and be discarded before the normal
+track merge sees its complete reports. Padded extra visits and virtual regional unions retain
+their boundary summaries. Selection still loads whole aircraft; original cache bytes, merge
+rules, final cropping, track scoring and confidence gates are unchanged.
+
+Cross-summary candidates defer original boundary hints to the merger's existing short-gap
+policy. Independent review caught that those hints are recomputed during merging; using the
+original markers as a prefilter veto would lose a valid candidate. Stale reports, invalid
+motion and the existing sub-30-second reported-turn limits remain enforced.
+
+The added physical Rust regression compares published/scanned selective reads and public
+offline fetching against full merge/crop, including reverse day order, regional composition,
+additional visits, short marked seams, invalid-motion controls and unchanged input files.
+It has not run: the executor became unavailable before edits or native compilation. Executed
+JavaScript checks establish the geometric miss (about 346 m beyond the separate summaries)
+and boundary-pair enumeration equivalence across 2,000 cases, not a native or field result.
+The baseline formatting attempt reported existing differences before the outage. Workspace
+clippy/tests, release selftest, UBS and reference/wrong-date/field replays remain outstanding.
+This repairs boundary joins, not every possible adjacency created by overlapping catalogues.
+
 ### Retain observed ridges when full-trace sampling leaves gaps
 
 The measured-event handoff now fills unused full-trace sampling slots with actual
