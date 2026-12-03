@@ -19,6 +19,24 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+### Recover supported shared clocks missed by the quick search's proposals
+
+A dense observed ridge can retain enough ADS-B support for a full fit while its sparse
+quick sample has fewer than five supported points. If the existing quick scan and full
+CPA/endpoint/midpoint proposals all fail, the search now tries the existing bounded full
+clock profiler inside the same permitted interval. A lazy coverage-hull screen and exact
+finite-prediction counts prevent additional full fits at clocks that cannot meet the
+existing five-point and 60% coverage gates. Original successful paths retain their exact
+evaluation sequence; geometry, fit, confidence and comparison-budget rules are unchanged.
+
+The physical two-flight regression adds broader-prior cases at local and Unix epochs.
+Helper regressions cover preserved successes, unsupported clocks, invalid intervals and
+returned-winner restoration. Independent source review and eleven translated JavaScript
+control-flow checks passed; they do not establish native integration. The pinned native
+core build was killed in unchanged `cc 1.11.0` before reaching this crate, then the executor
+became unavailable. Native regressions, formatting, Clippy, workspace tests, release selftest
+and recording replays remain outstanding. No field-accuracy or runtime claim is made.
+
 ### Retain turning aircraft across cached-day boundaries
 
 Deferred cache selection now keeps the first and last report of every original flight leg

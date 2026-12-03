@@ -2813,7 +2813,34 @@ fn eval_point_weighted(
     } else if !quick {
         profile_clock_seeded(lo, hi, &ts_imp, |ts| cost(ts, true).0)
     } else {
-        profile_quick_clock(lo, hi, &ts_imp, cost)
+        let coverage = std::cell::OnceCell::new();
+        profile_quick_clock_with_support(lo, hi, &ts_imp, cost, |clock| {
+            let possible = coverage.get_or_init(|| {
+                assign
+                    .iter()
+                    .enumerate()
+                    .map(|(k, &(ei, _, _))| trace_coverage_possible(&grids[k], &evs[ei].tr_t))
+                    .collect::<Vec<_>>()
+            });
+            assign.iter().enumerate().all(|(k, &(ei, _, _))| {
+                if !possible[k](clock) {
+                    return false;
+                }
+                let times = &evs[ei].tr_t;
+                let mut covered = 0;
+                for &t in times {
+                    if grids[k].at(clock + t).is_finite() {
+                        covered += 1;
+                        if covered >= 5
+                            && covered as f64 / times.len() as f64 >= MIN_TRACE_COVERAGE
+                        {
+                            return true;
+                        }
+                    }
+                }
+                false
+            })
+        })
     };
     // A failed fine-grid trace fit still supplies an exact objective for looking
     // between grid nodes. Its geometry, coverage, clock and observations stay intact;
@@ -2830,6 +2857,34 @@ fn eval_point_weighted(
         cpas,
         props,
         total,
+    })
+}
+
+/// Keep every successful quick scan and established full-trace proposal unchanged.
+/// When those fail, a permitted clock can still lie between the CPA seeds, endpoints
+/// and midpoint. Reuse the fine scorer's bounded quarter-second clock survey, with
+/// its existing 400-interval cap. The exact support screen prevents full trace fits
+/// unless every assigned event can meet the same five-point and 60% coverage gates.
+/// This is an additional clock search within one already counted joined seed.
+fn profile_quick_clock_with_support(
+    lo: f64,
+    hi: f64,
+    seeds: &[f64],
+    mut cost: impl FnMut(f64, bool) -> (f64, bool),
+    mut supported: impl FnMut(f64) -> bool,
+) -> Option<(f64, f64)> {
+    if !lo.is_finite() || !hi.is_finite() || lo > hi || !(hi - lo).is_finite() {
+        return None;
+    }
+    if let Some(original) = profile_quick_clock(lo, hi, seeds, &mut cost) {
+        return Some(original);
+    }
+    profile_valid_clock(lo, hi, |clock| {
+        if supported(clock) {
+            cost(clock, true)
+        } else {
+            (f64::INFINITY, false)
+        }
     })
 }
 
@@ -8489,6 +8544,96 @@ mod tests {
     }
 
     #[test]
+    fn quick_clock_late_scan_preserves_successes_and_skips_unsupported_fits() {
+        // A finite quick scan, an accepted CPA seed and an accepted midpoint all
+        // keep the original returned value AND the complete evaluation sequence.
+        // The fourth case has no support and must add no full fits.
+        for mode in 0..4 {
+            let score = |clock: f64, full: bool| {
+                if mode == 0 && !full {
+                    (clock * clock, false)
+                } else if mode == 1 && full {
+                    ((clock - 0.25).powi(2), true)
+                } else if mode == 2 && full {
+                    (clock * clock, clock == 0.0)
+                } else {
+                    (f64::INFINITY, false)
+                }
+            };
+            let mut expected_calls = Vec::new();
+            let expected = profile_quick_clock(-1.0, 1.0, &[0.25], |clock, full| {
+                expected_calls.push((clock, full));
+                score(clock, full)
+            });
+            let mut actual_calls = Vec::new();
+            let mut support_checks = 0;
+            let actual = profile_quick_clock_with_support(
+                -1.0,
+                1.0,
+                &[0.25],
+                |clock, full| {
+                    actual_calls.push((clock, full));
+                    score(clock, full)
+                },
+                |_| {
+                    assert_eq!(mode, 3, "an established success must not scan again");
+                    support_checks += 1;
+                    false
+                },
+            );
+            assert_eq!(actual, expected);
+            assert_eq!(actual_calls, expected_calls);
+            assert_eq!(support_checks > 0, mode == 3);
+        }
+        for (lo, hi) in [
+            (f64::NAN, 1.0),
+            (0.0, f64::INFINITY),
+            (1.0, -1.0),
+            (-f64::MAX, f64::MAX),
+        ] {
+            assert!(
+                profile_quick_clock_with_support(
+                    lo,
+                    hi,
+                    &[],
+                    |_, _| panic!("an invalid interval cannot fit a trace"),
+                    |_| panic!("an invalid interval cannot inspect support"),
+                )
+                .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn quick_clock_late_scan_restores_a_supported_eligible_clock() {
+        let mut full_calls = Vec::new();
+        let mut last = None;
+        let found = profile_quick_clock_with_support(
+            -2.0,
+            6.0,
+            &[-3.0],
+            |clock, full| {
+                last = Some(clock);
+                if full {
+                    full_calls.push(clock);
+                    (clock * clock, clock.abs() < 0.1)
+                } else {
+                    (f64::INFINITY, false)
+                }
+            },
+            |clock| (-0.25..=0.25).contains(&clock),
+        );
+        assert_eq!(found, Some((0.0, 0.0)));
+        assert_eq!(last, Some(0.0));
+        assert_eq!(&full_calls[..3], &[-2.0, 2.0, 6.0]);
+        assert!(
+            full_calls[3..]
+                .iter()
+                .all(|clock| (-0.25..=0.25).contains(clock))
+        );
+    }
+
+    #[test]
     fn quick_clock_recovery_preserves_successes_and_bounds_full_trace_work() {
         let mut expected = Vec::new();
         let original = profile_clock(-1.0, 1.0, true, |t| {
@@ -8586,13 +8731,22 @@ mod tests {
         let medium = fdop_types::atmo::Medium::still(343.0);
         let atmo = fdop_types::atmo::UniformAtmosphere(medium);
         let prop = Prop::still(medium.c);
-        for (start, centre_bias) in [
-            (0.0, 0.0_f64),
-            (1_788_895_000.0, 0.0),
-            (0.0, 2.0),
-            (1_788_895_000.0, -2.0),
+        for (start, centre_bias, wide_prior) in [
+            (0.0, 0.0_f64, false),
+            (1_788_895_000.0, 0.0, false),
+            (0.0, 2.0, false),
+            (1_788_895_000.0, -2.0, false),
+            (0.0, 3.0, true),
+            (1_788_895_000.0, 3.0, true),
         ] {
             let mut case = compact_fine_grid_case(start, false);
+            if wide_prior {
+                // The actual clock remains permitted, but is neither the midpoint
+                // nor an endpoint of the scan. An uncertain fitted CPA also names
+                // a different clock; none of these proposals proves absence.
+                case.p.start_lo = start - 1.0;
+                case.p.start_hi = start + 5.0;
+            }
             let o = observer(case.obs.0, case.obs.1, &dem);
             let assignments = [(0, 0, start + 120.0), (1, 1, start + 360.0)];
             for ((event, track), when) in case
@@ -8621,7 +8775,11 @@ mod tests {
                 // while its admitted uncertainty still contains the physical pass.
                 // Keep every observed time and frequency unchanged.
                 event.t_rec += centre_bias;
-                event.t_tol = 1.0 + centre_bias.abs();
+                event.t_tol = if wide_prior {
+                    10.0
+                } else {
+                    1.0 + centre_bias.abs()
+                };
                 if centre_bias != 0.0 {
                     let cpa = track.cpa_nearest_time(o.x, start + when, 30.0).unwrap();
                     let implied = cpa.t_r_fit_p(&prop) - event.t_rec;
@@ -8664,6 +8822,23 @@ mod tests {
                         "start={start}, shift={shift}: {fit:?}"
                     );
                 }
+            }
+            if wide_prior {
+                assert!(
+                    eval_point(
+                        &o,
+                        &assignments,
+                        &case.events,
+                        &case.tracks,
+                        &case.p,
+                        &atmo,
+                        true,
+                        true,
+                        false,
+                    )
+                    .is_some(),
+                    "the wider prior still contains an accepted exact two-flight fit"
+                );
             }
             let quick = eval_point(
                 &o,

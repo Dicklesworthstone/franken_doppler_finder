@@ -2597,8 +2597,14 @@ Design notes:
 - **Sparse tails cannot waste the trace's observation allowance.** Time-uniform sampling can repeatedly
   select the same endpoint beside a long unobserved gap, leaving a dense observed ridge with only a few
   retained points. The search keeps those original selections and fills unused slots from actual observations
-  between them, without exceeding its existing 360-point full-trace limit. The 40-point quick sample and its
-  established full-trace fallback retain their previous behavior.
+  between them, without exceeding its existing 360-point full-trace limit. The 40-point quick sample
+  stays unchanged, and successful quick fits and established full-trace proposals retain priority.
+  When all those proposals fail, a bounded full-trace clock scan can retain a supported pair between
+  its fitted CPA clocks, interval endpoints and midpoint. It uses the existing quarter-second survey
+  with at most 400 intervals. Conservative support bounds and exact finite-prediction counts skip
+  clocks that cannot meet the existing five-point and 60% coverage requirements before fitting.
+  This adds work only after the preceding quick recovery failed; it does not prove that every
+  possible clock basin was found or change the comparison budgets.
   Original timestamp/frequency pairs and endpoints remain intact; no gap receives invented observations.
   Ordinary samples that already fill the allowance retain their exact output. Coverage, residual, clock and
   confidence thresholds are unchanged, and effective information remains capped by the measured fit's
@@ -2999,6 +3005,23 @@ second weather wait; a larger footprint can require another archive download.
 ---
 
 ## Testing
+
+### Recover a supported recording clock between the quick search's proposals
+
+`quick_clock_retains_dense_physical_ridges_with_sparse_tails` now also covers a broader
+recording prior with uncertain fitted CPA centres, at local and Unix epochs. Its unchanged
+physical observations support an exact two-flight fit, while the previous full-trace
+endpoints, midpoint and CPA proposals miss its clock. The additional scan must retain that
+pair through the fine stage; insufficient archive coverage must still be refused.
+Two focused helper regressions check unchanged successful evaluation sequences, no extra
+full fits for unsupported clocks, invalid intervals and restoration of the returned clock.
+
+Independent source review and a JavaScript translation of the profiler's control flow passed
+eleven checks. These are not native Rust or end-to-end test results. The pinned single-job
+`cargo test -p fdop-core --lib --no-run --locked` build was killed with SIGKILL in unchanged
+dependency `cc 1.11.0`, and the executor then became unavailable before project compilation.
+The new native regressions, workspace checks, release selftest and reference, wrong-date and
+field replays remain unrun. No field-accuracy or runtime improvement is claimed.
 
 ### Keep turning aircraft when cached UTC days join
 
