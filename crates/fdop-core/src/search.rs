@@ -1257,6 +1257,7 @@ struct Joined {
 /// One flight pair's 600 m / 20 s join cell; each event pair is visited separately.
 type JoinCell = (u32, u32, i32, i32, i64);
 type FlightAssignment = ((usize, u32), (usize, u32));
+type FineJoinCell = (FlightAssignment, i32, i32, i64);
 
 fn flight_assignment(a: (usize, u32), b: (usize, u32)) -> FlightAssignment {
     if a.0 <= b.0 { (a, b) } else { (b, a) }
@@ -1277,6 +1278,18 @@ fn joined_cell(j: &Joined) -> Option<JoinCell> {
         (j.e / 600.0).floor() as i32,
         (j.n / 600.0).floor() as i32,
         clock_cell(j.t_s)?,
+    ))
+}
+
+/// Preserve the original joined seed, not the fine optimum, which can leave its
+/// source cell. Canonical event order keeps smaller-cloud-first joins equivalent.
+fn fine_join_cell(j: &Joined) -> Option<FineJoinCell> {
+    let (_, _, east, north, clock) = joined_cell(j)?;
+    Some((
+        flight_assignment((j.ei, j.ti), (j.ej, j.tj)),
+        east,
+        north,
+        clock,
     ))
 }
 
@@ -4408,6 +4421,20 @@ fn unresolved_fine_assignments(
     assignments
 }
 
+/// One successful grid does not cover a different joined place or clock for the
+/// same flights. Keep those cells eligible after the established assignment retry.
+fn unresolved_fine_cells(
+    mut cells: std::collections::HashSet<FineJoinCell>,
+    successes: impl IntoIterator<Item = Joined>,
+) -> std::collections::HashSet<FineJoinCell> {
+    for seed in successes {
+        if let Some(cell) = fine_join_cell(&seed) {
+            cells.remove(&cell);
+        }
+    }
+    cells
+}
+
 /// Only an exact fine-grid success closes a retried join cell. A loose quick fit
 /// cannot certify its other raw seeds, whose grids or CPA visits may differ.
 /// `include_first` also permits this same scorer to evaluate a newly available pair.
@@ -4427,6 +4454,43 @@ fn recover_failed_fine_pair(
     quick_budget: usize,
     fine_budget: usize,
 ) -> FineJoinRecovery {
+    recover_failed_fine_pair_where(
+        hi,
+        hj,
+        ei,
+        ej,
+        frame,
+        evs,
+        inp,
+        p,
+        nulls,
+        |j| {
+            assignments.is_none_or(|pending| {
+                pending.contains(&flight_assignment((j.ei, j.ti), (j.ej, j.tj)))
+            })
+        },
+        include_first,
+        quick_budget,
+        fine_budget,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn recover_failed_fine_pair_where(
+    hi: &[Hyp],
+    hj: &[Hyp],
+    ei: usize,
+    ej: usize,
+    frame: &Frame,
+    evs: &[SearchEvent],
+    inp: &SearchInputs,
+    p: &SearchParams,
+    nulls: &[EventNull],
+    include: impl Fn(&Joined) -> bool,
+    include_first: bool,
+    quick_budget: usize,
+    fine_budget: usize,
+) -> FineJoinRecovery {
     let mut out = FineJoinRecovery::default();
     let r_join = p.along_step_m.hypot(p.cross_step_m) + 120.0;
     let tt = evs[ei].t_tol + evs[ej].t_tol + p.along_dt_max + p.cross_step_m / p.c + 2.0;
@@ -4442,9 +4506,7 @@ fn recover_failed_fine_pair(
         &mut std::collections::HashSet::new(),
         quick_budget,
         include_first,
-        |j| assignments.is_none_or(|pending| {
-            pending.contains(&flight_assignment((j.ei, j.ti), (j.ej, j.tj)))
-        }),
+        include,
         |batch| {
             let checked: Vec<_> = batch
                 .par_iter()
@@ -4796,12 +4858,25 @@ pub fn run(inp: &SearchInputs, p: &SearchParams, progress: &(dyn Fn(&str) + Sync
             }
         }
     };
+    // Retain only cells with an actual failed fine attempt, bounded by max_fine,
+    // rather than another copy of the potentially much larger quick survivor list.
+    let track_failed_cells = funnel.truncated.is_empty();
+    let failed_cells = std::sync::Mutex::new(std::collections::HashSet::new());
+    let record_failed_cell = |seed: &Joined| {
+        if track_failed_cells && let Some(cell) = fine_join_cell(seed) {
+            failed_cells.lock().unwrap().insert(cell);
+        }
+    };
     let (fine, attempted, alternatives_cut) = score_fine_seeds_with_periphery(
         fine_in,
         p.max_fine,
         &|j| {
             count_fine();
-            fine_candidate(j, &frame, &evs, inp, p, &nulls)
+            let candidate = fine_candidate(j, &frame, &evs, inp, p, &nulls);
+            if candidate.is_none() {
+                record_failed_cell(j);
+            }
+            candidate.map(|candidate| (*j, candidate))
         },
         &|scored, seed| fine_seed_covered(scored, seed, &frame, inp, p),
         &|j, successes, can_score| {
@@ -4810,7 +4885,16 @@ pub fn run(inp: &SearchInputs, p: &SearchParams, progress: &(dyn Fn(&str) + Sync
             if matches!(&result, FineSeedRecovery::Scored(_)) {
                 count_fine();
             }
-            result
+            match result {
+                FineSeedRecovery::Covered => FineSeedRecovery::Covered,
+                FineSeedRecovery::Unchecked => FineSeedRecovery::Unchecked,
+                FineSeedRecovery::Scored(candidate) => {
+                    if candidate.is_none() {
+                        record_failed_cell(j);
+                    }
+                    FineSeedRecovery::Scored(candidate.map(|candidate| (*j, candidate)))
+                }
+            }
         },
     );
     funnel.fine_scored = attempted;
@@ -4830,17 +4914,35 @@ pub fn run(inp: &SearchInputs, p: &SearchParams, progress: &(dyn Fn(&str) + Sync
             p.max_fine
         ));
     }
-    let mut fine = fine;
+    let mut pending_cells = unresolved_fine_cells(
+        failed_cells.into_inner().unwrap(),
+        fine.iter().map(|(seed, _)| *seed),
+    );
+    let mut fine: Vec<_> = fine.into_iter().map(|(_, candidate)| candidate).collect();
     let pending_assignments = unresolved_fine_assignments(quick_assignments, &fine);
     let pending_pairs: std::collections::HashSet<_> = pending_assignments
         .iter()
         .map(|&(a, b)| (a.0, b.0))
         .collect();
-    if !pending_pairs.is_empty() && funnel.truncated.is_empty() {
-        for &(_, _, i, j) in &pairs {
-            if !pending_pairs.contains(&(i, j)) {
-                continue;
-            }
+    // Whole assignments with no fine success retain their original priority.
+    // Only then may a failed cell of an otherwise successful assignment spend
+    // the remaining comparison budgets.
+    pending_cells.retain(|(assignment, _, _, _)| !pending_assignments.contains(assignment));
+    let cell_pairs: std::collections::HashSet<_> = pending_cells
+        .iter()
+        .map(|&((a, b), _, _, _)| (a.0, b.0))
+        .collect();
+    let retries: Vec<_> = [&pending_pairs, &cell_pairs]
+        .into_iter()
+        .enumerate()
+        .flat_map(|(round, pending)| {
+            pairs
+                .iter()
+                .filter_map(move |&(_, _, i, j)| pending.contains(&(i, j)).then_some((round, i, j)))
+        })
+        .collect();
+    if !retries.is_empty() && funnel.truncated.is_empty() {
+        for (round, i, j) in retries {
             // Reproduce the original smaller-cloud-first join orientation.
             let (a, b) = if funnel.hypotheses[i].1 <= funnel.hypotheses[j].1 {
                 (i, j)
@@ -4848,8 +4950,9 @@ pub fn run(inp: &SearchInputs, p: &SearchParams, progress: &(dyn Fn(&str) + Sync
                 (j, i)
             };
             progress(&format!(
-                "retrying raw join alternatives {}x{} for aircraft assignments with no fine solution",
-                evs[a].id, evs[b].id
+                "retrying raw join alternatives {}x{} for {} with no fine solution",
+                evs[a].id, evs[b].id,
+                if round == 0 { "aircraft assignments" } else { "joined place/clock cells" }
             ));
             // At most these two old clouds are live, and each retains its original
             // allowance. Neither calibration nor the hypothesis funnel is repeated.
@@ -4879,7 +4982,7 @@ pub fn run(inp: &SearchInputs, p: &SearchParams, progress: &(dyn Fn(&str) + Sync
                 funnel.truncated.push(note);
                 break;
             };
-            let recovered = recover_failed_fine_pair(
+            let recovered = recover_failed_fine_pair_where(
                 &hi,
                 &hj,
                 a,
@@ -4889,7 +4992,15 @@ pub fn run(inp: &SearchInputs, p: &SearchParams, progress: &(dyn Fn(&str) + Sync
                 pair_inputs(a, b),
                 p,
                 &nulls,
-                Some(&pending_assignments),
+                |seed| {
+                    if round == 0 {
+                        pending_assignments.contains(&flight_assignment(
+                            (seed.ei, seed.ti), (seed.ej, seed.tj),
+                        ))
+                    } else {
+                        fine_join_cell(seed).is_some_and(|cell| pending_cells.contains(&cell))
+                    }
+                },
                 false,
                 p.max_quick.saturating_sub(funnel.joined),
                 p.max_fine.saturating_sub(funnel.fine_scored),
@@ -4916,6 +5027,8 @@ pub fn run(inp: &SearchInputs, p: &SearchParams, progress: &(dyn Fn(&str) + Sync
     }
     drop(pending_pairs);
     drop(pending_assignments);
+    drop(cell_pairs);
+    drop(pending_cells);
     // Two ordinary clouds can still explain no recording together. Their failed
     // pairs must not suppress a real pair whose coarse-ground clouds were empty.
     // Finish every original comparison first, then spend only its unused budgets.
@@ -13542,6 +13655,64 @@ mod tests {
             assert_eq!(ordinary.len(), 2);
             assert!(haversine_m(ordinary[1].lat, ordinary[1].lon, lat, lon) < 1.0);
             assert!(unresolved_fine_assignments(pending.clone(), &ordinary).is_empty());
+
+            // The same two straight tracks also support their opposite-side
+            // intersection, 2 km east AND north, at a clock 10 s later. Its exact
+            // success cannot certify the failed source cell near the real observer.
+            let same_flights = join(
+                &[hyp(0, 0, 2000.0, 2000.0)],
+                &[hyp(1, 1, 2000.0, 2000.0)],
+                0, 1, r, tt, SAME_FLIGHT_MIN_DT_S, t_base,
+            );
+            assert_eq!(same_flights.len(), 1);
+            let alternative = fine_candidate(
+                &same_flights[0], &frame, &events, &inp, &p, &[],
+            ).expect("the same flights retain their opposite-side location and clock");
+            assert!(haversine_m(alternative.lat, alternative.lon, lat, lon) > 2500.0);
+            assert!((alternative.t_start_utc - start - 10.0).abs() < 0.05);
+            assert!(unresolved_fine_assignments(
+                std::collections::HashSet::from([flight_assignment((0, 0), (1, 1))]),
+                std::slice::from_ref(&alternative),
+            ).is_empty(), "the old assignment-wide screen loses the failed cell");
+            let before = serde_json::to_value(&alternative).unwrap();
+            let source = fine_join_cell(&original[0]).unwrap();
+            let resolved = fine_join_cell(&same_flights[0]).unwrap();
+            assert_ne!(source, resolved);
+            let cells = std::collections::HashSet::from([source, resolved]);
+            let pending_cells = unresolved_fine_cells(cells.clone(), [same_flights[0]]);
+            assert_eq!(pending_cells, std::collections::HashSet::from([source]));
+            let swapped = Joined {
+                ei: same_flights[0].ej,
+                ej: same_flights[0].ei,
+                ti: same_flights[0].tj,
+                tj: same_flights[0].ti,
+                te_i: same_flights[0].te_j,
+                te_j: same_flights[0].te_i,
+                ..same_flights[0]
+            };
+            assert_eq!(unresolved_fine_cells(cells, [swapped]), pending_cells);
+            for (quick_budget, fine_budget) in [(1, 1), (0, 1), (1, 0)] {
+                let recovered = recover_failed_fine_pair_where(
+                    &hj, &hi, 1, 0, &frame, &events, &inp, &p, &[],
+                    |seed| fine_join_cell(seed).is_some_and(|cell| pending_cells.contains(&cell)),
+                    false, quick_budget, fine_budget,
+                );
+                assert!(recovered.joined <= quick_budget && recovered.fine_scored <= fine_budget);
+                if quick_budget == 1 && fine_budget == 1 {
+                    assert!(!recovered.quick_cut && !recovered.fine_cut);
+                    assert_eq!(recovered.candidates.len(), 1);
+                    let found = &recovered.candidates[0];
+                    assert!(haversine_m(found.lat, found.lon, lat, lon) < 1.0);
+                    assert!((found.t_start_utc - start).abs() < 0.05);
+                    assert!(found.events.iter().all(|matched| matched.chi < 0.01
+                        && matched.coverage >= 0.99));
+                } else {
+                    assert!(recovered.candidates.is_empty());
+                    assert_eq!(recovered.quick_cut, quick_budget == 0);
+                    assert_eq!(recovered.fine_cut, fine_budget == 0);
+                }
+            }
+            assert_eq!(serde_json::to_value(&alternative).unwrap(), before);
 
             // Excluded successful assignments contain real alternative joins but
             // spend neither budget, including when both allowances are exhausted.
