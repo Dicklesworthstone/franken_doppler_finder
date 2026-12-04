@@ -20,7 +20,7 @@ use fdop_types::atmo::{
 use fdop_types::time::utc_date;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub const OM_HIST_FORECAST: &str = "https://historical-forecast-api.open-meteo.com/v1/forecast";
@@ -186,6 +186,7 @@ fn get_cached_recoverable<T>(
 /// A fetched atmosphere with source-specific recovery warnings. Partial grids retain
 /// observed profiles; their quality also requests cache repair. Zero complete cells
 /// denotes recovery from complementary hourly slices, below any complete-column source.
+#[derive(Clone)]
 struct WeatherSource {
     atmo: Arc<dyn Atmosphere>,
     warnings: Vec<String>,
@@ -1321,9 +1322,10 @@ pub fn fetch_atmosphere(
 }
 
 /// Fetch the final atmosphere as in [`fetch_atmosphere`], reporting usable fallback
-/// profiles while the other service is still loading. The callback runs on the source
-/// threads; a caller with a deadline can retain these profiles instead of losing weather
-/// that already arrived. The final return still combines surface data with radiosondes.
+/// profiles while the other service is still loading. Once surface observations and any
+/// usable soundings arrive, updates combine them with the final model's boundary-layer
+/// adjustment. Source-thread callbacks are serialized so a later partial result cannot
+/// overtake their combination. A deadline never needs to discard already received weather.
 pub fn fetch_atmosphere_with_progress(
     bbox: &BBox,
     t_start: f64,
@@ -1338,27 +1340,19 @@ pub fn fetch_atmosphere_with_progress(
     });
     let (c2, c3) = (cache.to_path_buf(), cache.to_path_buf());
     let om = join_weather(h_om);
-    let preferred_failure = om
-        .as_ref()
-        .err()
-        .map(|e| format!("Open-Meteo pressure levels unavailable ({e})"))
-        .unwrap_or_default();
-    let updates = Arc::new(on_fallback);
-    let raob_updates = Arc::clone(&updates);
-    fetch_with_fallbacks(
+    fetch_with_progressive_fallbacks(
         om,
         move || om_grid(OM_ARCHIVE, &b, t_start, t_end, &c2, offline, false),
-        move || {
+        move |publish| {
             raob_atmosphere_with_progress(&b, t_start, t_end, &c3, offline, &|mut source| {
                 source.warnings.push(
                     "radiosonde retrieval is still in progress; using only the soundings already received"
                         .into(),
                 );
-                let _ =
-                    publish_fallback(Ok(source), &preferred_failure, true, &*raob_updates);
+                publish(source);
             })
         },
-        move |weather| updates(weather),
+        on_fallback,
     )
 }
 
@@ -1384,6 +1378,17 @@ impl Atmosphere for SharedAtmosphere {
     fn medium_bounds(&self) -> Option<MediumBounds> {
         self.0.medium_bounds()
     }
+}
+
+fn adjusted_profiles(
+    soundings: Arc<dyn Atmosphere>,
+    surface: Arc<dyn Atmosphere>,
+) -> Arc<dyn Atmosphere> {
+    Arc::new(AdjustedAtmosphere {
+        base: Box::new(SharedAtmosphere(soundings)),
+        surface: Box::new(SharedAtmosphere(surface)),
+        depth: 1500.0,
+    })
 }
 
 fn publish_fallback(
@@ -1412,30 +1417,69 @@ fn publish_fallback(
     result
 }
 
+#[cfg(test)]
 fn fetch_with_fallbacks(
     om: AtmosphereResult,
     surface: impl FnOnce() -> AtmosphereResult + Send + 'static,
     raob: impl FnOnce() -> AtmosphereResult + Send + 'static,
     on_fallback: impl Fn(Weather) + Send + Sync + 'static,
 ) -> Weather {
+    fetch_with_progressive_fallbacks(om, surface, move |_| raob(), on_fallback)
+}
+
+fn fetch_with_progressive_fallbacks(
+    om: AtmosphereResult,
+    surface: impl FnOnce() -> AtmosphereResult + Send + 'static,
+    raob: impl FnOnce(&dyn Fn(WeatherSource)) -> AtmosphereResult + Send + 'static,
+    on_fallback: impl Fn(Weather) + Send + Sync + 'static,
+) -> Weather {
     choose_atmosphere(om, |preferred_failure| {
         // A pressure-level profile already includes surface weather. Only fetch the
         // alternatives when it fails: radiosondes can require many serial requests.
-        // Each source publishes its own usable result before either join can block it.
-        let on_fallback = Arc::new(on_fallback);
-        let surface_update = Arc::clone(&on_fallback);
-        let surface_failure = preferred_failure.to_string();
-        let raob_failure = preferred_failure.to_string();
+        // Keep both accepted ingredients, including a partial sounding series. The
+        // lock also orders callbacks: an older uncombined snapshot must not follow
+        // a newer combined one in a deadline-driven caller's update queue.
+        let profiles = Mutex::new((None::<WeatherSource>, None::<WeatherSource>));
+        let preferred_failure = preferred_failure.to_string();
+        let publish = Arc::new(move |source: &WeatherSource, winds_aloft: bool| {
+            let mut profiles = profiles.lock().unwrap_or_else(|p| p.into_inner());
+            if winds_aloft {
+                profiles.1 = Some(source.clone());
+            } else {
+                profiles.0 = Some(source.clone());
+            }
+            if let (Some(surface), Some(soundings)) = (&profiles.0, &profiles.1) {
+                let mut warnings = vec![preferred_failure.clone()];
+                warnings.extend(soundings.warnings.iter().cloned());
+                warnings.extend(surface.warnings.iter().cloned());
+                on_fallback(Weather {
+                    atmo: adjusted_profiles(Arc::clone(&soundings.atmo), Arc::clone(&surface.atmo)),
+                    warnings,
+                    winds_aloft: true,
+                });
+            } else {
+                let _ = publish_fallback(
+                    Ok(source.clone()),
+                    &preferred_failure,
+                    winds_aloft,
+                    &on_fallback,
+                );
+            }
+        });
+        let surface_update = Arc::clone(&publish);
         let h_sf = std::thread::spawn(move || {
-            publish_fallback(surface(), &surface_failure, false, &*surface_update)
+            let result = surface();
+            if let Ok(source) = &result {
+                surface_update(source, false);
+            }
+            result
         });
         let h_rb = std::thread::spawn(move || {
-            publish_fallback(
-                raob(),
-                &raob_failure,
-                true,
-                &*on_fallback,
-            )
+            let result = raob(&|source| publish(&source, true));
+            if let Ok(source) = &result {
+                publish(source, true);
+            }
+            result
         });
         (join_weather(h_sf), join_weather(h_rb))
     })
@@ -1465,11 +1509,7 @@ fn choose_atmosphere(
                 Ok(s) => {
                     warn.extend(s.warnings);
                     weather(
-                        Arc::new(AdjustedAtmosphere {
-                            base: Box::new(SharedAtmosphere(r.atmo)),
-                            surface: Box::new(SharedAtmosphere(s.atmo)),
-                            depth: 1500.0,
-                        }),
+                        adjusted_profiles(r.atmo, s.atmo),
                         warn,
                         true,
                     )
@@ -1718,6 +1758,139 @@ mod tests {
                 final_weather.warnings,
                 ["Open-Meteo pressure levels unavailable (pressure failed)"]
             );
+        }
+    }
+
+    #[test]
+    fn progressive_fallbacks_combine_observations_before_sounding_completion() {
+        let soundings = |later: bool, complete: bool| {
+            let mut source = WeatherSource::complete(
+                ScatteredAtmosphere::new(
+                    vec![(
+                        0.0,
+                        0.0,
+                        vec![(
+                            0.0,
+                            if later {
+                                standard_levels(12.0, 0.0, 0.5, 6.0, -2.0)
+                            } else {
+                                standard_levels(18.0, 0.0, 0.5, 3.0, 4.0)
+                            },
+                        )],
+                    )],
+                    if later {
+                        "later soundings"
+                    } else {
+                        "first soundings"
+                    }
+                    .into(),
+                )
+                .unwrap(),
+            );
+            source.warnings.push(
+                if complete {
+                    "completed sounding source"
+                } else {
+                    "incomplete sounding coverage"
+                }
+                .into(),
+            );
+            source
+        };
+        for surface_first in [false, true] {
+            let (surface_tx, surface_rx) = std::sync::mpsc::channel();
+            let (raob_tx, raob_rx) = std::sync::mpsc::channel();
+            let (next_tx, next_rx) = std::sync::mpsc::channel();
+            let (finish_tx, finish_rx) = std::sync::mpsc::channel();
+            let (update_tx, update_rx) = std::sync::mpsc::channel();
+            let fetch = std::thread::spawn(move || {
+                fetch_with_progressive_fallbacks(
+                    Err(DataError::new("pressure failed")),
+                    move || {
+                        surface_rx.recv().unwrap();
+                        let mut source = test_grid("hourly surface", -10.0);
+                        source.warnings.push("surface coverage recovery".into());
+                        Ok(source)
+                    },
+                    move |publish| {
+                        raob_rx.recv().unwrap();
+                        publish(soundings(false, false));
+                        next_rx.recv().unwrap();
+                        publish(soundings(true, false));
+                        finish_rx.recv().unwrap();
+                        Ok(soundings(true, true))
+                    },
+                    move |weather| update_tx.send(weather).unwrap(),
+                )
+            });
+            if surface_first {
+                surface_tx.send(()).unwrap();
+            } else {
+                raob_tx.send(()).unwrap();
+            }
+            let first = update_rx.recv_timeout(Duration::from_secs(5));
+            let _ = surface_tx.send(());
+            let _ = raob_tx.send(());
+            // Both real inputs have arrived, but the upper-air worker cannot finish.
+            // A caller whose deadline expires now must already have their composition.
+            let combined = update_rx.recv_timeout(Duration::from_secs(5));
+            let _ = next_tx.send(());
+            let revised = update_rx.recv_timeout(Duration::from_secs(5));
+            let _ = finish_tx.send(());
+            let final_weather = fetch.join().unwrap();
+            let first = first.expect("the first observation must not wait for the second source");
+            let combined =
+                combined.expect("combine accepted observations before further soundings");
+            let revised = revised.expect("later soundings retain the accepted surface adjustment");
+            assert_eq!(first.winds_aloft, !surface_first);
+            assert!(first.warnings.iter().any(|w| w.contains(if surface_first {
+                "no winds aloft"
+            } else {
+                "hourly surface temperatures not applied"
+            })));
+            for (weather, later, complete) in [
+                (&combined, false, false),
+                (&revised, true, false),
+                (&final_weather, true, true),
+            ] {
+                let expected = AdjustedAtmosphere {
+                    base: Box::new(soundings(later, complete)),
+                    surface: Box::new(test_grid("hourly surface", -10.0)),
+                    depth: 1500.0,
+                };
+                assert!(weather.winds_aloft);
+                assert_eq!(weather.atmo.describe(), expected.describe());
+                assert_eq!(
+                    weather.warnings,
+                    [
+                        "Open-Meteo pressure levels unavailable (pressure failed)",
+                        if complete {
+                            "completed sounding source"
+                        } else {
+                            "incomplete sounding coverage"
+                        },
+                        "surface coverage recovery",
+                    ]
+                );
+                let bare = soundings(later, complete).medium(0.0, 0.0, 1800.0, 30.0, 1000.0);
+                assert!(
+                    (weather.atmo.medium(0.0, 0.0, 1800.0, 30.0, 1000.0).c - bare.c).abs() > 1.0
+                );
+                let bounds = weather.atmo.medium_bounds().unwrap();
+                for time in [0.0, 1800.0, 3600.0] {
+                    for heights in [(30.0, 30.0), (30.0, 1000.0), (1000.0, 5000.0)] {
+                        let got = weather.atmo.medium(0.0, 0.0, time, heights.0, heights.1);
+                        assert_eq!(got, expected.medium(0.0, 0.0, time, heights.0, heights.1));
+                        assert_enclosed(bounds, got);
+                    }
+                }
+            }
+            let last = update_rx
+                .try_iter()
+                .last()
+                .expect("the completed source is also published");
+            assert_eq!(last.atmo.describe(), final_weather.atmo.describe());
+            assert_eq!(last.warnings, final_weather.warnings);
         }
     }
 
@@ -2106,7 +2279,9 @@ mod tests {
                     weather.warnings.iter().filter(|w| **w == warning).count(),
                     1
                 );
-                let provisional = rx.try_iter().find(|w| !w.winds_aloft).unwrap();
+                let provisional = rx.try_iter().last().unwrap();
+                assert!(provisional.winds_aloft);
+                assert_eq!(provisional.atmo.describe(), weather.atmo.describe());
                 assert!(provisional.warnings.contains(&warning));
             }
         }
