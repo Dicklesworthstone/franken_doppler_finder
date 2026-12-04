@@ -574,6 +574,9 @@ struct Surface {
 
 struct Bank {
     surfaces: Vec<Surface>,
+    /// Coarse surfaces at the constant frequency offsets used by windy passes. The
+    /// unshifted surfaces remain the exact scorer's original null calibration.
+    shifted: Vec<((u16, i16), Surface)>,
     r0: usize,
     nf0: usize,
     /// `tone_ln_q` per `TONE_TABLE` entry; empty when the prior is off.
@@ -581,6 +584,17 @@ struct Bank {
 }
 
 impl Bank {
+    fn coarse_surface(&self, pass: &Pass) -> Option<&Surface> {
+        if pass.tone_shift == 0 {
+            return self.surfaces.get(pass.tpl as usize);
+        }
+        let i = self
+            .shifted
+            .binary_search_by_key(&(pass.tpl, pass.tone_shift), |(key, _)| *key)
+            .ok()?;
+        Some(&self.shifted[i].1)
+    }
+
     /// Interpolate the fitted median and upper-tail quantile on the log(v, d) grid.
     /// Since q90 = q50 + beta * ln(5), the same convex weights on q50 and beta
     /// interpolate both fitted quantiles and keep the tail scale positive. Choosing
@@ -681,7 +695,7 @@ struct SweepBuffers {
     recede: Vec<f32>,
     approach_w2_diff: Vec<f32>,
     recede_w2_diff: Vec<f32>,
-    /// Empty on the ordinary path; allocated only when an owned peak needs another tone.
+    /// Empty unless a collided peak or a shifted coarse surface needs the individual tones.
     profile: Vec<f32>,
 }
 
@@ -823,7 +837,61 @@ fn vote_value(p: &MatchParams, nats: f64) -> f32 {
     ) as f32
 }
 
+fn surface_from_scores(im: &CombImage, p: &MatchParams, score: &[f32]) -> Surface {
+    let mut vals: Vec<f32> = score
+        .iter()
+        .enumerate()
+        .filter_map(|(tau, &s)| {
+            (s.is_finite() && im.frame_support.as_ref().is_none_or(|seen| seen[tau])).then_some(s)
+        })
+        .collect();
+    let null = if vals.len() < 20 {
+        Null {
+            q50: 0.0,
+            beta: 1.0,
+        }
+    } else {
+        let q = |vals: &mut Vec<f32>, f: f64| {
+            let i = ((vals.len() - 1) as f64 * f) as usize;
+            *vals.select_nth_unstable_by(i, f32::total_cmp).1
+        };
+        let q50 = q(&mut vals, 0.5);
+        let q90 = q(&mut vals, 0.9);
+        Null {
+            q50,
+            beta: ((q90 - q50) / 5f32.ln()).max(0.05),
+        }
+    };
+    let mut peaks = Vec::new();
+    for tau in 0..im.nt {
+        let (a0, b0) = (
+            tau.saturating_sub(p.coarse_slack_frames),
+            (tau + p.coarse_slack_frames + 1).min(im.nt),
+        );
+        let s = score[a0..b0]
+            .iter()
+            .copied()
+            .fold(f32::NEG_INFINITY, f32::max);
+        if s.is_finite() {
+            let n = null.nats(s) as f64;
+            if n >= p.n_min {
+                peaks.push((tau as u32, vote_value(p, n)));
+            }
+        }
+    }
+    Surface { null, peaks }
+}
+
+#[cfg(test)]
 fn build_bank(im: &CombImage, p: &MatchParams) -> Bank {
+    build_bank_with_shifts(im, p, &[])
+}
+
+/// A moving medium changes the equivalent still-air tone by a constant row shift. Each
+/// admitted pass searches exactly the original physical source-tone range at its own shift,
+/// with its own empirical null. Extra rows are swept once, then reused by all required shifts;
+/// neither the image work nor retained surfaces grow with the number of observer cells.
+fn build_bank_with_shifts(im: &CombImage, p: &MatchParams, used: &[(u16, i16)]) -> Bank {
     let r0 = im.row_of(p.f0_lo).round().max(0.0) as usize;
     let nf0 = (im.row_of(p.f0_hi).round() as usize + 1 - r0).min(im.nu.saturating_sub(r0));
     let specs: Vec<(f64, f64)> = p
@@ -831,9 +899,20 @@ fn build_bank(im: &CombImage, p: &MatchParams) -> Bank {
         .iter()
         .flat_map(|&v| p.d_grid.iter().map(move |&d| (v, d)))
         .collect();
+    let mut shifts = vec![Vec::new(); specs.len()];
+    for &(tpl, shift) in used {
+        if shift != 0 {
+            shifts[tpl as usize].push(shift);
+        }
+    }
+    for used in &mut shifts {
+        used.sort_unstable();
+        used.dedup();
+    }
     let built = specs
         .par_iter()
-        .map(|&(v, d)| {
+        .enumerate()
+        .map(|(tpl, &(v, d))| {
             let pth = path(p, v, d, im.dt, im.bpo);
             let full = pth.iter().fold((0f32, 0f32), |acc, s| {
                 if s.approach {
@@ -845,6 +924,28 @@ fn build_bank(im: &CombImage, p: &MatchParams) -> Bank {
             let mut scratch = SweepBuffers::new(nf0);
             let mut score = vec![f32::NEG_INFINITY; im.nt];
             let mut rows = vec![0u64; nf0];
+            let used = &shifts[tpl];
+            let lower = -i32::from(used.first().copied().unwrap_or(0).min(0));
+            let upper = i32::from(used.last().copied().unwrap_or(0).max(0));
+            let mut extra: Vec<_> = [(-lower, lower as usize), (nf0 as i32, upper as usize)]
+                .into_iter()
+                .filter(|&(_, width)| width > 0)
+                .map(|(shift, width)| {
+                    let path: Vec<_> = pth
+                        .iter()
+                        .map(|s| Sample { dr: s.dr + shift, ..*s })
+                        .collect();
+                    let mut buffers = SweepBuffers::new(width);
+                    buffers.profile = vec![f32::NEG_INFINITY; width];
+                    (shift, path, buffers)
+                })
+                .collect();
+            let mut profile = vec![f32::NEG_INFINITY; lower as usize + nf0 + upper as usize];
+            let mut shifted_scores = vec![vec![f32::NEG_INFINITY; im.nt]; used.len()];
+            let mut maxima = std::collections::VecDeque::<usize>::new();
+            if !used.is_empty() {
+                scratch.profile = vec![f32::NEG_INFINITY; nf0];
+            }
             for (tau, sc) in score.iter_mut().enumerate() {
                 if let Some((s, r)) = sweep_tau(
                     im, &pth, tau as i64, r0, nf0, p.stat, &mut scratch, full, None,
@@ -854,59 +955,58 @@ fn build_bank(im: &CombImage, p: &MatchParams) -> Bank {
                         rows[r] += 1;
                     }
                 }
-            }
-            let mut vals: Vec<f32> = score
-                .iter()
-                .enumerate()
-                .filter_map(|(tau, &s)| {
-                    (s.is_finite() && im.frame_support.as_ref().is_none_or(|seen| seen[tau]))
-                        .then_some(s)
-                })
-                .collect();
-            let null = if vals.len() < 20 {
-                Null {
-                    q50: 0.0,
-                    beta: 1.0,
+                if used.is_empty() || nf0 == 0 {
+                    continue;
                 }
-            } else {
-                let q = |vals: &mut Vec<f32>, f: f64| {
-                    let i = ((vals.len() - 1) as f64 * f) as usize;
-                    *vals.select_nth_unstable_by(i, f32::total_cmp).1
-                };
-                let q50 = q(&mut vals, 0.5);
-                let q90 = q(&mut vals, 0.9);
-                Null {
-                    q50,
-                    beta: ((q90 - q50) / 5f32.ln()).max(0.05),
+                profile[lower as usize..lower as usize + nf0].copy_from_slice(&scratch.profile);
+                for (shift, pth, buffers) in &mut extra {
+                    let width = buffers.profile.len();
+                    sweep_tau(im, pth, tau as i64, r0, width, p.stat, buffers, full, None);
+                    let first = (lower + *shift) as usize;
+                    profile[first..first + width].copy_from_slice(&buffers.profile);
                 }
-            };
-            let mut peaks = Vec::new();
-            for tau in 0..im.nt {
-                let (a0, b0) = (
-                    tau.saturating_sub(p.coarse_slack_frames),
-                    (tau + p.coarse_slack_frames + 1).min(im.nt),
-                );
-                let s = score[a0..b0]
-                    .iter()
-                    .copied()
-                    .fold(f32::NEG_INFINITY, f32::max);
-                if s.is_finite() {
-                    let n = null.nats(s) as f64;
-                    if n >= p.n_min {
-                        peaks.push((tau as u32, vote_value(p, n)));
+                // The ordered windows all have the original number of source-tone trials.
+                // A monotone queue gets their maxima in one pass through the shared rows.
+                maxima.clear();
+                let mut next = 0;
+                for (&shift, scores) in used.iter().zip(&mut shifted_scores) {
+                    let first = (lower + i32::from(shift)) as usize;
+                    while next < first + nf0 {
+                        while maxima.back().is_some_and(|&r| profile[r] <= profile[next]) {
+                            maxima.pop_back();
+                        }
+                        maxima.push_back(next);
+                        next += 1;
+                    }
+                    while maxima.front().is_some_and(|&r| r < first) {
+                        maxima.pop_front();
+                    }
+                    if let Some(&row) = maxima.front() {
+                        scores[tau] = profile[row];
                     }
                 }
             }
-            (Surface { null, peaks }, rows)
+            let shifted: Vec<Surface> = shifted_scores
+                .iter()
+                .map(|scores| surface_from_scores(im, p, scores))
+                .collect();
+            (surface_from_scores(im, p, &score), rows, shifted)
         })
         .collect::<Vec<_>>();
     let mut counts = vec![0u64; nf0];
-    for (_, rows) in &built {
+    for (_, rows, _) in &built {
         for (c, r) in counts.iter_mut().zip(rows) {
             *c += r;
         }
     }
-    let surfaces = built.into_iter().map(|(sf, _)| sf).collect();
+    let mut surfaces = Vec::with_capacity(specs.len());
+    let mut shifted = Vec::new();
+    for (tpl, (surface, _, others)) in built.into_iter().enumerate() {
+        surfaces.push(surface);
+        for (&shift, surface) in shifts[tpl].iter().zip(others) {
+            shifted.push(((tpl as u16, shift), surface));
+        }
+    }
     let tones = if p.tone_prior {
         TONE_TABLE
             .iter()
@@ -917,6 +1017,7 @@ fn build_bank(im: &CombImage, p: &MatchParams) -> Bank {
     };
     Bank {
         surfaces,
+        shifted,
         r0,
         nf0,
         tones,
@@ -1222,12 +1323,15 @@ struct Pass {
     /// Heard time less `t_base` (s).
     arrive: f32,
     tpl: u16,
+    /// Equivalent still-air tone relative to the physical source tone, in image rows.
+    tone_shift: i16,
 }
 
 /// Still-air bank speed, distance and heard-centre offset for a locally straight pass through
 /// a moving medium. Completing the quadratic in the wavefront travel time gives the same
-/// frequency curve, with emitted tone rescaled by `1 / (1 + w.v / (c² - w²))`; the bank already
-/// searches that tone. Its centre need not be the geometric CPA's reception time. Physical
+/// frequency curve, with emitted tone rescaled by `1 / (1 + w.v / (c² - w²))`; the stamped
+/// frequency shift lets the bank search the same physical source-tone range. Its centre
+/// need not be the geometric CPA's reception time. Physical
 /// range weights and the exact scorer's null calibration are left to their existing models.
 fn wind_bank_pass(rv: V3, vel: V3, prop: &Prop) -> Option<(f64, f64, f64)> {
     if !prop.c.is_finite()
@@ -1447,6 +1551,7 @@ fn stamp_track(
                     // both calm and windy passes must use this observer's actual path average,
                     // sampled only after the CPA survives the existing physical gates.
                     let (mut bank_v, mut bank_d, mut arrive) = (v * scale, d * scale, bt + d / c);
+                    let mut tone_shift = 0;
                     if let Some(atmo) = atmo {
                         let (lat, lon) = g.latlon(xx as usize, yy as usize);
                         let observer = g.enu.to_ecef(x);
@@ -1464,6 +1569,9 @@ fn stamp_track(
                                 continue;
                             };
                             (bank_v, bank_d, arrive) = (mapped_v, mapped_d, bt + heard);
+                            tone_shift =
+                                (-p.bins_per_octave * prop.source_tone_scale(vel).log2()).round()
+                                    as i16;
                         } else {
                             let scale = BASE_C / medium.c;
                             (bank_v, bank_d, arrive) = (v * scale, d * scale, bt + d / medium.c);
@@ -1482,6 +1590,7 @@ fn stamp_track(
                         Pass {
                             arrive: (arrive - t_base) as f32,
                             tpl: (tv * p.d_grid.len() + td) as u16,
+                            tone_shift,
                         },
                     ));
                 }
@@ -2665,8 +2774,11 @@ fn accumulate_votes(
     touched: &mut Vec<u32>,
 ) {
     for ps in passes {
+        let Some(surface) = bank.coarse_surface(ps) else {
+            continue;
+        };
         let base = t_base + ps.arrive as f64 - im.t0 - clock_lo;
-        for &(tau, val) in &bank.surfaces[ps.tpl as usize].peaks {
+        for &(tau, val) in &surface.peaks {
             let b = ((base - tau as f64 * im.dt) / im.dt).round();
             if b >= 0.0 && (b as usize) < acc.len() {
                 let b = b as usize;
@@ -2972,17 +3084,6 @@ pub fn run_with_check(
     let mut timings = Vec::new();
     let im = inp.image;
     let t = std::time::Instant::now();
-    let bank = build_bank(im, p);
-    timings.push(("bank".to_string(), t.elapsed().as_secs_f64()));
-    let npk: usize = bank.surfaces.iter().map(|s| s.peaks.len()).sum();
-    say(&format!(
-        "curve match: bank of {} paths over {} frames, {} rows of tone; {:.1} peaks per path",
-        bank.surfaces.len(),
-        im.nt,
-        bank.nf0,
-        npk as f64 / bank.surfaces.len().max(1) as f64
-    ));
-    let t = std::time::Instant::now();
     let g = make_grid(p, &inp.region, inp.dem);
     let (clat, clon) = inp.region.center();
     // windows of clock: 0 is the prior, the rest are decoys either side
@@ -2997,11 +3098,17 @@ pub fn run_with_check(
     let t_base = inp.start_lo;
     let sound = SoundTable::new(inp.atmo, clat, clon, span);
     let c_at = |t: f64| sound.at(t);
+    // Public callers may provide an image built at another frequency resolution.
+    // Quantize wind's constant offset on that image's lattice, as the bank does.
+    let stamp_params = MatchParams {
+        bins_per_octave: im.bpo,
+        ..p.clone()
+    };
     let mut stamped: Vec<(u32, Pass)> = inp
         .tracks
         .par_iter()
         .fold(Vec::new, |mut v, tr| {
-            stamp_track(tr, &g, p, &c_at, Some(inp.atmo), t_base, span, &mut v);
+            stamp_track(tr, &g, &stamp_params, &c_at, Some(inp.atmo), t_base, span, &mut v);
             v
         })
         .reduce(Vec::new, |mut a, mut b| {
@@ -3028,6 +3135,30 @@ pub fn run_with_check(
         sound.c.iter().copied().fold(f64::INFINITY, f64::min),
         sound.c.iter().copied().fold(f64::NEG_INFINITY, f64::max),
         n_lo + n_hi
+    ));
+    // Stamping identifies the wind offsets actually used by physical passes, including
+    // every decoy window. Build their surfaces once; each pass gets only its own offset.
+    let t = std::time::Instant::now();
+    let used: std::collections::BTreeSet<_> = passes
+        .iter()
+        .filter(|pass| pass.tone_shift != 0)
+        .map(|pass| (pass.tpl, pass.tone_shift))
+        .collect();
+    let used: Vec<_> = used.into_iter().collect();
+    let bank = build_bank_with_shifts(im, p, &used);
+    timings.push(("bank".to_string(), t.elapsed().as_secs_f64()));
+    let paths = bank.surfaces.len() + bank.shifted.len();
+    let npk: usize = bank
+        .surfaces
+        .iter()
+        .chain(bank.shifted.iter().map(|(_, surface)| surface))
+        .map(|s| s.peaks.len())
+        .sum();
+    say(&format!(
+        "curve match: bank of {paths} paths over {} frames, {} rows of source tone; {:.1} peaks per path",
+        im.nt,
+        bank.nf0,
+        npk as f64 / paths.max(1) as f64
     ));
     // votes: each peak of a pass implies one clock
     let t = std::time::Instant::now();
@@ -4561,6 +4692,7 @@ mod tests {
             r0: 0,
             nf0: 0,
             tones: Vec::new(),
+            shifted: Vec::new(),
         };
         // Exact nodes and clamped corners preserve their stored null bit for bit.
         for (v, d, i) in [
@@ -4622,6 +4754,7 @@ mod tests {
             r0: 0,
             nf0: 0,
             tones: Vec::new(),
+            shifted: Vec::new(),
         };
         for (v_grid, d_grid, v, d) in [
             (vec![80.0], vec![100.0, 1600.0], 2.0, 400.0),
@@ -4652,6 +4785,7 @@ mod tests {
             r0: 0,
             nf0: 0,
             tones: Vec::new(),
+            shifted: Vec::new(),
         };
         for (v, d) in [(80.0, 400.0), (2.0, 1e6), (1e6, 2.0)] {
             let n = bank.null_at(&p, v, d);
@@ -8291,6 +8425,308 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn shifted_bank_rows_match_direct_sweeps_without_changing_source_calibration() {
+        let p = MatchParams {
+            v_grid: vec![80.0, 210.0],
+            d_grid: vec![600.0],
+            ..Default::default()
+        };
+        let (nt, nu) = (181, 160);
+        let mut im = CombImage {
+            t0: 0.5,
+            dt: 1.0,
+            f_lo: 25.0,
+            bpo: 32.0,
+            nt,
+            nu,
+            comb: noise(nt * nu, 73, 1.0)
+                .into_iter()
+                .map(|x| x as f32)
+                .collect(),
+            frame_support: Some((0..nt).map(|t| !(60..100).contains(&t)).collect()),
+            whitened: None,
+        };
+        // Empty PCM frames cannot calibrate either the original or shifted nulls.
+        for t in 60..100 {
+            im.comb[t * nu..(t + 1) * nu].fill(0.0);
+        }
+        let used = [(0, -45), (0, -7), (0, 7), (1, 21), (1, 21)];
+        let original = build_bank(&im, &p);
+        let shifted = build_bank_with_shifts(&im, &p, &used);
+        assert_eq!((shifted.r0, shifted.nf0), (original.r0, original.nf0));
+        assert_eq!(shifted.tones, original.tones);
+        assert_eq!(shifted.shifted.len(), 4, "only observed pairs are retained");
+        for (a, b) in shifted.surfaces.iter().zip(&original.surfaces) {
+            assert_eq!(a.null.q50.to_bits(), b.null.q50.to_bits());
+            assert_eq!(a.null.beta.to_bits(), b.null.beta.to_bits());
+            assert_eq!(a.peaks, b.peaks);
+        }
+        for &((tpl, shift), ref actual) in &shifted.shifted {
+            let mut pth = path(&p, p.v_grid[tpl as usize], p.d_grid[0], im.dt, im.bpo);
+            let full = pth.iter().fold((0.0, 0.0), |(a, b), s| {
+                if s.approach {
+                    (a + s.w * s.w, b)
+                } else {
+                    (a, b + s.w * s.w)
+                }
+            });
+            for sample in &mut pth {
+                sample.dr += i32::from(shift);
+            }
+            let mut scratch = SweepBuffers::new(original.nf0);
+            let scores: Vec<_> = (0..nt)
+                .map(|tau| {
+                    sweep_tau(
+                        &im,
+                        &pth,
+                        tau as i64,
+                        original.r0,
+                        original.nf0,
+                        p.stat,
+                        &mut scratch,
+                        full,
+                        None,
+                    )
+                    .map_or(f32::NEG_INFINITY, |(score, _)| score)
+                })
+                .collect();
+            let expected = surface_from_scores(&im, &p, &scores);
+            // Splitting the row interval only changes floating-point weight summation.
+            // Scores and the fitted null remain within a few f32 accumulation roundoffs.
+            assert!((actual.null.q50 - expected.null.q50).abs() < 2e-5);
+            assert!((actual.null.beta - expected.null.beta).abs() < 2e-5);
+            assert_eq!(actual.peaks.len(), expected.peaks.len());
+            for (a, b) in actual.peaks.iter().zip(expected.peaks) {
+                assert_eq!(a.0, b.0);
+                assert!((a.1 - b.1).abs() < 2e-4, "{a:?} {b:?}");
+            }
+        }
+        assert_eq!(std::mem::size_of::<Pass>(), 8);
+    }
+
+    #[test]
+    fn wind_tone_boundaries_reach_exact_matching_from_physical_pcm() {
+        let (lat, lon, clock) = SCENE_AT;
+        let enu = Enu::new(lat, lon, 0.0);
+        let observer = enu.to_ecef([0.0, 0.0, MIC_HEIGHT_M]);
+        let medium = Medium {
+            c: BASE_C,
+            wind_e: 60.0,
+            wind_n: 0.0,
+        };
+        let prop = Prop::from_medium(&medium, &enu);
+        let mut tracks = vec![
+            scene_track(
+                [0.0, 6_000.0, 1_000.0 + MIC_HEIGHT_M],
+                [190.0, 0.0, 0.0],
+                150.0,
+                -150.0,
+                900.0,
+            ),
+            scene_track(
+                [0.0, -6_000.0, 1_000.0 + MIC_HEIGHT_M],
+                [-190.0, 0.0, 0.0],
+                500.0,
+                -150.0,
+                900.0,
+            ),
+        ];
+        let tones = [40.5, 348.0];
+        let mut mapped = Vec::new();
+        for (i, tr) in tracks.iter_mut().enumerate() {
+            tr.key = format!("tone-boundary-{i}");
+            tr.icao = tr.key.clone();
+            let cpa = tr
+                .cpa_near(observer, clock + [150.0, 500.0][i], 8.0)
+                .unwrap();
+            mapped.push(wind_bank_pass(cpa.rv, cpa.vel, &prop).unwrap());
+            let equivalent = tones[i] / prop.source_tone_scale(cpa.vel);
+            assert!(if i == 0 {
+                equivalent < 40.0
+            } else {
+                equivalent > 350.0
+            });
+        }
+        // Exact mapped shapes isolate source-tone support from speed/range quantization.
+        // Both curves are physical, with unchanged source limits and evidence thresholds.
+        let p = MatchParams {
+            harmonics: vec![(1, 1.0)],
+            v_grid: mapped.iter().map(|pass| pass.0).collect(),
+            d_grid: vec![mapped[0].1],
+            decoy_span_s: 0.0,
+            top_modes: 1,
+            refine_modes: 0,
+            ..Default::default()
+        };
+        let (sr, duration) = (2800.0, 720.0);
+        let mut pcm = noise((sr * duration) as usize, 42, 0.05);
+        for (tr, f0) in tracks.iter().zip(tones) {
+            let (mut phase, mut hint, mut warm) = (0.0, 0usize, None);
+            let (mut range, mut ratio) = (f64::INFINITY, 0.0);
+            for (i, value) in pcm.iter_mut().enumerate() {
+                if i % 400 == 0 {
+                    if let Some((te, r, q)) = tr.solve_emission_sweep(
+                        clock + i as f64 / sr,
+                        observer,
+                        &prop,
+                        warm,
+                        &mut hint,
+                        1e-5,
+                    ) {
+                        warm = Some(te);
+                        (range, ratio) = (r, q);
+                    } else {
+                        warm = None;
+                        ratio = 0.0;
+                    }
+                }
+                if ratio <= 0.0 {
+                    continue;
+                }
+                phase += std::f64::consts::TAU * f0 * ratio / sr;
+                // Moderate SNR keeps spectral leakage from supplying the old bank with
+                // an unrelated coarse seed outside the correct source-tone interval.
+                *value += 0.5 * 1000.0 / range * phase.sin();
+            }
+        }
+        let pcm: Vec<f32> = pcm.into_iter().map(|v| v as f32).collect();
+        let im = build_image(&pcm, sr as u32, &p).unwrap();
+        let atmo = UniformAtmosphere(medium);
+        let dem = FlatElevation(0.0);
+        // This is a candidate-recovery test at a known observer. A point region keeps
+        // any projected boundary fringe at that same observer, without an extra spatial fit.
+        let region = BBox::new(lat, lon, lat, lon);
+        let inp = MatchInputs {
+            image: &im,
+            tracks: &tracks,
+            region,
+            start_lo: clock,
+            start_hi: clock,
+            duration_s: duration,
+            catalog: (clock - 150.0, clock + 900.0),
+            dem: &dem,
+            fine_dem: &dem,
+            atmo: &atmo,
+        };
+        let g = make_grid(&p, &region, &dem);
+        let cell = g.inside.iter().position(|&inside| inside).unwrap() as u32;
+        for (i, &inside) in g.inside.iter().enumerate() {
+            if inside {
+                assert_eq!(g.latlon(i % g.ncols, i / g.ncols), (lat, lon));
+            }
+        }
+        let mut stamped = Vec::new();
+        for tr in &tracks {
+            stamp_track(
+                tr,
+                &g,
+                &p,
+                &|_| BASE_C,
+                Some(&atmo),
+                clock,
+                inp.catalog,
+                &mut stamped,
+            );
+        }
+        stamped.retain(|&(at, _)| at == cell);
+        assert_eq!(stamped.len(), 2);
+        assert!(stamped.iter().any(|(_, pass)| pass.tone_shift < 0));
+        assert!(stamped.iter().any(|(_, pass)| pass.tone_shift > 0));
+        let used: Vec<_> = stamped
+            .iter()
+            .map(|(_, pass)| (pass.tpl, pass.tone_shift))
+            .collect();
+        let original = build_bank(&im, &p);
+        let bank = build_bank_with_shifts(&im, &p, &used);
+        let mut old_votes = vec![0.0; 3];
+        let mut new_votes = vec![0.0; 3];
+        for (_, pass) in &stamped {
+            accumulate_votes(
+                &[Pass {
+                    tone_shift: 0,
+                    ..*pass
+                }],
+                &original,
+                &im,
+                clock,
+                clock,
+                &mut old_votes,
+                &mut Vec::new(),
+            );
+            accumulate_votes(
+                &[*pass],
+                &bank,
+                &im,
+                clock,
+                clock,
+                &mut new_votes,
+                &mut Vec::new(),
+            );
+        }
+        assert!(old_votes.iter().all(|&vote| vote == 0.0), "{old_votes:?}");
+        assert!(new_votes[0] > 0.0, "{new_votes:?}");
+        let keep: Vec<_> = tracks
+            .iter()
+            .enumerate()
+            .map(|(i, tr)| ExactTrack::new(i, tr))
+            .collect();
+        let before = score_exact(&inp, &p, &original, &keep, lat, lon, clock).unwrap();
+        let after = score_exact(&inp, &p, &bank, &keep, lat, lon, clock).unwrap();
+        assert_eq!(before.n_heard, 2, "{:?}", before.passes);
+        assert_eq!(before.evidence.to_bits(), after.evidence.to_bits());
+        assert_eq!(
+            serde_json::to_vec(&before.passes).unwrap(),
+            serde_json::to_vec(&after.passes).unwrap()
+        );
+        let result = run(&inp, &p, &|_| {});
+        let mode = result
+            .modes
+            .first()
+            .expect("both physical tones reach exact scoring");
+        eprintln!(
+            "wind boundary PCM: old votes {old_votes:?}, recovered {new_votes:?}; heard {}, evidence {}",
+            mode.n_heard, mode.evidence,
+        );
+        assert_eq!(mode.n_heard, 2, "{mode:?}");
+        assert!((mode.clock_unix - clock).abs() < 1e-6);
+        assert!(haversine_m(mode.lat, mode.lon, lat, lon) < 1.0);
+        assert!(!verdict(&result).is_some_and(|v| v.stands));
+        // The public image need not have the current parameters' frequency resolution.
+        let different_default = MatchParams {
+            bins_per_octave: 24.0,
+            ..p.clone()
+        };
+        let repeated = run(&inp, &different_default, &|_| {});
+        assert_eq!(
+            repeated.modes[0].evidence.to_bits(),
+            mode.evidence.to_bits()
+        );
+        for c in [BASE_C, 300.0] {
+            let calm = UniformAtmosphere(Medium {
+                c,
+                wind_e: 0.0,
+                wind_n: 0.0,
+            });
+            let mut plain = Vec::new();
+            for tr in &tracks {
+                stamp_track(
+                    tr,
+                    &g,
+                    &p,
+                    &|_| c,
+                    Some(&calm),
+                    clock,
+                    inp.catalog,
+                    &mut plain,
+                );
+            }
+            plain.retain(|&(at, _)| at == cell);
+            assert_eq!(plain.len(), 2);
+            assert!(plain.iter().all(|(_, pass)| pass.tone_shift == 0));
         }
     }
 

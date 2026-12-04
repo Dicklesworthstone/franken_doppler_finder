@@ -529,6 +529,14 @@ in `crates/fdop-core/src/curvematch.rs`:
   A retained CPA queries the atmosphere at that observer and the actual source/receiver heights.
   In wind, its locally straight frequency curve is mapped to the existing bank's equivalent
   speed, distance and heard centre; correcting travel time alone would leave the wrong shape.
+  Its coarse lookup also shifts the physical source-tone interval into that equivalent
+  curve's frequency rows. A valid source tone near either end of the default 40–350 Hz
+  interval can otherwise leave the unshifted bank before exact scoring. Each pass uses
+  its own quantized wind offset and the original number of source-tone rows, with a null
+  calibrated for that lookup. Required offsets are collected across both real and decoy
+  passes; extra frequency rows are shared across offsets of the same shape. The original
+  source-tone histogram, type prior and exact-score null remain unchanged, and calm paths
+  retain their original coarse surfaces. Quantization uses the supplied image's resolution.
   Calm paths use that observer's sound speed for both bank geometry and arrival time, so a
   regional reference column cannot select another template or shift the recording clock.
   This mapping changes which supported candidates reach exact scoring; exact trajectory
@@ -2981,13 +2989,17 @@ at 100 m spacing (1,370 retained), and 3.885 s to 62.2 ms at 1 km spacing (16,00
 Both outputs matched exactly. These are single-trial deduplication measurements, not total search
 timings; real-recording runtime has not been remeasured.
 
-The independent curve match now has 221 default bank paths (13 speeds across 17 distances) and
+The independent curve match now has 221 default speed/distance shapes (13 speeds across 17 distances) and
 279 received-frequency rows at 4 kHz input. The previous counts were 187 paths and 238 rows.
 Supporting faster and higher received tones therefore adds bank work and retained image storage.
 Its per-tone boundary handling reuses scratch buffers, adds each clipped coverage interval in constant
 time, and keeps the original scalar normalization when every tone fits. Runtime and peak memory have
 not been remeasured. Additional bank rows also change the tone-prior histogram, so field grades need
 replay even though real and decoy searches share the scorer and the acceptance thresholds are unchanged.
+Windy runs additionally retain coarse surfaces for the frequency offsets actually used by
+their stamped passes. They share the evaluated frequency rows for each shape, and each pass
+still occupies eight bytes. Score and peak storage grow with the distinct shape/offset pairs;
+runtime and peak memory for this recovery have not been measured on real recordings.
 
 Weather retrieval overlaps audio analysis. Before choosing the ADS-B footprint, the pipeline waits up to 190 s for weather:
 the preferred source's 40 s request allowance plus the previous 150 s allowance for fallbacks. Usable hourly
@@ -2995,7 +3007,12 @@ surface weather or radiosonde profiles are retained as they arrive; updates do n
 Each usable radiosonde response publishes an immutable upper-air profile before requests for later
 soundings or other stations finish. These provisional profiles explicitly warn that retrieval is still
 in progress and include only the accepted soundings; invalid responses publish nothing.
-If both fallback sources finish, their final combined profile is used. If retrieval times out or stops early,
+As soon as hourly surface observations and any usable soundings are available, the published
+profile combines them with the final model's 1,500 m boundary-layer adjustment. Later sounding
+updates retain those surface observations, and publication is ordered so an older unadjusted
+profile cannot replace the combination. This works in either arrival order while further
+sounding requests remain unfinished. If both fallback sources finish, their final combined
+profile is used. If retrieval times out or stops early,
 the best received profile survives, with winds aloft preferred over surface-only data and warnings describing
 what is missing. The 15 °C standard atmosphere is used only when no usable profile has arrived.
 An unfinished fetch keeps `weather_fetch_s` unavailable even when a provisional profile is usable.
@@ -3008,6 +3025,23 @@ second weather wait; a larger footprint can require another archive download.
 ---
 
 ## Testing
+
+### Wind-shifted curve tones and progressive weather
+
+Both new curve regressions passed in a native build of the actual curve matcher, trajectory,
+physics and spectrogram modules with pinned dependencies and unrelated tests disabled.
+The physical PCM case retains two source tones near the supported frequency boundaries
+that produced no coarse candidate before wind correction. It reaches the same exact
+two-pass evidence and pass details at a known observer, preserves calm behavior and image
+resolution handling, and still refuses to assert confidence without enough decoys.
+The sweep regression checks clipped bands, empty frames and unchanged original calibration.
+This establishes candidate recovery, not independent spatial accuracy or field performance.
+
+All nine related weather coordinator tests also passed with unchanged source/test bodies
+and the real atmosphere implementation. They include both source arrival orders, held
+sounding completion, later updates, certified bounds, preferred-source and failure controls.
+Full data/HTTP integration, workspace checks, release selftest and recording replays remain
+outstanding; the complete core test harness exceeded the shared host's resources.
 
 ### Retain turns restored by overlapping cached telemetry
 
@@ -3038,11 +3072,12 @@ later; retaining that alternative must not suppress recovery near the original o
 Controls cover reflected geometry, local/Unix epochs, reversed join order and exhausted
 budgets. This is a physical component regression, not a full pipeline replay.
 
-Independent source review, changed-hunk formatting and diff checks passed. Full and
-focused component builds were killed before a test binary completed; a smaller retry
-was blocked by an executor disconnect. No new native test pass is claimed. The workspace
-format check reports existing differences; Clippy, the workspace suite, release selftest
-and reference/wrong-date/field replays remain outstanding.
+Independent source review, changed-hunk formatting and diff checks passed. The physical
+regression also passed in a pinned native build retaining all production modules and
+fixtures while disabling unrelated test entry points. Earlier full test-harness builds
+were killed by the shared host's resource limit. The workspace format check reports
+existing differences; Clippy, the full workspace suite, release selftest and
+reference/wrong-date/field replays remain outstanding.
 
 ### Recover a supported recording clock between the quick search's proposals
 

@@ -19,6 +19,50 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+### Carry windy source tones through the coarse curve search
+
+The direct curve match now carries each admitted pass's constant wind-dependent tone
+offset into its coarse lookup. The old bank mapped wind into speed, distance and heard
+centre but searched the unshifted source-tone rows; valid physical tones near either
+frequency limit could disappear before exact scoring. A pass now uses its own quantized
+offset with the original source-tone row count and a separately calibrated coarse null.
+Only shape/offset pairs used by real or decoy passes are retained. Additional frequency
+rows are swept once per shape and shared through sliding interval maxima. The pass remains
+eight bytes; exact nulls, physical source rows, type priors and confidence gates are unchanged.
+Stamping uses the supplied image's frequency resolution.
+
+Two regressions cover direct sweep equivalence through clipped bands and empty frames,
+unchanged original calibration, and physical PCM from two opposite-heading flyovers with
+source tones near both supported boundaries. The PCM test checks recovery from absent
+coarse votes into the same two-pass exact score, calm-air controls and an image-resolution
+mismatch. Both strict regressions passed natively with the actual curve matcher, trajectory,
+physics and spectrogram modules, real pinned dependencies and only unrelated tests disabled.
+The physical scene uses the default time resolution and a fixed moderate signal level;
+original votes are zero, both flyovers are recovered, and exact evidence and pass details
+remain identical. This establishes candidate recovery at a known observer, not independent
+spatial accuracy. Independent source reviews and changed-hunk formatting passed. Full
+workspace checks, release selftest and recording replays remain outstanding after resource
+failures in the full test harness. No field or performance result is claimed.
+
+### Combine received weather before the fallback deadline
+
+Progressive radiosonde updates now retain accepted hourly surface observations and publish
+their existing boundary-layer temperature adjustment as soon as both ingredients arrive.
+Previously the pipeline preferred an upper-air snapshot over a later surface-only result,
+so a stalled subsequent sounding request could leave the search using unadjusted weather
+despite having already received both sources. One coordinator orders publications and keeps
+the surface adjustment through later sounding updates. Final source preference, warnings,
+the 1,500 m adjustment depth and certified physical bounds retain their existing models.
+
+The deterministic regression holds final sounding completion behind a channel, exercises
+both arrival orders and another sounding update, and compares each combination with the
+existing physical atmosphere. It checks a greater-than-1 m/s recovered sound-speed change,
+certified bounds and source warnings. All nine related native coordinator tests passed,
+using unchanged production/test bodies and the real pinned atmosphere dependency. These
+include preferred-source, arrival-order, failed-publication, final-composition and warning
+controls. Independent source review, changed-hunk formatting and diff checks passed.
+Full data/HTTP integration and recording replays remain unverified. No field-accuracy claim is made.
+
 ### Retain turns restored by overlapping cached telemetry
 
 Deferred aircraft selection now accounts for duplicate reconciliation inside overlapping
@@ -47,11 +91,12 @@ Physical scoring, confidence thresholds and existing candidates are unchanged.
 The physical raw-join regression adds a second supported intersection for the same two
 tracks, with a clock ten seconds later, and checks recovery of the original location.
 It covers reflected geometry, local/Unix epochs, reversed join order and exhausted budgets.
-Independent source review, changed-hunk formatting and diff checks passed. Dependency
-builds and a focused native search-component build were killed before test execution;
-a smaller preparation retry was blocked by the executor outage. Workspace formatting
-reports existing differences. Clippy, the workspace suite, release selftest and recording
-replays remain outstanding. The new test is component coverage, not a field result.
+Independent source review, changed-hunk formatting and diff checks passed. The regression
+subsequently passed in a pinned native harness retaining every production module and
+fixture while disabling unrelated test entry points. Earlier full harness builds were
+killed by the shared host's resource limit. Workspace formatting reports existing
+differences. Clippy, the full workspace suite, release selftest and recording replays
+remain outstanding. The new test is component coverage, not a field result.
 
 ### Recover supported shared clocks missed by the quick search's proposals
 
