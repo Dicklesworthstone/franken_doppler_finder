@@ -291,7 +291,10 @@ struct AircraftBounds {
     t1: f64,
     bbox: BBox,
     uncertain: bool,
-    // Only original leg boundaries can form a new segment when stores merge.
+    max_motion_mps: f64,
+    overlapping_stores: bool,
+    // Original boundaries describe disjoint-store joins and identify overlap
+    // where duplicate reconciliation can also restore an interior turn.
     // Retain two reports per leg, not its full point arrays.
     starts: Vec<TrackPoint>,
     ends: Vec<TrackPoint>,
@@ -309,6 +312,8 @@ impl Default for AircraftBounds {
                 f64::NEG_INFINITY,
             ),
             uncertain: false,
+            max_motion_mps: 0.0,
+            overlapping_stores: false,
             starts: Vec::new(),
             ends: Vec::new(),
         }
@@ -317,6 +322,10 @@ impl Default for AircraftBounds {
 
 impl AircraftBounds {
     fn extend(&mut self, other: &Self) {
+        self.overlapping_stores = self.overlapping_stores
+            || other.overlapping_stores
+            || overlapping_flight_spans(&self.starts, &self.ends, &other.starts, &other.ends);
+        self.max_motion_mps = self.max_motion_mps.max(other.max_motion_mps);
         self.t0 = self.t0.min(other.t0);
         self.t1 = self.t1.max(other.t1);
         self.bbox = self.bbox.union(&other.bbox);
@@ -331,26 +340,78 @@ impl AircraftBounds {
     }
 
     fn overlaps(&self, spec: &IngestSpec) -> bool {
+        let mut bbox = self.bbox;
+        if self.overlapping_stores && self.max_motion_mps > 0.0 {
+            // Duplicate selection can replace stale positions or recover a missing
+            // velocity inside either leg. The resulting short-turn adjacency need
+            // not be an original endpoint pair. Bound every eligible Bezier control
+            // by the same <30 s * speed / 3 envelope as reported_turn_bounds, using
+            // its conservative WGS84 degree and poleward longitude conversion.
+            // Compute this only for selection: nested unions must never compound it.
+            let pad = (30.0 * self.max_motion_mps / 3.0 / 110_000.0).next_up();
+            bbox.south = (bbox.south - pad).next_down().max(-90.0);
+            bbox.north = (bbox.north + pad).next_up().min(90.0);
+            let poleward = bbox.south.abs().max(bbox.north.abs());
+            let lon_pad = pad / poleward.to_radians().cos();
+            if poleward >= 90.0 || lon_pad >= 180.0 {
+                (bbox.west, bbox.east) = (-180.0, 180.0);
+            } else {
+                bbox.west = (bbox.west - lon_pad).next_down();
+                bbox.east = (bbox.east + lon_pad).next_up();
+            }
+        }
         self.uncertain
             || (bounds_overlap_axis(self.t0, self.t1, spec.t_start, spec.t_end)
                 && bounds_overlap_axis(
-                    self.bbox.south,
-                    self.bbox.north,
+                    bbox.south,
+                    bbox.north,
                     spec.bbox.south,
                     spec.bbox.north,
                 )
                 // A short segment can wrap across the dateline instead of taking the
                 // ordinary longitude interval. Keep that aircraft at any longitude.
-                && (self.bbox.east - self.bbox.west > 180.0
+                && (bbox.east - bbox.west > 180.0
                     || [-360.0, 0.0, 360.0].into_iter().any(|shift| {
                         bounds_overlap_axis(
-                            self.bbox.west,
-                            self.bbox.east,
+                            bbox.west,
+                            bbox.east,
                             spec.bbox.west + shift,
                             spec.bbox.east + shift,
                         )
                     })))
     }
+}
+
+/// Only actual leg spans can reconcile, not the empty time between separate visits.
+/// Prefix maxima allow overlaps to be checked without a quadratic visit comparison.
+fn overlapping_flight_spans(
+    starts: &[TrackPoint],
+    ends: &[TrackPoint],
+    other_starts: &[TrackPoint],
+    other_ends: &[TrackPoint],
+) -> bool {
+    if starts.is_empty() || other_starts.is_empty() {
+        return false;
+    }
+    let mut spans: Vec<_> = other_starts
+        .iter()
+        .zip(other_ends)
+        .filter(|(a, b)| a.t.is_finite() && b.t.is_finite() && a.t <= b.t)
+        .map(|(a, b)| (a.t, b.t))
+        .collect();
+    spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut end = f64::NEG_INFINITY;
+    for span in &mut spans {
+        end = end.max(span.1);
+        span.1 = end;
+    }
+    starts.iter().zip(ends).any(|(a, b)| {
+        if !a.t.is_finite() || !b.t.is_finite() || a.t > b.t {
+            return false;
+        }
+        let hi = spans.partition_point(|s| s.0 <= b.t + crate::build::DEDUPE_S);
+        hi > 0 && spans[hi - 1].1 >= a.t - crate::build::DEDUPE_S
+    })
 }
 
 fn reported_turn_bounds(a: &TrackPoint, b: &TrackPoint) -> Option<BBox> {
@@ -426,6 +487,14 @@ fn include_leg_bounds(bounds: &mut HashMap<String, AircraftBounds>, leg: &Flight
         b.bbox.north = b.bbox.north.max(p.lat);
         b.bbox.west = b.bbox.west.min(p.lon);
         b.bbox.east = b.bbox.east.max(p.lon);
+        if p.flags & fdop_types::store::pt_flags::STALE == 0
+            && p.gs_mps.is_finite()
+            && p.gs_mps > 0.0
+            && p.gs_mps as f64 <= fdop_types::C_SOUND
+            && p.track_deg.is_finite()
+        {
+            b.max_motion_mps = b.max_motion_mps.max(p.gs_mps as f64);
+        }
     }
     // The deferred read must retain the same reported turns as the final store
     // crop. Endpoint-only summaries would discard their aircraft before loading.
@@ -8785,6 +8854,225 @@ mod tests {
     }
 
     #[test]
+    fn overlapping_cached_days_recover_turns_from_interior_duplicate_motion() {
+        use fdop_types::geo::{Enu, add, ecef_to_geodetic, scale, sub};
+        use fdop_types::store::pt_flags;
+
+        let (lat, lon) = (40.876466, -73.524951);
+        let midnight = fdop_types::time::unix_from_utc(2026, 9, 9, 0, 0, 0.0);
+        let frame = Enu::new(lat, lon, 0.0);
+        let states: Vec<_> = [-16.0_f64, -14.0, 14.0, 16.0]
+            .into_iter()
+            .map(|t| {
+                let angle = 0.05 * t;
+                let p = frame.to_ecef([1800.0 * angle.sin(), 1800.0 * angle.cos(), 1200.0]);
+                let v = frame.vec_to_ecef([90.0 * angle.cos(), -90.0 * angle.sin(), 0.0]);
+                let (la, lo, altitude) = ecef_to_geodetic(p);
+                let local = Enu::new(la, lo, 0.0).vec_from_ecef(v);
+                (
+                    TrackPoint {
+                        t: midnight + t,
+                        lat: la,
+                        lon: lo,
+                        alt_m: altitude as f32,
+                        gs_mps: local[0].hypot(local[1]) as f32,
+                        track_deg: local[0].atan2(local[1]).to_degrees() as f32,
+                        vrate_mps: local[2] as f32,
+                        alt_src: alt_src::GEOM,
+                        flags: 0,
+                    },
+                    p,
+                    v,
+                )
+            })
+            .collect();
+        let midpoint = add(
+            scale(add(states[1].1, states[2].1), 0.5),
+            scale(sub(states[1].2, states[2].2), 28.0 / 8.0),
+        );
+        let (query_lat, query_lon, _) = ecef_to_geodetic(midpoint);
+        let want = IngestSpec {
+            bbox: BBox::new(
+                query_lat - 0.000_01,
+                query_lon - 0.000_01,
+                query_lat + 0.000_01,
+                query_lon + 0.000_01,
+            ),
+            t_start: midnight - 1.0,
+            t_end: midnight + 1.0,
+            geoid_n_m: 0.0,
+            keep_unknown: true,
+            include_jets: false,
+        };
+        let cache = local_archive_fixture_dir("duplicate-turn");
+        for missing in ["speed", "heading", "stale"] {
+            let stores: Vec<_> = (0..2)
+                .map(|i| {
+                    let day = (2026, 9, 8 + i as u32);
+                    let start = midnight + (i as f64 - 1.0) * 86_400.0;
+                    // The next UTC archive contributes only a duplicate of an interior
+                    // report. Neither original leg endpoint can expose the restored turn.
+                    let mut points: Vec<_> = if i == 0 {
+                        states.iter().map(|s| s.0).collect()
+                    } else {
+                        vec![states[1].0]
+                    };
+                    if i == 0 {
+                        match missing {
+                            "speed" => points[1].gs_mps = f32::NAN,
+                            "heading" => points[1].track_deg = f32::NAN,
+                            "stale" => points[1].flags |= pt_flags::STALE,
+                            _ => unreachable!(),
+                        }
+                    }
+                    TrackStore {
+                        meta: StoreMeta {
+                            version: 1,
+                            bbox: BBox::new(lat - 0.1, lon - 0.1, lat + 0.1, lon + 0.1),
+                            t_start: start - DAY_CACHE_PAD_S,
+                            t_end: start + 86_400.0 + DAY_CACHE_PAD_S,
+                            geoid_n_m: 0.0,
+                            sources: vec![crate::adsblol::tag_for(
+                                day.0,
+                                day.1,
+                                day.2,
+                                Feed::Prod,
+                                0,
+                            )],
+                            stats: serde_json::json!({
+                                "midnight_context": day_context(day),
+                                "files": 1, "parse_errors": 0, "include_jets": false,
+                            }),
+                            created_unix: start,
+                        },
+                        legs: vec![FlightLeg {
+                            key: format!("000001_day{i}"),
+                            icao: "000001".into(),
+                            reg: String::new(),
+                            typ: "PC12".into(),
+                            engine: EngineClass::Turboprop,
+                            source: "prod".into(),
+                            points,
+                        }],
+                    }
+                })
+                .collect();
+            let expected = merge_stores(stores.clone(), DAY_JOIN_GAP_S).into_filtered(
+                &want.bbox,
+                want.t_start,
+                want.t_end,
+            );
+            assert_eq!(
+                expected.legs.len(),
+                1,
+                "{missing}: full merge recovers the turn"
+            );
+            assert_eq!(expected.legs[0].points.len(), 4);
+            assert_same_legs(
+                &expected.legs,
+                &merge_stores(
+                    vec![TrackStore {
+                        meta: stores[0].meta.clone(),
+                        legs: vec![FlightLeg {
+                            points: states.iter().map(|s| s.0).collect(),
+                            ..stores[0].legs[0].clone()
+                        }],
+                    }],
+                    DAY_JOIN_GAP_S,
+                )
+                .into_filtered(&want.bbox, want.t_start, want.t_end)
+                .legs,
+            );
+            let paths: Vec<_> = stores
+                .iter()
+                .enumerate()
+                .map(|(i, store)| {
+                    day_dir(&cache, (2026, 9, 8 + i as u32))
+                        .join(format!("prod_{}.fdtrk", bbox_key(&store.meta.bbox).1))
+                })
+                .collect();
+            let published: Vec<_> = stores
+                .iter()
+                .zip(&paths)
+                .map(|(store, path)| {
+                    let cached = CachedDay::publish(store.clone(), path).unwrap();
+                    assert!(!cached.bounds["000001"].overlaps(&want));
+                    cached
+                })
+                .collect();
+            let check = |cached| {
+                let selected = load_selected_stores(cached, &want).unwrap();
+                let actual = merge_stores(selected, DAY_JOIN_GAP_S).into_filtered(
+                    &want.bbox,
+                    want.t_start,
+                    want.t_end,
+                );
+                assert_same_legs(&actual.legs, &expected.legs);
+            };
+            check(published);
+            for reverse in [false, true] {
+                let mut cached: Vec<_> =
+                    paths.iter().map(|p| CachedDay::scan(p).unwrap()).collect();
+                if reverse {
+                    cached.reverse();
+                }
+                check(cached);
+            }
+            let got = fetch_window(
+                &want,
+                &cache,
+                &FetchOptions {
+                    offline: true,
+                    include_mlat: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(got.meta.stats["cache_hits"], 2);
+            assert_same_legs(&got.legs, &expected.legs);
+
+            // Conservative selection cannot fabricate a missing motion observation.
+            let mut unsupported = stores.clone();
+            unsupported[1].legs[0].points[0].flags |= pt_flags::STALE;
+            let full = merge_stores(unsupported.clone(), DAY_JOIN_GAP_S).into_filtered(
+                &want.bbox,
+                want.t_start,
+                want.t_end,
+            );
+            assert!(
+                full.legs.is_empty(),
+                "{missing}: a stale donor cannot restore the turn"
+            );
+            let cached = unsupported
+                .into_iter()
+                .enumerate()
+                .map(|(i, store)| {
+                    CachedDay::publish(
+                        store,
+                        &cache.join(format!("unsupported-{missing}-{i}.fdtrk")),
+                    )
+                    .unwrap()
+                })
+                .collect();
+            let got = merge_stores(load_selected_stores(cached, &want).unwrap(), DAY_JOIN_GAP_S)
+                .into_filtered(&want.bbox, want.t_start, want.t_end);
+            assert_same_legs(&got.legs, &full.legs);
+
+            let distant = IngestSpec {
+                bbox: BBox::new(lat + 0.5, lon, lat + 0.6, lon + 0.1),
+                ..want
+            };
+            let cached = paths.iter().map(|p| CachedDay::scan(p).unwrap()).collect();
+            assert!(
+                load_selected_stores(cached, &distant)
+                    .unwrap()
+                    .iter()
+                    .all(|s| s.legs.is_empty())
+            );
+        }
+    }
+
+    #[test]
     fn cached_subset_matches_the_full_cross_day_merge_and_metadata() {
         let (mut spec, original) = cached_subset_fixture();
         let nonce = std::time::SystemTime::now()
@@ -9047,6 +9335,132 @@ mod tests {
             assert_eq!(got.meta.t_start, expected.meta.t_start);
             assert_eq!(got.meta.t_end, expected.meta.t_end);
             assert_eq!(got.meta.geoid_n_m, expected.meta.geoid_n_m);
+        }
+    }
+
+    #[test]
+    fn reconciled_turn_envelopes_cover_poles_datelines_and_nested_summaries() {
+        let (spec, stores) = cached_subset_fixture();
+        for latitude in [0.0, 80.0, -80.0, 89.999] {
+            for longitude in [0.0, 179.999, -179.999] {
+                for speed in [1.0, 90.0, fdop_types::C_SOUND] {
+                    let mut original = stores[0].legs[0].clone();
+                    original.points = [0.0, 30.0_f64.next_down()]
+                        .into_iter()
+                        .map(|t| TrackPoint {
+                            t,
+                            lat: latitude,
+                            lon: longitude,
+                            alt_m: 1200.0,
+                            gs_mps: speed as f32,
+                            track_deg: if t == 0.0 { 0.0 } else { 90.0 },
+                            vrate_mps: 0.0,
+                            alt_src: alt_src::GEOM,
+                            flags: 0,
+                        })
+                        .collect();
+                    // Each original catalogue has an incomplete pair; their exact
+                    // duplicate observations can restore both reported velocities.
+                    let summarize = |missing: usize| {
+                        let mut leg = original.clone();
+                        leg.points[missing].gs_mps = f32::NAN;
+                        let mut all = HashMap::new();
+                        include_leg_bounds(&mut all, &leg);
+                        all.remove(&leg.icao).unwrap()
+                    };
+                    let expected = BBox::reported_turn_bounds(
+                        (0.0, latitude, longitude),
+                        (30.0_f64.next_down(), latitude, longitude),
+                        (speed, speed),
+                        (0.0, 90.0),
+                    )
+                    .unwrap();
+                    let mut combined = summarize(0);
+                    combined.extend(&summarize(1));
+                    assert!(combined.overlapping_stores);
+                    let mut nested = AircraftBounds::default();
+                    nested.extend(&combined);
+                    nested.extend(&summarize(0));
+                    // Aggregation preserves the unexpanded envelope; a third copy
+                    // or a nested regional summary must not add another motion pad.
+                    assert_eq!(combined.bbox, nested.bbox);
+                    assert_eq!(combined.max_motion_mps, nested.max_motion_mps);
+                    let probes: Vec<_> = [expected.south, expected.north]
+                        .into_iter()
+                        .flat_map(|lat| {
+                            [expected.west, expected.east].into_iter().map(move |lon| {
+                                let lon = if lon > 180.0 {
+                                    lon - 360.0
+                                } else if lon < -180.0 {
+                                    lon + 360.0
+                                } else {
+                                    lon
+                                };
+                                IngestSpec {
+                                    bbox: BBox::new(lat, lon, lat, lon),
+                                    t_start: 1.0,
+                                    t_end: 29.0,
+                                    ..spec
+                                }
+                            })
+                        })
+                        .collect();
+                    for probe in &probes {
+                        assert!(
+                            combined.overlaps(probe),
+                            "{latitude}/{longitude}/{speed}: {:?}",
+                            probe.bbox
+                        );
+                        assert!(nested.overlaps(probe));
+                    }
+                    let mut separate = summarize(1);
+                    separate.t0 += 100.0;
+                    separate.t1 += 100.0;
+                    for point in separate.starts.iter_mut().chain(&mut separate.ends) {
+                        point.t += 100.0;
+                    }
+                    let mut disjoint = summarize(0);
+                    disjoint.extend(&separate);
+                    assert!(!disjoint.overlapping_stores);
+                    assert!(!disjoint.overlaps(&probes[0]));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn overlap_detection_uses_actual_visits_and_duplicate_proximity() {
+        let (_, stores) = cached_subset_fixture();
+        let point = stores[0].legs[0].points[0];
+        let spans = |pairs: &[(f64, f64)]| -> (Vec<TrackPoint>, Vec<TrackPoint>) {
+            pairs
+                .iter()
+                .map(|&(start, end)| {
+                    (
+                        TrackPoint { t: start, ..point },
+                        TrackPoint { t: end, ..point },
+                    )
+                })
+                .unzip()
+        };
+        let (starts, ends) = spans(&[(100.0, 120.0), (0.0, 80.0), (20.0, 30.0)]);
+        for (a, b, overlaps) in [
+            (40.0, 50.0, true),
+            (90.0, 95.0, false),
+            (80.03125, 80.03125, true),
+            (80.0625, 80.0625, false),
+            (-1.0, -0.0625, false),
+            (120.03125, 125.0, true),
+        ] {
+            let (query_starts, query_ends) = spans(&[(a, b)]);
+            assert_eq!(
+                overlapping_flight_spans(&starts, &ends, &query_starts, &query_ends),
+                overlaps
+            );
+            assert_eq!(
+                overlapping_flight_spans(&query_starts, &query_ends, &starts, &ends),
+                overlaps
+            );
         }
     }
 
