@@ -2316,10 +2316,28 @@ mod tests {
                 assert_same_legs(&got.legs, &expected.legs);
                 assert_eq!(std::fs::read(&path).unwrap(), original);
 
+                // Raw reports remain available for another feed to supply the missing
+                // endpoint vector. Until that happens, the final crop keeps its original
+                // complete-turn requirement and the stored telemetry stays unavailable.
+                for field in [4, 5] {
+                    let mut partial = rows.clone();
+                    partial[1][field] = serde_json::Value::Null;
+                    let retained = read(&partial, &want);
+                    assert_eq!(retained.1.points_kept, 4);
+                    assert_eq!(
+                        serde_json::to_value(&retained.0).unwrap(),
+                        serde_json::to_value(&read(&partial, &full_spec).0).unwrap()
+                    );
+                    let unresolved = build_day_store(vec![retained], &want, vec![], day_context(day));
+                    assert!(
+                        unresolved
+                            .filtered(&want.bbox, want.t_start, want.t_end)
+                            .legs
+                            .is_empty()
+                    );
+                }
                 for failure in [
                     "stale",
-                    "speed",
-                    "heading",
                     "supersonic",
                     "straight",
                     "gap",
@@ -2329,8 +2347,6 @@ mod tests {
                     let mut refused = rows.clone();
                     match failure {
                         "stale" => refused[1][6] = serde_json::json!(9),
-                        "speed" => refused[1][4] = serde_json::Value::Null,
-                        "heading" => refused[1][5] = serde_json::Value::Null,
                         "supersonic" => {
                             refused[1][4] = serde_json::json!(
                                 (fdop_types::C_SOUND + 1.0) / fdop_types::KT_TO_MPS

@@ -1922,7 +1922,13 @@ Fresh reports with finite subsonic speeds and changing headings now retain a sur
 envelope over intervals shorter than 30 seconds, using the endpoint Hermite controls' possible reach.
 Raw ingestion, cached-aircraft selection and final store cropping use the same envelope. This keeps
 original observations for the normal track validation; it does not certify a crossing or bound arbitrary
-inferred motion. Stale or incomplete motion and longer gaps retain their previous selection behavior.
+inferred motion. Before feeds are merged, raw ingestion also retains a candidate supported by one
+complete observed endpoint vector when the other endpoint lacks speed or heading. Its additional
+reach uses only the available endpoint's observed speed and the same sub-30-second interval. The
+missing components remain missing until a fresh, agreeing duplicate actually supplies them; the
+unchanged final store crop still requires supported motion. This lets complementary feeds preserve
+a turn that each would otherwise discard before reconciliation. Invalid present motion, stale
+reports, original flight breaks and longer gaps retain their existing exclusions.
 Ingestion does not infer a crossing across a ground report or restart marker;
 cached-window slicing does not cross stored flight-leg boundaries. Separate retained sections remain
 separate legs, so filtering cannot invent a straight chord through discarded reports. Two neighbouring
@@ -1930,7 +1936,7 @@ samples on each side still anchor interpolation, and the track model's existing 
 still apply. No positions are invented. Older narrow caches that already discarded an aircraft need fresh ingestion to recover it;
 the fix can use bracketing
 samples in an existing wider cache, but cannot restore samples absent from the stored data.
-Raw checkpoints from the older retention policy are no longer reused; fresh ingestion creates version 2
+Raw checkpoints from the older retention policies are no longer reused; fresh ingestion creates version 3
 checkpoints. Completed processed stores remain usable, including their existing missing-report limitations.
 
 `locate` and `fetch` reuse the agreed NGS geoid height cached for the region's centre in both online and

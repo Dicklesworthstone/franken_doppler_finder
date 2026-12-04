@@ -26,7 +26,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Bump when ingest semantics or the private encoding change.
-const VERSION: u8 = 2;
+/// Version 3 retains short-turn candidates supported by a single observed endpoint
+/// before complementary feeds can restore the other endpoint's missing motion.
+const VERSION: u8 = 3;
 
 #[derive(Serialize, Deserialize, PartialEq)]
 struct Identity {

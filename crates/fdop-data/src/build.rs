@@ -2358,6 +2358,160 @@ mod tests {
     }
 
     #[test]
+    fn narrow_raw_crops_keep_complementary_observed_turn_motion() {
+        use fdop_types::BBox;
+        use fdop_types::geo::{Enu, add, ecef_to_geodetic, scale, sub};
+
+        let enu = Enu::new(0.0, 0.0, 0.0);
+        let sample = |theta: f64, dt: f64| {
+            let position = enu.to_ecef([1800.0 * theta.sin(), 1800.0 * theta.cos(), 1000.0]);
+            let velocity = enu.vec_to_ecef([90.0 * theta.cos(), -90.0 * theta.sin(), 0.0]);
+            let (lat, lon, height) = ecef_to_geodetic(position);
+            let local = Enu::new(lat, lon, 0.0).vec_from_ecef(velocity);
+            let row = serde_json::json!([
+                70_000.0 + dt,
+                lat,
+                lon,
+                height / fdop_types::FT_TO_M,
+                local[0].hypot(local[1]) / fdop_types::KT_TO_MPS,
+                local[0].atan2(local[1]).to_degrees().rem_euclid(360.0),
+                8,
+                0,
+                null,
+                "adsb_icao"
+            ]);
+            (row, position, velocity)
+        };
+        let (a, pa, va) = sample(-0.7, 0.0);
+        let (b, pb, vb) = sample(0.7, 28.0);
+        let midpoint = add(scale(add(pa, pb), 0.5), scale(sub(va, vb), 28.0 / 8.0));
+        let (lat, lon, _) = ecef_to_geodetic(midpoint);
+        let wide = IngestSpec {
+            bbox: BBox::new(-0.1, -0.1, 0.1, 0.1),
+            t_start: T0 + 70_000.0,
+            t_end: T0 + 70_028.0,
+            geoid_n_m: 0.0,
+            ..spec()
+        };
+        let narrow = IngestSpec {
+            bbox: BBox::new(lat - 0.00001, lon - 0.00001, lat + 0.00001, lon + 0.00001),
+            ..wide
+        };
+        let ingest = |rows: &[serde_json::Value], feed: &str, spec: &IngestSpec| {
+            ingest_reader(
+                std::io::Cursor::new(seam_tar(T0, rows)),
+                feed,
+                spec,
+                &|_| {},
+            )
+            .unwrap()
+        };
+        let full = build_store(
+            vec![ingest(&[a.clone(), b.clone()], "prod", &wide)],
+            &wide,
+            vec![],
+        )
+        .filtered(&narrow.bbox, narrow.t_start, narrow.t_end);
+        assert_eq!(full.n_points(), 2);
+        let points = &full.legs[0].points;
+        assert!(!narrow.bbox.may_intersect_timed_segment(
+            (points[0].t, points[0].lat, points[0].lon),
+            (points[1].t, points[1].lat, points[1].lon),
+            (narrow.t_start, narrow.t_end),
+        ));
+
+        for donor_feed in ["staging", "mlat"] {
+            for missing in [(true, false), (false, true), (true, true)] {
+                for observed in [0, 1] {
+                    let mut rows = [vec![a.clone(), b.clone()], vec![a.clone(), b.clone()]];
+                    for (i, feed_rows) in rows.iter_mut().enumerate() {
+                        let absent = if i == 0 { 1 - observed } else { observed };
+                        if missing.0 {
+                            feed_rows[absent][4] = serde_json::Value::Null;
+                        }
+                        if missing.1 {
+                            feed_rows[absent][5] = serde_json::Value::Null;
+                        }
+                    }
+                    let build = |spec: &IngestSpec| {
+                        build_store(
+                            vec![
+                                ingest(&rows[0], "prod", spec),
+                                ingest(&rows[1], donor_feed, spec),
+                            ],
+                            spec,
+                            vec![],
+                        )
+                    };
+                    let expected =
+                        build(&wide).filtered(&narrow.bbox, narrow.t_start, narrow.t_end);
+                    assert_eq!(expected.legs[0].points, full.legs[0].points);
+                    let parts = vec![
+                        ingest(&rows[0], "prod", &narrow),
+                        ingest(&rows[1], donor_feed, &narrow),
+                    ];
+                    for (i, (aircraft, _)) in parts.iter().enumerate() {
+                        assert_eq!(aircraft.len(), 1, "{donor_feed}/{missing:?}/{observed}");
+                        let absent = if i == 0 { 1 - observed } else { observed };
+                        assert_eq!(aircraft[0].points[absent].gs_mps.is_nan(), missing.0);
+                        assert_eq!(aircraft[0].points[absent].track_deg.is_nan(), missing.1);
+                    }
+                    let actual = build_store(parts, &narrow, vec![]);
+                    assert_eq!(actual.legs.len(), 1, "{donor_feed}/{missing:?}/{observed}");
+                    assert_eq!(actual.legs[0].points, expected.legs[0].points);
+                    assert_eq!(actual.legs[0].source, expected.legs[0].source);
+                }
+            }
+        }
+        let mut partial = vec![a.clone(), b.clone()];
+        partial[1][4] = serde_json::Value::Null;
+        partial[1][5] = serde_json::Value::Null;
+        for failure in ["no donor", "stale", "position", "altitude", "speed"] {
+            let mut parts = vec![ingest(&partial, "prod", &narrow)];
+            if failure != "no donor" {
+                let mut donor = vec![a.clone(), b.clone()];
+                donor[0][4] = serde_json::Value::Null;
+                donor[0][5] = serde_json::Value::Null;
+                match failure {
+                    "stale" => donor[1][6] = serde_json::json!(9),
+                    "position" => donor[1][1] = serde_json::json!(b[1].as_f64().unwrap() + 0.001),
+                    "altitude" => donor[1][3] = serde_json::json!(b[3].as_f64().unwrap() + 100.0),
+                    "speed" => donor[1][4] = serde_json::json!(-1.0),
+                    _ => unreachable!(),
+                }
+                parts.push(ingest(&donor, "staging", &narrow));
+            }
+            let actual = build_store(parts, &narrow, vec![]);
+            assert_eq!(actual.n_points(), 2, "{failure}");
+            assert!(actual.legs[0].points[1].gs_mps.is_nan(), "{failure}");
+            assert!(actual.legs[0].points[1].track_deg.is_nan(), "{failure}");
+            assert!(
+                actual
+                    .filtered(&narrow.bbox, narrow.t_start, narrow.t_end)
+                    .legs
+                    .is_empty(),
+                "{failure}: candidate retention cannot certify the missing motion"
+            );
+        }
+        for failure in ["stale", "restart", "ground", "gap", "no vector", "reversed"] {
+            let mut refused = partial.clone();
+            match failure {
+                "stale" => refused[0][6] = serde_json::json!(9),
+                "restart" => refused[1][6] = serde_json::json!(10),
+                "ground" => refused.insert(
+                    1,
+                    serde_json::json!([70_014.0, null, null, "ground", 0, 0, 0, 0]),
+                ),
+                "gap" => refused[1][0] = serde_json::json!(70_030.0),
+                "no vector" => refused[0][4] = serde_json::Value::Null,
+                "reversed" => refused.reverse(),
+                _ => unreachable!(),
+            }
+            assert!(ingest(&refused, "prod", &narrow).0.is_empty(), "{failure}");
+        }
+    }
+
+    #[test]
     fn processed_duplicates_retain_observed_turn_velocities() {
         check_duplicate_motion_recovery(true);
     }

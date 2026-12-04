@@ -287,6 +287,91 @@ impl BBox {
         })
     }
 
+    /// Retain the existing complete-turn envelope, or a candidate supported by one
+    /// observed endpoint vector while the other lacks speed or heading. The latter
+    /// covers that endpoint's Bezier-control reach and the observed positions only;
+    /// it is not a bound on the unavailable velocity and never supplies that velocity.
+    /// Duplicate reconciliation and track construction still decide the actual motion.
+    pub fn reported_motion_bounds(
+        a: (f64, f64, f64),
+        b: (f64, f64, f64),
+        speeds: (f64, f64),
+        headings: (f64, f64),
+    ) -> Option<Self> {
+        let motion = [(speeds.0, headings.0), (speeds.1, headings.1)];
+        if motion.iter().all(|(s, h)| !s.is_nan() && !h.is_nan()) {
+            return Self::reported_turn_bounds(a, b, speeds, headings);
+        }
+        let dt = b.0 - a.0;
+        if ![a.0, a.1, a.2, b.0, b.1, b.2]
+            .into_iter()
+            .all(f64::is_finite)
+            || dt <= 0.0
+            || dt >= 30.0
+            || !(-90.0..=90.0).contains(&a.1)
+            || !(-90.0..=90.0).contains(&b.1)
+            || !(-180.0..=180.0).contains(&a.2)
+            || !(-180.0..=180.0).contains(&b.2)
+            || motion.iter().any(|(s, h)| {
+                (!s.is_nan() && (!s.is_finite() || *s <= 0.0 || *s > C_SOUND))
+                    || (!h.is_nan() && !h.is_finite())
+            })
+            || (headings.0.is_finite()
+                && headings.1.is_finite()
+                && headings.0.rem_euclid(360.0) == headings.1.rem_euclid(360.0))
+        {
+            return None;
+        }
+        let observed = motion
+            .iter()
+            .position(|(s, h)| s.is_finite() && h.is_finite())?;
+        let source = [a, b][observed];
+        // The same short-interval control reach and conservative WGS84 conversion
+        // as a complete turn, applied only around the endpoint actually observed.
+        let pad = (dt * motion[observed].0 / 3.0 / 110_000.0).next_up();
+        let south = a.1.min(b.1).min(source.1 - pad).next_down().max(-90.0);
+        let north = a.1.max(b.1).max(source.1 + pad).next_up().min(90.0);
+        let poleward = south.abs().max(north.abs());
+        let dlon = (b.2 - a.2 + 180.0).rem_euclid(360.0) - 180.0;
+        let end = a.2 + dlon;
+        let source_lon = if observed == 0 { a.2 } else { end };
+        let lon_pad = pad / poleward.to_radians().cos();
+        let (west, east) = if poleward >= 90.0 || lon_pad >= 180.0 {
+            (-180.0, 180.0)
+        } else {
+            (
+                a.2.min(end).min(source_lon - lon_pad).next_down(),
+                a.2.max(end).max(source_lon + lon_pad).next_up(),
+            )
+        };
+        Some(Self::new(south, west, north, east))
+    }
+
+    /// Select observed anchors before missing motion can be recovered from another
+    /// feed. Callers retain the existing freshness and original-flight-break checks.
+    pub fn may_intersect_reported_motion(
+        &self,
+        a: (f64, f64, f64),
+        b: (f64, f64, f64),
+        speeds: (f64, f64),
+        headings: (f64, f64),
+        time: (f64, f64),
+    ) -> bool {
+        if !(self.south <= self.north && self.west <= self.east && time.0 <= time.1)
+            || time.1 < a.0
+            || time.0 > b.0
+        {
+            return false;
+        }
+        Self::reported_motion_bounds(a, b, speeds, headings).is_some_and(|bounds| {
+            bounds.north >= self.south
+                && bounds.south <= self.north
+                && [-360.0, 0.0, 360.0].into_iter().any(|shift| {
+                    bounds.east >= self.west + shift && bounds.west <= self.east + shift
+                })
+        })
+    }
+
     pub fn center(&self) -> (f64, f64) {
         (
             0.5 * (self.south + self.north),
@@ -497,6 +582,25 @@ mod tests {
                             !query.may_intersect_timed_segment(a, b, (clock, clock + 28.0)),
                             "the interior must lie beyond the observed latitude rectangle"
                         );
+                        for absent in [0, 1] {
+                            for missing in [(true, false), (false, true), (true, true)] {
+                                let mut speeds = [sa, sb];
+                                let mut headings = [ha, hb];
+                                if missing.0 {
+                                    speeds[absent] = f64::NAN;
+                                }
+                                if missing.1 {
+                                    headings[absent] = f64::NAN;
+                                }
+                                assert!(query.may_intersect_reported_motion(
+                                    a,
+                                    b,
+                                    (speeds[0], speeds[1]),
+                                    (headings[0], headings[1]),
+                                    (clock + 14.0, clock + 14.0),
+                                ));
+                            }
+                        }
                     }
                 }
                 let far = BBox::new(lat - 1.0, -125.0, lat + 1.0, -66.0);
@@ -507,6 +611,71 @@ mod tests {
                     (ha, hb),
                     (clock, clock + 28.0)
                 ));
+            }
+        }
+    }
+
+    #[test]
+    fn partial_motion_envelopes_require_one_real_vector_and_original_limits() {
+        let a = (0.0, 0.0, -0.005);
+        let b = (28.0, 0.0, 0.005);
+        let bbox = BBox::new(0.001, -0.001, 0.002, 0.001);
+        let missing = f64::NAN;
+        let check = |a, b, speeds, headings, time| {
+            bbox.may_intersect_reported_motion(a, b, speeds, headings, time)
+        };
+        assert!(check(a, b, (90.0, missing), (45.0, 135.0), (14.0, 14.0)));
+        assert!(check(a, b, (missing, 90.0), (45.0, 135.0), (14.0, 14.0)));
+        for (speeds, headings) in [
+            ((missing, missing), (45.0, 135.0)),
+            ((90.0, 90.0), (missing, missing)),
+            ((missing, 90.0), (45.0, missing)),
+            ((90.0, missing), (missing, 135.0)),
+            ((90.0, missing), (45.0, 405.0)),
+            ((missing, 90.0), (f64::INFINITY, 135.0)),
+            ((90.0, missing), (45.0, f64::INFINITY)),
+        ] {
+            assert!(!check(a, b, speeds, headings, (0.0, 28.0)));
+        }
+        for speed in [0.0, -1.0, C_SOUND + 1.0, f64::INFINITY] {
+            assert!(!check(a, b, (speed, missing), (45.0, 135.0), (0.0, 28.0)));
+            assert!(!check(a, b, (90.0, speed), (45.0, missing), (0.0, 28.0)));
+        }
+        for t in [-1.0, 0.0, 30.0, f64::NAN, f64::INFINITY] {
+            assert!(!check(
+                a,
+                (t, b.1, b.2),
+                (90.0, missing),
+                (45.0, 135.0),
+                (0.0, 40.0)
+            ));
+        }
+        for time in [(-2.0, -1.0), (29.0, 30.0), (15.0, 14.0), (f64::NAN, 28.0)] {
+            assert!(!check(a, b, (90.0, missing), (45.0, 135.0), time));
+        }
+        assert!(
+            BBox::reported_motion_bounds((0.0, 91.0, 0.0), b, (90.0, missing), (45.0, 135.0))
+                .is_none()
+        );
+        assert!(
+            BBox::reported_motion_bounds(a, (28.0, 0.0, 181.0), (90.0, missing), (45.0, 135.0))
+                .is_none()
+        );
+        let polar = BBox::reported_motion_bounds(
+            (0.0, 89.999, 179.999),
+            (28.0, 89.999, -179.999),
+            (90.0, missing),
+            (45.0, 135.0),
+        )
+        .unwrap();
+        assert_eq!((polar.north, polar.west, polar.east), (90.0, -180.0, 180.0));
+        // A complete pair keeps the original envelope and its straight/invalid exclusions.
+        for speed in [0.0, 90.0, C_SOUND + 1.0] {
+            for heading in [45.0, 135.0, f64::INFINITY] {
+                assert_eq!(
+                    BBox::reported_motion_bounds(a, b, (90.0, speed), (45.0, heading)),
+                    BBox::reported_turn_bounds(a, b, (90.0, speed), (45.0, heading)),
+                );
             }
         }
     }

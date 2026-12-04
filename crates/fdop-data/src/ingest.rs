@@ -688,7 +688,7 @@ fn parse_member(
                 (b.t, b.lat, b.lon),
                 (spec.t_start, spec.t_end),
             ) || ((a.flags | b.flags) & pt_flags::STALE == 0
-                && spec.bbox.may_intersect_reported_turn(
+                && spec.bbox.may_intersect_reported_motion(
                     (a.t, a.lat, a.lon),
                     (b.t, b.lat, b.lon),
                     (a.gs_mps as f64, b.gs_mps as f64),

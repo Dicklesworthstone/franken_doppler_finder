@@ -19,6 +19,30 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+### Preserve complementary turn observations before raw feed reconciliation
+
+Early regional ingestion now retains a short-turn candidate when one endpoint has a complete
+fresh observed velocity and the other is missing speed or heading. Previously two feeds could
+each discard their partial interval before the existing duplicate merger could assemble the
+complete observed turn. The extra candidate reach comes only from the available endpoint's
+Bezier control distance. No missing telemetry is invented, and final store cropping, complete
+reported-turn envelopes, freshness, flight-break and geometry rules retain their existing checks.
+Private raw checkpoints advance to version 3 so older crop-dependent checkpoints cannot hide
+the recovery. Processed regional stores that already discarded the observations still need
+rebuilding from a source that retains them.
+
+The physical archive regression compares direct narrow tar ingestion with covering ingestion,
+duplicate reconstruction and final narrow cropping. The previous implementation loses the raw
+aircraft; the repair retains the same original points and donated motion for both staging and
+MLAT feeds, either endpoint and each missing horizontal component. Missing fields remain NaN
+before donation. Validation also checks absent, stale, position/altitude-mismatched and invalid
+donors against the unchanged final crop. All 90 native offline ingest/build/archive/checkpoint
+tests and all 51 shared-type tests pass with the pinned compiler and dependencies. The offline
+component uses the production source directly and omits HTTP setup; the full data build was
+killed in the HTTP runtime dependency. Workspace formatting still reports existing differences.
+Full workspace, release selftest and recording replays remain unverified; no field-accuracy or
+performance claim is made.
+
 ### Carry windy source tones through the coarse curve search
 
 The direct curve match now carries each admitted pass's constant wind-dependent tone
