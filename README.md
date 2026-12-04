@@ -1749,7 +1749,10 @@ can join across a gap shorter than 30 seconds, their reported-turn envelope rema
 if the turn leaves both separate day boxes. The normal merger decides continuity and recomputes
 boundary hints before the final crop; the selector changes no stored report or flight boundary.
 This adds two reports per original leg to the summaries, rather than retaining their full point
-arrays. Original day metadata and altitude references remain available even when no aircraft from a
+arrays. Overlapping catalogue legs also retain an envelope for turns whose interior motion
+is recovered from a fresh duplicate. It uses observed speeds and the existing sub-30-second
+turn bound, checks actual leg spans rather than empty gaps between visits, and does not
+compound padding through regional unions. The final merge and crop still decide support. Original day metadata and altitude references remain available even when no aircraft from a
 day is selected. This reduces retained track data for selective requests. A cached file containing
 selected aircraft is decompressed twice, so broad requests may save little memory and pay for the extra
 scan. When the merged catalogue is cropped to the requested window, complete flight legs keep their point buffers and discarded legs release theirs as the crop proceeds. The binary store format is unchanged.
@@ -3005,6 +3008,41 @@ second weather wait; a larger footprint can require another archive download.
 ---
 
 ## Testing
+
+### Retain turns restored by overlapping cached telemetry
+
+`overlapping_cached_days_recover_turns_from_interior_duplicate_motion` constructs a
+physical 90 m/s turn whose interior report lacks speed or heading, or is stale. A second
+catalogue supplies the fresh duplicate. The regression compares selective published,
+scanned, reversed-order and offline cache paths with the full merge and crop, including
+stale-donor and distant-region controls. Additional regressions cover polar/dateline
+bounds, nested regional summaries, separate visits and the duplicate-time threshold.
+
+Independent source review and changed-hunk formatting passed. These new native tests
+have not run: compiler processes were killed and the executor repeatedly disconnected.
+No field-accuracy or runtime improvement is claimed.
+
+### Recover another location or clock for the same two aircraft
+
+A fine-grid success closes only its original joined place/clock cell when deciding
+whether to recover discarded raw seeds. The same two flights may support a different
+place or recording clock whose quick representative passed but whose fine grid failed.
+Those unresolved cells now remain eligible after the established assignment recovery,
+using the remaining quick/fine budgets. Additional bookkeeping is bounded by the existing
+fine-stage limit. Scoring, fit thresholds and confidence gates are unchanged.
+
+`fine_search_recovers_a_raw_join_hidden_by_a_quick_success` exercises the actual quick,
+fine and raw-join scorers on physical Doppler observations. The same perpendicular
+tracks have another supported intersection about 2.8 km away at a clock ten seconds
+later; retaining that alternative must not suppress recovery near the original observer.
+Controls cover reflected geometry, local/Unix epochs, reversed join order and exhausted
+budgets. This is a physical component regression, not a full pipeline replay.
+
+Independent source review, changed-hunk formatting and diff checks passed. Full and
+focused component builds were killed before a test binary completed; a smaller retry
+was blocked by an executor disconnect. No new native test pass is claimed. The workspace
+format check reports existing differences; Clippy, the workspace suite, release selftest
+and reference/wrong-date/field replays remain outstanding.
 
 ### Recover a supported recording clock between the quick search's proposals
 
