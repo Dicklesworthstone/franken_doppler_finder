@@ -19,6 +19,40 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+### Retain turns restored by overlapping cached telemetry
+
+Deferred aircraft selection now accounts for duplicate reconciliation inside overlapping
+catalogue legs. A fresh duplicate can restore an interior missing speed/heading or replace
+a stale report, producing a supported short turn outside both original summaries. The
+selector keeps that aircraft using actual leg-span overlap, fresh complete observed speeds
+and the existing sub-30-second Bezier-control bound. Geographic padding is outward-rounded
+and query-local, so regional composition cannot compound it. Final merge/crop rules, source
+files and cache-completeness metadata are unchanged.
+
+The physical cache regression compares publication, selective reads, reverse ordering and
+the public offline path with the full merged track. Controls cover stale donors, distant
+regions, polar/dateline bounds, nested summaries and duplicate proximity between real visits.
+Independent source review and changed-hunk formatting passed; native execution remains
+pending after compiler kills and executor failures. No field or timing result is claimed.
+
+### Recover unresolved place/clock cells after the same flights succeed elsewhere
+
+Fine recovery now retains the source join cell of each exact success. A successful
+event/flight assignment no longer suppresses a failed cell at another place or recording
+clock for those same flights. Failed cells are recorded only after a fine attempt, bounded
+by the existing fine limit. Assignments with no success retain their original retry priority;
+the added cell recovery spends the remaining comparison budgets and reports cuts normally.
+Physical scoring, confidence thresholds and existing candidates are unchanged.
+
+The physical raw-join regression adds a second supported intersection for the same two
+tracks, with a clock ten seconds later, and checks recovery of the original location.
+It covers reflected geometry, local/Unix epochs, reversed join order and exhausted budgets.
+Independent source review, changed-hunk formatting and diff checks passed. Dependency
+builds and a focused native search-component build were killed before test execution;
+a smaller preparation retry was blocked by the executor outage. Workspace formatting
+reports existing differences. Clippy, the workspace suite, release selftest and recording
+replays remain outstanding. The new test is component coverage, not a field result.
+
 ### Recover supported shared clocks missed by the quick search's proposals
 
 A dense observed ridge can retain enough ADS-B support for a full fit while its sparse
