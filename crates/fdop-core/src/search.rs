@@ -5029,11 +5029,10 @@ pub fn run(inp: &SearchInputs, p: &SearchParams, progress: &(dyn Fn(&str) + Sync
     drop(pending_assignments);
     drop(cell_pairs);
     drop(pending_cells);
-    // Two ordinary clouds can still explain no recording together. Their failed
-    // pairs must not suppress a real pair whose coarse-ground clouds were empty.
+    // Ordinary fine survivors cannot rule out a different supported pair whose
+    // coarse-ground clouds were empty. Keep those earlier candidates available.
     // Finish every original comparison first, then spend only its unused budgets.
-    if fine.is_empty()
-        && ordinary_pair_available
+    if ordinary_pair_available
         && funnel.truncated.is_empty()
         && p.max_events >= 2
         && drivers < p.max_events
@@ -5058,7 +5057,7 @@ pub fn run(inp: &SearchInputs, p: &SearchParams, progress: &(dyn Fn(&str) + Sync
             fine_terrain[ei] = true;
             funnel.hypotheses[ei].1 = set.stored.as_ref().map(Vec::len);
             warnings.push(format!(
-                "{}: coarse terrain supplied no hypotheses; fine terrain found {} candidate hypotheses after ordinary pairs supplied no fine candidate",
+                "{}: coarse terrain supplied no hypotheses; fine terrain found {} candidate hypotheses after ordinary comparisons",
                 ev.id, set.count
             ));
             if let Some(cloud) = &set.stored {
@@ -12717,98 +12716,111 @@ mod tests {
         }
     }
 
-    #[test]
-    fn fine_terrain_recovers_after_unrelated_coarse_pairs_fail() {
+    fn low_flyover_terrain_case(start: f64) -> TwoCase {
         let (lat, lon) = (40.876466, -73.524951);
         let enu = Enu::new(lat, lon, 0.0);
-        let coarse = FlatElevation(0.0);
         let fine = FlatElevation(200.0);
-        let atmo = fdop_types::atmo::UniformAtmosphere(fdop_types::atmo::Medium::still(343.0));
         let prop = Prop::still(343.0);
         let x = observer(lat, lon, &fine).x;
         let (mlat, mlon) = fdop_types::geo::m_per_deg(lat);
-        for start in [0.0, 1_788_895_000.0] {
-            let mut tracks = Vec::new();
-            let mut events = Vec::new();
-            for (key, position, velocity, when, tone, clock_error) in [
-                (
-                    "A",
-                    [0.0, 175.0, 420.0],
-                    [70.0, 0.0, 0.0],
-                    120.0,
-                    112.7,
-                    0.0,
-                ),
-                (
-                    "B",
-                    [175.0, 0.0, 480.0],
-                    [0.0, 85.0, 0.0],
-                    360.0,
-                    149.3,
-                    0.0,
-                ),
-                (
-                    "C",
-                    [0.0, 175.0, 1000.0],
-                    [150.0, 0.0, 0.0],
-                    220.0,
-                    173.1,
-                    2.0,
-                ),
-                (
-                    "D",
-                    [175.0, 0.0, 1000.0],
-                    [0.0, 210.0, 0.0],
-                    480.0,
-                    211.7,
-                    -2.0,
-                ),
-            ] {
-                let mut track = straight_track(
-                    &enu,
-                    position,
-                    velocity,
-                    start + when,
-                    start - 200.0,
-                    start + 800.0,
-                    5.0,
-                );
-                track.key = key.into();
-                let mut event =
-                    synth_event(key, &track, x, start, tone, prop.c, start + when, &prop);
-                event.sigma_hz = 0.002 * event.f0;
-                if clock_error != 0.0 {
-                    let samples: Vec<_> = event
-                        .tr_t
-                        .iter()
-                        .zip(&event.tr_f)
-                        .filter(|(time, _)| (**time - event.t_rec).abs() <= 10.0)
-                        .map(|(&time, &frequency)| (time, frequency))
-                        .collect();
-                    (event.tr_t, event.tr_f) = samples.into_iter().unzip();
-                    (event.q_t, event.q_f) = subsample(&event.tr_t, &event.tr_f, 40);
-                }
-                // These are physical observed curves. Two unrelated catalog matches lie
-                // inside their generous centre gates but disagree at the supplied clock.
-                // Their presence must not hide A/B, whose coarse ground is too low.
-                for time in &mut track.t {
-                    *time += clock_error;
-                }
-                tracks.push(track);
-                events.push(event);
-            }
-            let mut p = SearchParams::new(
-                start,
-                start,
-                600.0,
-                BBox::new(
-                    lat - 40.0 / mlat,
-                    lon - 40.0 / mlon,
-                    lat + 40.0 / mlat,
-                    lon + 40.0 / mlon,
-                ),
+        let mut tracks = Vec::new();
+        let mut events = Vec::new();
+        for (key, position, velocity, when, tone, clock_error) in [
+            (
+                "A",
+                [0.0, 175.0, 420.0],
+                [70.0, 0.0, 0.0],
+                120.0,
+                112.7,
+                0.0,
+            ),
+            (
+                "B",
+                [175.0, 0.0, 480.0],
+                [0.0, 85.0, 0.0],
+                360.0,
+                149.3,
+                0.0,
+            ),
+            (
+                "C",
+                [0.0, 175.0, 1000.0],
+                [150.0, 0.0, 0.0],
+                220.0,
+                173.1,
+                2.0,
+            ),
+            (
+                "D",
+                [175.0, 0.0, 1000.0],
+                [0.0, 210.0, 0.0],
+                480.0,
+                211.7,
+                -2.0,
+            ),
+        ] {
+            let mut track = straight_track(
+                &enu,
+                position,
+                velocity,
+                start + when,
+                start - 200.0,
+                start + 800.0,
+                5.0,
             );
-            p.refine_half_m = 100.0;
+            track.key = key.into();
+            let mut event = synth_event(key, &track, x, start, tone, prop.c, start + when, &prop);
+            event.sigma_hz = 0.002 * event.f0;
+            if clock_error != 0.0 {
+                let samples: Vec<_> = event
+                    .tr_t
+                    .iter()
+                    .zip(&event.tr_f)
+                    .filter(|(time, _)| (**time - event.t_rec).abs() <= 10.0)
+                    .map(|(&time, &frequency)| (time, frequency))
+                    .collect();
+                (event.tr_t, event.tr_f) = samples.into_iter().unzip();
+                (event.q_t, event.q_f) = subsample(&event.tr_t, &event.tr_f, 40);
+            }
+            // These are physical observed curves. Two unrelated catalog matches lie
+            // inside their generous centre gates but disagree at the supplied clock.
+            // Their presence must not hide A/B, whose coarse ground is too low.
+            for time in &mut track.t {
+                *time += clock_error;
+            }
+            tracks.push(track);
+            events.push(event);
+        }
+        let mut p = SearchParams::new(
+            start,
+            start,
+            600.0,
+            BBox::new(
+                lat - 40.0 / mlat,
+                lon - 40.0 / mlon,
+                lat + 40.0 / mlat,
+                lon + 40.0 / mlon,
+            ),
+        );
+        p.refine_half_m = 100.0;
+        TwoCase {
+            tracks,
+            events,
+            p,
+            t_s: start,
+            obs: (lat, lon),
+        }
+    }
+
+    #[test]
+    fn fine_terrain_recovers_after_unrelated_coarse_pairs_fail() {
+        let (lat, lon) = (40.876466, -73.524951);
+        let coarse = FlatElevation(0.0);
+        let fine = FlatElevation(200.0);
+        let atmo = fdop_types::atmo::UniformAtmosphere(fdop_types::atmo::Medium::still(343.0));
+        for start in [0.0, 1_788_895_000.0] {
+            let case = low_flyover_terrain_case(start);
+            let (tracks, events, p) = (case.tracks, case.events, case.p);
             let frame = Frame::new(&p.region);
             for (i, event) in events.iter().enumerate() {
                 let cloud = hypotheses(
@@ -12916,8 +12928,8 @@ mod tests {
                     ..input
                 };
                 assert!(run(&invalid, &p, &|_| {}).candidates.is_empty());
-                // When the ordinary C/D pair does work, its full result must stay
-                // identical whether or not unused driver slots could admit A/B.
+                // A working ordinary C/D pair keeps its clouds and calibration.
+                // Unused driver capacity may now also compare the supported A/B pair.
                 let mut matching_tracks = tracks.clone();
                 for (track, shift) in matching_tracks[2..].iter_mut().zip([2.0, -2.0]) {
                     for time in &mut track.t {
@@ -12934,10 +12946,175 @@ mod tests {
                 full.max_events = 2;
                 let original = run(&valid, &full, &|_| {});
                 assert!(!original.candidates.is_empty());
+                let expanded = run(&valid, &p, &|_| {});
                 assert_eq!(
-                    serde_json::to_value(run(&valid, &p, &|_| {})).unwrap(),
-                    serde_json::to_value(original).unwrap()
+                    &expanded.funnel.hypotheses[2..],
+                    &original.funnel.hypotheses[2..]
                 );
+                assert_eq!(
+                    serde_json::to_value(&expanded.nulls[2..]).unwrap(),
+                    serde_json::to_value(&original.nulls[2..]).unwrap()
+                );
+                assert_eq!(expanded.funnel.hypotheses[0].1, Some(1));
+                assert_eq!(expanded.funnel.hypotheses[1].1, Some(1));
+                assert!(expanded.candidates.iter().any(|candidate| {
+                    haversine_m(lat, lon, candidate.lat, candidate.lon) < 10.0
+                        && ["C", "D"].iter().all(|&key| {
+                            candidate
+                                .events
+                                .iter()
+                                .any(|m| m.event == key && m.flight == key)
+                        })
+                }));
+                assert!(expanded.funnel.truncated.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn fine_terrain_keeps_a_supported_pair_beside_an_ordinary_survivor() {
+        let coarse = FlatElevation(0.0);
+        let fine = FlatElevation(200.0);
+        let atmo = fdop_types::atmo::UniformAtmosphere(fdop_types::atmo::Medium::still(343.0));
+        for start in [0.0, 1_788_895_000.0] {
+            let mut case = low_flyover_terrain_case(start);
+            let (lat, lon) = case.obs;
+            let enu = Enu::new(lat, lon, 0.0);
+            let translation = enu.vec_to_ecef([1000.0, -1000.0, 0.0]);
+            // The recorded C/D ridges remain physical. Different catalogued
+            // aircraft trace the same paths 1.4 km away, giving an ordinary
+            // alternative at one shared clock while the actual A/B pair is lost
+            // above coarse ground that misses 200 m of local relief. Separating
+            // the two neighborhoods also keeps either pair from borrowing a
+            // different event as a partial confirming match.
+            for (track, clock_error) in case.tracks[2..].iter_mut().zip([2.0, -2.0]) {
+                for time in &mut track.t {
+                    *time -= clock_error;
+                }
+                for position in &mut track.pos {
+                    for (axis, shift) in position.iter_mut().zip(translation) {
+                        *axis += shift;
+                    }
+                }
+            }
+            let (mlat, mlon) = fdop_types::geo::m_per_deg(lat);
+            case.p.region = BBox::new(
+                lat - 1040.0 / mlat,
+                lon - 1040.0 / mlon,
+                lat + 1040.0 / mlat,
+                lon + 1040.0 / mlon,
+            );
+            let input = SearchInputs {
+                events: case.events.clone(),
+                heard_times: case.events.iter().map(|event| event.t_rec).collect(),
+                tracks: &case.tracks,
+                coarse_dem: &coarse,
+                fine_dem: &fine,
+                atmo: &atmo,
+            };
+            let frame = Frame::new(&case.p.region);
+            for event in &case.events[..2] {
+                assert_eq!(
+                    hypotheses(
+                        event,
+                        &case.tracks,
+                        &case.p,
+                        &frame,
+                        &coarse,
+                        &atmo,
+                        start - 86_400.0,
+                        10_000,
+                    )
+                    .count,
+                    0
+                );
+            }
+            let ordinary = run(
+                &SearchInputs {
+                    events: input.events[2..].to_vec(),
+                    heard_times: input.heard_times.clone(),
+                    ..input
+                },
+                &case.p,
+                &|_| {},
+            );
+            assert!(ordinary.funnel.fine_passed > 0);
+            let false_place = ordinary
+                .candidates
+                .first()
+                .expect("the translated C/D pair must survive");
+            assert!(haversine_m(lat, lon, false_place.lat, false_place.lon) > 1000.0);
+            assert!(ordinary.funnel.truncated.is_empty());
+            let supports_truth = |candidate: &Candidate| {
+                haversine_m(lat, lon, candidate.lat, candidate.lon) < 10.0
+                    && (candidate.t_start_utc - start).abs() < 0.1
+                    && ["A", "B"].iter().all(|&key| {
+                        candidate.events.iter().any(|m| {
+                            m.event == key && m.flight == key && m.chi < 0.1 && m.coverage == 1.0
+                        })
+                    })
+            };
+            let available = run(
+                &SearchInputs {
+                    events: input.events.clone(),
+                    heard_times: input.heard_times.clone(),
+                    coarse_dem: &fine,
+                    ..input
+                },
+                &case.p,
+                &|_| {},
+            );
+            assert!(available.candidates.iter().any(&supports_truth));
+            let recovered = run(&input, &case.p, &|_| {});
+            assert!(
+                recovered.candidates.iter().any(supports_truth),
+                "fine-supported pair lost beside an ordinary survivor: {:?}",
+                recovered.funnel
+            );
+            assert!(recovered.funnel.truncated.is_empty());
+            assert_eq!(recovered.funnel.event_pairs, 6);
+            assert_eq!(
+                &recovered.funnel.hypotheses[2..],
+                &ordinary.funnel.hypotheses
+            );
+            assert_eq!(
+                serde_json::to_value(&recovered.nulls[..2]).unwrap(),
+                serde_json::to_value(&available.nulls[..2]).unwrap()
+            );
+            assert_eq!(
+                serde_json::to_value(&recovered.nulls[2..]).unwrap(),
+                serde_json::to_value(&ordinary.nulls).unwrap()
+            );
+            let retained = recovered
+                .candidates
+                .iter()
+                .find(|candidate| same_assignments(candidate, false_place))
+                .expect("the original ordinary alternative must remain compared");
+            assert_eq!(
+                serde_json::to_value(retained).unwrap(),
+                serde_json::to_value(false_place).unwrap()
+            );
+            if start == 0.0 {
+                for limit in ["drivers", "quick", "fine"] {
+                    let mut limited = case.p.clone();
+                    match limit {
+                        "drivers" => limited.max_events = 2,
+                        "quick" => limited.max_quick = ordinary.funnel.joined,
+                        _ => limited.max_fine = ordinary.funnel.fine_scored,
+                    }
+                    let kept = run(&input, &limited, &|_| {});
+                    assert_eq!(
+                        serde_json::to_value(&kept.candidates).unwrap(),
+                        serde_json::to_value(&ordinary.candidates).unwrap(),
+                        "{limit}: recovery cannot displace an ordinary candidate"
+                    );
+                    assert!(kept.funnel.joined <= limited.max_quick);
+                    assert!(kept.funnel.fine_scored <= limited.max_fine);
+                    assert_eq!(kept.funnel.truncated.is_empty(), limit == "drivers");
+                    if limit != "drivers" {
+                        assert!(!kept.margin_passes(0.0));
+                    }
+                }
             }
         }
     }

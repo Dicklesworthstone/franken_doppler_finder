@@ -19,6 +19,28 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+### Compare fine-terrain pairs even when an ordinary candidate survives
+
+The deferred fine-terrain pass now revisits empty coarse-ground event clouds after all ordinary
+comparisons, including searches with an existing fine survivor. A plausible catalogue alternative
+no longer prevents a supported low flyover pair from entering the comparison. Earlier candidates,
+ordinary calibration and comparison priority are retained. Recovered events receive the existing
+fine-ground calibration and use only remaining driver, hypothesis, quick and fine capacity;
+unfinished comparisons are still reported. No scoring gate, confidence threshold or budget changed.
+
+The physical regression has two low flyovers above 200 m of terrain absent from the coarse model,
+plus a surviving catalogue pair about 1.4 km away. The preceding search discards the low pair despite
+the all-fine control supporting it. The repaired search retains that pair within 10 m and 0.1 s of
+the synthetic observer and clock at local and Unix epochs, preserves the ordinary candidate exactly,
+matches the appropriate calibrations, respects driver limits and reports exhausted comparison allowances. This
+scene intentionally has two physical explanations: it proves candidate recovery and rival comparison,
+not that the synthetic truth becomes the winner.
+
+All five fine-terrain regressions pass in the actual native `fdop-core` test binary with the pinned
+compiler and dependencies. Changed-function formatting and diff checks pass. Full workspace checks,
+release selftest and reference, wrong-date and field recording replays remain unverified; no field
+accuracy or performance improvement is claimed.
+
 ### Preserve complementary turn observations before raw feed reconciliation
 
 Early regional ingestion now retains a short-turn candidate when one endpoint has a complete

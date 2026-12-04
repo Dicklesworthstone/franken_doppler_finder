@@ -2695,13 +2695,14 @@ Design notes:
   terrain and remaining driver and hypothesis capacity. Recovered clouds use fine-ground chance
   calibration; any pair involving one uses a common fine-ground observer for quick scoring.
   Deferred raw-join recovery retains the same terrain choice. Memory overflows remain explicit
-  comparison cuts. When two or more ordinary clouds exist but the complete ordinary fine search
-  finds no solution, a later pass can recover still-empty clouds and search the newly possible
-  pairs. Unrelated flights that fail the trace checks therefore cannot by themselves block a
-  supported low-altitude pair. Earlier comparisons retain their priority; the recovery uses only
-  remaining driver, hypothesis, quick and fine capacity, and any unfinished comparison is reported.
-  Searches with an ordinary fine survivor retain their existing path. Terrain omissions within
-  nonempty clouds, or after an ordinary fine solution exists, remain outside this recovery.
+  comparison cuts. When two or more ordinary clouds exist, a later pass can recover still-empty
+  clouds after the ordinary comparisons finish, including when an ordinary fine candidate survives.
+  A plausible alternative therefore cannot by itself hide a supported low-altitude pair whose
+  coarse terrain was wrong. Existing candidates and comparisons retain their priority; the recovery
+  uses only remaining driver, hypothesis, quick and fine capacity, and any unfinished comparison is
+  reported. Ordinary event calibration remains unchanged, while recovered clouds use fine-ground
+  calibration. Terrain omissions within nonempty clouds remain outside this recovery. Admitting
+  another supported pair enables rival comparison; it does not resolve an otherwise ambiguous scene.
 - **Parallel, and repeatable up to exact ties.** rayon runs the STFT frames, the template bank, tracing and
   every search stage. Each FFT is pinned to one worker so it does not nest inside rayon. Null sampling uses a
   fixed hash. Candidates with exactly equal scores can come out in a different order from run to run.
