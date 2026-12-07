@@ -2710,7 +2710,12 @@ Design notes:
   coarse terrain was wrong. Existing candidates and comparisons retain their priority; the recovery
   uses only remaining driver, hypothesis, quick and fine capacity, and any unfinished comparison is
   reported. Ordinary event calibration remains unchanged, while recovered clouds use fine-ground
-  calibration. Terrain omissions within nonempty clouds remain outside this recovery. Admitting
+  calibration. If every ordinary and empty-cloud comparison finishes without a fine survivor,
+  a final pass also retries admitted nonempty coarse clouds against fine terrain. These events
+  reuse their existing driver slots and replace their retained hypothesis allowances and chance
+  calibration only when fine-ground hypotheses exist. The pass uses the remaining quick/fine
+  budgets and reports incomplete comparisons. An existing fine survivor keeps this final pass
+  disabled; omissions within its nonempty coarse clouds remain outside the recovery. Admitting
   another supported pair enables rival comparison; it does not resolve an otherwise ambiguous scene.
 - **Parallel, and repeatable up to exact ties.** rayon runs the STFT frames, the template bank, tracing and
   every search stage. Each FFT is pinned to one worker so it does not nest inside rayon. Null sampling uses a
@@ -3041,6 +3046,29 @@ second weather wait; a larger footprint can require another archive download.
 ---
 
 ## Testing
+
+### Recover a low flyover pair hidden by nonempty coarse hypotheses
+
+`fine_terrain_recovers_a_low_pair_hidden_by_nonempty_coarse_clouds` constructs two low
+flyovers above 200 m of local terrain and catalogue alternatives that populate their coarse
+clouds but fail the actual-ground fit. The regression requires the fine-terrain retry to
+retain the original pair within 10 m and 0.1 s at both local and Unix epochs. Its controls
+cover an already recovered event, driver and hypothesis limits, exhausted quick/fine
+allowances, appropriate fine-ground calibration and preservation of ordinary successes.
+
+The identical physical regression fails on the previous search and passes with recovery
+in a native component using the pinned compiler and dependencies. Four existing terrain
+regressions also pass. A fifth existing control now computes its original coarse calibration
+and comparison allowances directly: its former fully failed reference search legitimately
+enters the new fine-terrain retry. Exact calibration, refusal and budget assertions remain.
+That corrected control compiles and passes independent source review, but its final run
+was interrupted when the executor went offline.
+
+The component uses the actual search, track, physics and `fdop-types` implementations;
+it omits four unused measured-event adapters and unrelated audio/fitting modules. Full
+workspace checks, release selftest, UBS and reference/wrong-date/field replays remain
+unverified after dependency compiler kills and executor failures. These synthetic cases
+do not establish field accuracy or runtime improvement.
 
 ### Recover observed radiosonde winds with missing heights
 

@@ -19,6 +19,34 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+### Recover low flyovers hidden by nonempty coarse hypotheses
+
+After all ordinary and empty-cloud recovery comparisons finish without a fine survivor,
+the trace search can retry its already admitted nonempty coarse clouds against fine
+terrain. Previously a plausible coarse-ground alternative could fill both clouds and
+then fail the actual-ground fit, preventing the physical low-altitude pair from reaching
+the search. The retry reuses existing driver slots and replaces each cloud's reservation
+and null only when fine-ground hypotheses exist. All earlier comparison work remains
+charged against the same quick/fine limits; incomplete comparisons remain explicit.
+An existing fine survivor disables this additional retry. Confidence thresholds and
+successful ordinary search paths retain their existing behavior.
+
+The physical regression covers the lost pair at local and Unix epochs, mixed early-terrain
+recovery, fine-ground calibration, occupied driver slots, hypothesis capacity, exhausted
+comparison allowances and wrong clocks. It fails on the previous search and passes with
+recovery within 10 m and 0.1 s in a native component using the pinned compiler/dependencies,
+actual search/track/physics code and real shared types. Four existing terrain regressions
+also pass. A fifth existing control now derives the original coarse calibration and work
+allowances directly, because its former fully failed reference search intentionally takes
+the new retry. Its exact assertions remain; the corrected control compiles and passes
+independent review, but the final rerun lost its executor before that control completed.
+
+The component omits unused measured-event adapters and unrelated audio/fitting modules.
+Full workspace checks, release selftest, UBS and reference/wrong-date/field replays remain
+outstanding after dependency compiler kills and executor failures. Baseline workspace
+formatting already reported extensive differences. No field-accuracy or runtime improvement
+is claimed.
+
 ### Recover observed radiosonde winds when their heights are missing
 
 The weather fallback now retries pressure-positioned wind observations only after every

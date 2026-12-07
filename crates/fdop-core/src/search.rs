@@ -5029,26 +5029,41 @@ pub fn run(inp: &SearchInputs, p: &SearchParams, progress: &(dyn Fn(&str) + Sync
     drop(pending_assignments);
     drop(cell_pairs);
     drop(pending_cells);
-    // Ordinary fine survivors cannot rule out a different supported pair whose
-    // coarse-ground clouds were empty. Keep those earlier candidates available.
-    // Finish every original comparison first, then spend only its unused budgets.
-    if ordinary_pair_available
-        && funnel.truncated.is_empty()
-        && p.max_events >= 2
-        && drivers < p.max_events
-        && !std::ptr::eq(inp.coarse_dem, inp.fine_dem)
-    {
+    // Empty-cloud recovery keeps ordinary fine survivors available. If every
+    // comparison still failed, nonempty coarse clouds can also hide supported
+    // low passes behind unrelated hypotheses. Only that wholly failed search may
+    // replace their clouds and calibrations; existing fine candidates stay exact.
+    // Both rounds spend only the original comparison budgets that remain.
+    for retry_nonempty in [false, true] {
+        let eligible = if retry_nonempty {
+            fine.is_empty() && drivers >= 2
+        } else {
+            ordinary_pair_available && drivers < p.max_events
+        };
+        if !eligible
+            || !funnel.truncated.is_empty()
+            || p.max_events < 2
+            || std::ptr::eq(inp.coarse_dem, inp.fine_dem)
+        {
+            continue;
+        }
         let mut recovered_events = Vec::new();
         for (ei, ev) in evs.iter().enumerate() {
-            if drivers >= p.max_events {
+            if !retry_nonempty && drivers >= p.max_events {
                 break;
             }
-            if fine_terrain[ei] || funnel.hypotheses[ei].1 != Some(0) {
+            let Some(old_count) = funnel.hypotheses[ei].1 else {
+                continue;
+            };
+            if fine_terrain[ei] || retry_nonempty != (old_count > 0) {
                 continue;
             }
+            // Original clouds are already released. A replacement reuses its
+            // reservation, but a failed zero-count retry keeps the old allocation.
+            let retained_total = total.saturating_sub(old_count);
             let cap = p
                 .max_hyp_per_event
-                .min(p.max_hyp_total.saturating_sub(total));
+                .min(p.max_hyp_total.saturating_sub(retained_total));
             let set = hypotheses(ev, tracks, p, &frame, inp.fine_dem, atmo, t_base, cap);
             if set.count == 0 {
                 continue;
@@ -5056,10 +5071,21 @@ pub fn run(inp: &SearchInputs, p: &SearchParams, progress: &(dyn Fn(&str) + Sync
             nulls[ei] = calibrate(ev, &set, tracks, p, &frame, inp.fine_dem, atmo, t_base);
             fine_terrain[ei] = true;
             funnel.hypotheses[ei].1 = set.stored.as_ref().map(Vec::len);
-            warnings.push(format!(
-                "{}: coarse terrain supplied no hypotheses; fine terrain found {} candidate hypotheses after ordinary comparisons",
-                ev.id, set.count
-            ));
+            if retry_nonempty {
+                warnings.push(format!(
+                    "{}: {old_count} coarse-terrain hypotheses left no fine solution; fine terrain found {} candidate hypotheses",
+                    ev.id, set.count
+                ));
+            } else {
+                warnings.push(format!(
+                    "{}: coarse terrain supplied no hypotheses; fine terrain found {} candidate hypotheses after ordinary comparisons",
+                    ev.id, set.count
+                ));
+            }
+            total = retained_total;
+            if old_count > 0 {
+                drivers -= 1;
+            }
             if let Some(cloud) = &set.stored {
                 total += cloud.len();
                 drivers += 1;
@@ -5093,7 +5119,10 @@ pub fn run(inp: &SearchInputs, p: &SearchParams, progress: &(dyn Fn(&str) + Sync
             }
         }
         pending.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
-        funnel.event_pairs += pending.len();
+        // Replacing an existing driver revisits already counted event pairs.
+        if !retry_nonempty {
+            funnel.event_pairs += pending.len();
+        }
         let fine_inputs = SearchInputs {
             events: inp.events.clone(),
             tracks,
@@ -12822,6 +12851,9 @@ mod tests {
             let case = low_flyover_terrain_case(start);
             let (tracks, events, p) = (case.tracks, case.events, case.p);
             let frame = Frame::new(&p.region);
+            // The standalone C/D run now retries fine ground after it fails.
+            // Preserve its original coarse calibration as an independent reference.
+            let mut coarse_nulls = Vec::new();
             for (i, event) in events.iter().enumerate() {
                 let cloud = hypotheses(
                     event,
@@ -12834,7 +12866,22 @@ mod tests {
                     10_000,
                 );
                 assert_eq!(cloud.count > 0, i >= 2, "{}: {}", event.id, cloud.count);
+                if i >= 2 {
+                    assert_eq!(cloud.count, 1);
+                    coarse_nulls.push(calibrate(
+                        event,
+                        &cloud,
+                        &tracks,
+                        &p,
+                        &frame,
+                        &coarse,
+                        &atmo,
+                        start - 86_400.0,
+                    ));
+                }
             }
+            assert_eq!(coarse_nulls.len(), 2);
+            let ordinary_pair_work: usize = coarse_nulls.iter().map(|null| null.cloud).product();
             let input = SearchInputs {
                 heard_times: events.iter().map(|event| event.t_rec).collect(),
                 events,
@@ -12889,22 +12936,19 @@ mod tests {
             );
             assert_eq!(
                 serde_json::to_value(&recovered.nulls[2..]).unwrap(),
-                serde_json::to_value(&rejected.nulls).unwrap()
+                serde_json::to_value(&coarse_nulls).unwrap()
             );
             if start == 0.0 {
-                let ordinary_hypotheses: usize = rejected
-                    .funnel
-                    .hypotheses
-                    .iter()
-                    .map(|(_, n)| n.unwrap())
-                    .sum();
+                let ordinary_hypotheses: usize = coarse_nulls.iter().map(|null| null.cloud).sum();
                 for limit in ["drivers", "hypotheses", "quick", "fine"] {
                     let mut limited = p.clone();
                     match limit {
                         "drivers" => limited.max_events = 2,
                         "hypotheses" => limited.max_hyp_total = ordinary_hypotheses + 1,
-                        "quick" => limited.max_quick = rejected.funnel.joined,
-                        _ => limited.max_fine = rejected.funnel.fine_scored,
+                        // The C/D-only reference now includes a later fine-ground
+                        // retry. These limits must stop after the original 1x1 pair.
+                        "quick" => limited.max_quick = ordinary_pair_work,
+                        _ => limited.max_fine = ordinary_pair_work,
                     }
                     let refusal = run(&input, &limited, &|_| {});
                     assert!(refusal.candidates.is_empty(), "{limit}");
@@ -12967,6 +13011,197 @@ mod tests {
                         })
                 }));
                 assert!(expanded.funnel.truncated.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn fine_terrain_recovers_a_low_pair_hidden_by_nonempty_coarse_clouds() {
+        let coarse = FlatElevation(0.0);
+        let fine = FlatElevation(200.0);
+        let atmo = fdop_types::atmo::UniformAtmosphere(fdop_types::atmo::Medium::still(343.0));
+        for (start, n_alternatives) in [
+            (0.0, 2),
+            (1_788_895_000.0, 2),
+            (0.0, 1),
+            (1_788_895_000.0, 1),
+        ] {
+            let mut case = low_flyover_terrain_case(start);
+            case.events.truncate(2);
+            case.tracks.truncate(2);
+            case.p.max_events = 2;
+            let (lat, lon) = case.obs;
+            let enu = Enu::new(lat, lon, 0.0);
+            let down = enu.vec_to_ecef([0.0, 0.0, -200.0]);
+            // Catalogued alternatives fit these observed low passes above the
+            // coarse surface, but not the actual ground. A nonempty cloud must
+            // not hide the original physical aircraft above the fine surface.
+            // One alternative also exercises early empty-cloud recovery for B.
+            let alternatives: Vec<_> = case
+                .tracks
+                .iter()
+                .take(n_alternatives)
+                .cloned()
+                .map(|mut track| {
+                    track.key.push_str("-coarse");
+                    for position in &mut track.pos {
+                        *position = fdop_types::geo::add(*position, down);
+                    }
+                    track
+                })
+                .collect();
+            case.tracks.extend(alternatives);
+            let frame = Frame::new(&case.p.region);
+            for (i, event) in case.events.iter().enumerate() {
+                let cloud = hypotheses(
+                    event,
+                    &case.tracks,
+                    &case.p,
+                    &frame,
+                    &coarse,
+                    &atmo,
+                    start - 86_400.0,
+                    10_000,
+                );
+                assert_eq!(cloud.count > 0, i < n_alternatives);
+                assert!(cloud.stored.unwrap().iter().all(|hyp| hyp.trk >= 2));
+            }
+            let input = SearchInputs {
+                events: case.events.clone(),
+                heard_times: case.events.iter().map(|event| event.t_rec).collect(),
+                tracks: &case.tracks,
+                coarse_dem: &coarse,
+                fine_dem: &fine,
+                atmo: &atmo,
+            };
+            let supports_truth = |candidate: &Candidate| {
+                haversine_m(lat, lon, candidate.lat, candidate.lon) < 10.0
+                    && (candidate.t_start_utc - start).abs() < 0.1
+                    && ["A", "B"].iter().all(|&key| {
+                        candidate.events.iter().any(|m| {
+                            m.event == key && m.flight == key && m.chi < 0.1 && m.coverage == 1.0
+                        })
+                    })
+            };
+            let available = run(
+                &SearchInputs {
+                    events: input.events.clone(),
+                    heard_times: input.heard_times.clone(),
+                    coarse_dem: &fine,
+                    ..input
+                },
+                &case.p,
+                &|_| {},
+            );
+            assert!(available.candidates.iter().any(&supports_truth));
+            let recovered = run(&input, &case.p, &|_| {});
+            assert!(
+                recovered.candidates.iter().any(&supports_truth),
+                "nonempty coarse clouds hide the supported pair: {:?}",
+                recovered.funnel
+            );
+            assert!(recovered.funnel.truncated.is_empty());
+            assert_eq!(recovered.funnel.event_pairs, 1);
+            assert_eq!(recovered.funnel.hypotheses, available.funnel.hypotheses);
+            assert_eq!(
+                serde_json::to_value(&recovered.nulls).unwrap(),
+                serde_json::to_value(&available.nulls).unwrap()
+            );
+            // Both configured driver slots are full. The fine retry also reuses
+            // the original retained-cloud allowance instead of reserving it twice.
+            let mut limited = case.p.clone();
+            limited.max_hyp_total = available
+                .funnel
+                .hypotheses
+                .iter()
+                .map(|(_, count)| count.unwrap())
+                .sum();
+            let reused = run(&input, &limited, &|_| {});
+            assert!(reused.candidates.iter().any(&supports_truth));
+            assert!(reused.funnel.truncated.is_empty());
+
+            if start == 0.0 && n_alternatives == 2 {
+                let coarse_only = run(
+                    &SearchInputs {
+                        events: input.events.clone(),
+                        heard_times: input.heard_times.clone(),
+                        fine_dem: &coarse,
+                        ..input
+                    },
+                    &case.p,
+                    &|_| {},
+                );
+                assert!(!coarse_only.candidates.is_empty());
+                assert!(coarse_only.candidates.iter().all(|candidate| {
+                    candidate.events.iter().all(|m| m.flight.ends_with("-coarse"))
+                }));
+                for budget in ["quick", "fine"] {
+                    let mut exhausted = case.p.clone();
+                    if budget == "quick" {
+                        exhausted.max_quick = coarse_only.funnel.joined;
+                    } else {
+                        exhausted.max_fine = coarse_only.funnel.fine_scored;
+                    }
+                    let refusal = run(&input, &exhausted, &|_| {});
+                    assert!(refusal.candidates.is_empty(), "{budget}");
+                    assert!(!refusal.funnel.truncated.is_empty(), "{budget}");
+                    assert!(refusal.funnel.joined <= exhausted.max_quick);
+                    assert!(refusal.funnel.fine_scored <= exhausted.max_fine);
+                    assert!(!refusal.margin_passes(0.0));
+                }
+                let mut extra_tracks = case.tracks.clone();
+                let mut extra = extra_tracks[0].clone();
+                extra.key = "A-fine-alternative".into();
+                extra_tracks.push(extra);
+                let overflow = run(
+                    &SearchInputs {
+                        events: input.events.clone(),
+                        heard_times: input.heard_times.clone(),
+                        tracks: &extra_tracks,
+                        ..input
+                    },
+                    &limited,
+                    &|_| {},
+                );
+                assert!(overflow.candidates.is_empty());
+                assert_eq!(overflow.funnel.hypotheses[0].1, None);
+                assert!(!overflow.funnel.truncated.is_empty());
+                assert!(!overflow.margin_passes(0.0));
+                assert!(
+                    overflow
+                        .funnel
+                        .hypotheses
+                        .iter()
+                        .filter_map(|(_, count)| *count)
+                        .sum::<usize>()
+                        <= limited.max_hyp_total
+                );
+                let mut one_driver = case.p.clone();
+                one_driver.max_events = 1;
+                let refusal = run(&input, &one_driver, &|_| {});
+                assert!(refusal.candidates.is_empty());
+                assert!(refusal.funnel.truncated.is_empty());
+                let unavailable = FlatElevation(1000.0);
+                let unsupported = run(
+                    &SearchInputs {
+                        events: input.events.clone(),
+                        heard_times: input.heard_times.clone(),
+                        fine_dem: &unavailable,
+                        ..input
+                    },
+                    &case.p,
+                    &|_| {},
+                );
+                assert!(unsupported.candidates.is_empty());
+                assert_eq!(unsupported.funnel.hypotheses, coarse_only.funnel.hypotheses);
+                assert_eq!(
+                    serde_json::to_value(&unsupported.nulls).unwrap(),
+                    serde_json::to_value(&coarse_only.nulls).unwrap()
+                );
+                let mut wrong_clock = case.p.clone();
+                wrong_clock.start_lo += 30.0;
+                wrong_clock.start_hi += 30.0;
+                assert!(run(&input, &wrong_clock, &|_| {}).candidates.is_empty());
             }
         }
     }
