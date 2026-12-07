@@ -19,6 +19,26 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+### Restore missing aircraft through advertised replacement releases
+
+A partially parsed processed day can now use a different advertised release identity
+for the same original feed and UTC day. Previously an unavailable original tag could
+leave missing aircraft unrecoverable even when discovery supplied a usable alternative.
+Complete original raw feeds retain priority, every required feed remains present, and
+the repaired day records the identities actually used. A replacement must parse fully
+before it can overwrite an older raw checkpoint. Failed or incomplete replacements
+preserve usable old bytes; completed individual repairs survive another feed's failure
+and can be reused during a later online metadata outage without authorizing downloads.
+Healthy processed caches and offline reuse retain their existing behavior.
+
+The identical replacement regression fails with the previous helper in a native
+component. All five current component tests pass with exact production repair, ingest,
+raw-cache, build and publication helpers, actual `fdop-types`, and pinned compiler and
+dependencies. They cover real gzip/tar decoding, restored aircraft, both suffix
+directions, failed and partial replacements, unaffected feeds and durable progress.
+Production, test and exact-excerpt review plus diff checks pass. HTTP discovery, full
+fetch coordination, full workspace checks and reference/field replays remain unverified.
+
 ### Measure unused detected siblings after an empty catalogue search
 
 After every ordinary clock attempt finishes without a trace candidate, `locate` can

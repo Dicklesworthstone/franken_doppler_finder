@@ -1611,14 +1611,22 @@ aircraft-policy, altitude and feed checks. An unavailable or incompatible repair
 usable catalogue and its incomplete-data warning in place. If publishing an optional repair
 fails, the existing catalogue remains usable and the report explains the failure.
 
-Online requests can also repair a known-incomplete processed day when the original release
-identities are available. They reuse fully parsed raw feeds and retry only missing or
-partially parsed original feeds, with a warning before a potentially large download. Each
+Online requests can also repair a known-incomplete processed day when the required feeds
+have valid local checkpoints or advertised release identities. They reuse fully parsed
+raw feeds and retry only missing or partially parsed original feeds, with a warning before
+a potentially large download. Each
 feed gets one repair attempt in that request. A failed or still-incomplete replacement
 keeps the previous usable raw reports; the processed day is replaced only after every
 original required feed parses completely. Completed individual raw repairs remain reusable
 if another feed fails, while the old day catalogue and its missing-member warning stay
 available. Healthy cache hits and offline reuse keep their existing behavior.
+
+A different advertised release can replace an incomplete original feed only for the same
+feed and UTC day. A complete original raw checkpoint keeps priority, avoiding an unrelated
+download when another feed needs repair. A changed-tag download must parse completely
+before it can replace older raw reports. The repaired day records the actual selected
+release tags. Completed replacements remain reusable during a later online lookup outage;
+local identities authorize reuse only. They never authorize another archive download.
 
 Completed raw feed checkpoints live under `adsb/<YYYY-MM-DD>/raw/` as
 `<feed[+jets]>_<S>_<W>_<N>_<E>.fdopraw.gz`. They retain the filtered reports before
@@ -3067,6 +3075,25 @@ second weather wait; a larger footprint can require another archive download.
 ---
 
 ## Testing
+
+### Repair incomplete days through replacement release identities
+
+`advertised_replacement_tags_restore_aircraft_and_preserve_complete_original_feeds` and
+`replacement_feed_progress_survives_failure_and_missing_live_metadata` exercise actual
+gzip/tar reports and persisted day/raw stores. They require restoration of omitted
+aircraft, truthful selected tags, unchanged unaffected feeds, preservation of usable
+bytes after failed or partial replacement, and reuse of completed replacement progress.
+Controls cover both suffix directions, invalid day/feed/assets, offline and healthy
+caches, exact-original live priority and local-only identities without download authority.
+
+The identical advertised-replacement regression fails with the previous helper in a
+native component using the pinned compiler and dependencies. All five current repair
+component tests pass, including the two replacement tests and existing original-feed,
+partial-raw and durable-progress controls. The component uses exact production repair,
+ingest, raw-cache, build and publication helpers with the actual `fdop-types` crate.
+Independent production/test/excerpt review and diff checks pass. HTTP discovery and
+the full public fetch coordinator are outside this component; full workspace checks
+and reference/field replays remain unverified.
 
 ### Recover a catalogued pair from unused detected siblings
 
