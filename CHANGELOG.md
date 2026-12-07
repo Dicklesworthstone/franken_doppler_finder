@@ -19,6 +19,45 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+### Resume unattempted acoustic surveys after an empty catalogue comparison
+
+Two accepted acoustic fits can stop ordinary short-window recovery even when one aircraft
+has no catalogue support. After ordinary clock attempts and unused-sibling measurement
+both finish with a complete empty comparison, `locate` can now resume the unattempted
+short-window stages on the same selected audio source. It preserves stage order, original
+event IDs and observations, accepted-ridge ownership, remaining detector proposals and
+the existing detection and independent-event caps. New observations retain expanded-search
+provenance and refresh detection/event artifacts, weather, catalogue and terrain preparation.
+
+Comparison work is retained for each exact clock window across recovery and publication
+rechecks. The additive JSON field `funnel.confirmed` records actual full-confirmation work,
+including candidates later discarded by clock checks; retries cannot replenish that budget.
+Earlier truncation remains reported when a clock is revisited. Existing answers, incomplete
+catalogues/comparisons and decoy attempts retain their guarded paths, and decoys share the
+final observed evidence.
+
+The unchanged three-source regression also exposed a frequency-calibration gap: row
+normalization displaced part of the fast receding ridge while its raw spectral peak stayed
+on the injected curve. The first raw-only fit recovered the correct motion but retained
+only six seconds of continuous receding support, below the existing eight-second gate.
+An already accepted steep pass at the 0.5 s main-window floor can now retry that coverage-only
+calibration failure once with a 1 s main window. It keeps the same PCM, context, band,
+short-window companion, local three-bin raw correction and every original gate. Successful
+ordinary calibrations return unchanged; failed retries preserve their original measurement.
+Adopted results retain their own spectrum/window and a fit warning. No waveform, fixture
+geometry, search threshold or assertion was relaxed.
+
+The strict native physical regression now passes, including per-flight chi below 1,
+complete coverage, location within 30 m and clock within 0.1 s. The same final component
+also passes the existing sibling and ordinary short-recovery controls: three passed.
+Four actual core unit tests pass for deferred/eager equivalence, failed-round retention,
+calibrated continuation provenance and unchanged successful/failed main-window recoveries.
+The complete core unit-test target compiles. The broader confirmation-cap test was
+interrupted without a verdict; the new physical component verifies confirmation-budget
+exhaustion and recurring-clock accounting. Full application orchestration, workspace gates,
+release selftest and reference/field replays remain unverified after the full build reached
+the host's memory limit in upstream `asupersync 0.5.0`. No field-accuracy claim is made.
+
 ### Restore missing aircraft through advertised replacement releases
 
 A partially parsed processed day can now use a different advertised release identity

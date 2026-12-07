@@ -1022,7 +1022,9 @@ of accepted aircraft are excluded from that recovery. Every recovered candidate 
 unchanged measurement and aircraft checks; warnings identify added candidates and any cap.
 Initial events are ranked by measured quality and numbered `e1`, `e2`, ... with the same
 IDs in `detect` and `locate`. After a complete empty catalogue search, `locate` can append
-previously unused detected siblings; it preserves all original measurements and IDs.
+previously unused detected siblings, then resume unattempted short-window surveys if the
+expanded catalogue comparison also finishes empty. It preserves all original measurements
+and IDs and spends only the original detector's remaining allowance.
 This replaces `detect`'s former detector-order output and event numbering.
 If a family's primary lost its
 ridge around the closest approach, its detected harmonic siblings are tried strongest first until one passes
@@ -2527,8 +2529,18 @@ Design notes:
   accepted measurement stands. A recovered continuation uses its own spectrum and restored row
   background, including any renewed spectral band, and must also retain continuous support on
   both sides of the closest approach. Refused events keep their existing paths.
-  Final coverage, uncertainty and diagnostics use the selected trace and fit together. This adds at most
-  one ordinary budget of guided rounds to an accepted event; real-recording runtime has not been measured.
+  A steep accepted pass at the 0.5 s main-window floor can make one further calibration attempt
+  when the first raw-only fit fails solely for missing observations, continuous side support or
+  central-drop coverage. With an existing shorter companion window, it doubles the main window
+  to 1 s over the same PCM, analysis bounds, frequency band and background context. The narrower
+  spectral lobe can restore locally supported raw frequencies without extending the three-bin
+  correction or changing any qualification, fit or aircraft gate. The full continuous eight-second
+  sides must pass before adoption. Solver, fit and geometry failures retain the original path.
+  An adopted calibration keeps its own spectrum and `win_s`, and a fit warning records the retry.
+  Existing successful calibrations return unchanged; failed retries preserve the original measurement.
+  Final coverage, uncertainty and diagnostics use the selected trace and fit together. Ordinary
+  calibration uses one fitting budget, with at most one additional budget for this bounded retry;
+  real-recording runtime has not been measured.
 - **Steep passes get a matched window.** A 0.5 s main window stops holding a chirp at 1/win² = 4 Hz/s. Frames
   steeper than that read a second spectrogram, with the window that matches the latest fit's maximum
   received chirp. That maximum occurs d/c before the heard closest approach and is larger than its CPA
@@ -2630,11 +2642,17 @@ Design notes:
 - **An empty catalogue search can expose a missing measured aircraft.** Two accepted acoustic
   fits do not establish that two catalogued flights explain them. After all ordinary clock
   attempts finish with a complete empty trace search, `locate` can measure remaining detected
-  siblings once on the same selected audio source and analysis interval. Original events and
-  IDs stay intact, and appended observations pass the existing measurement and independence
-  gates under the 24-event limit. They retain expanded-search provenance. Weather and catalogue
-  coverage are checked again for the expanded observations; earlier work at the same clock
-  still consumes the original quick/fine allowances. Decoys reuse the finalized observations.
+  siblings once on the same selected audio source and analysis interval. If their comparison
+  also finishes empty, it resumes the remaining short-window survey stages in their original
+  order. Stages already attempted and detector proposals already spent stay consumed; all
+  accepted observed ridges retain ownership, including aircraft absent from the catalogue.
+  Original events and IDs stay intact, and appended observations pass the existing measurement
+  and independence gates under the 24-event limit. They retain expanded-search provenance.
+  Weather and catalogue coverage are checked again for expanded observations, and detection,
+  event and figure outputs include the appended evidence. Earlier work at the same exact clock
+  window still consumes the original quick, fine and confirmation allowances, even if an
+  intervening publication check searched a different window. Prior comparison cuts remain
+  reported. Decoys reuse the finalized observations.
   An incomplete comparison or catalogue, an existing standing answer or a decoy attempt does
   not trigger this recovery.
 - **Measurement slots belong to independent aircraft events.** The same measured-curve comparison used by
@@ -2898,6 +2916,9 @@ original successes.
 
 Additional grids consume only the remaining `max_fine` allowance and count in
 `funnel.fine_scored`. A deferred grid with no eligible uncovered nodes consumes no budget.
+`funnel.confirmed` counts candidates admitted to full confirmation, including candidates
+later removed by the independent-clock check. Retries at the same exact recording-start
+window retain these consumed quick, fine and confirmation counts and any earlier cuts.
 Untested alternatives at budget exhaustion produce a warning and a truncation that fails
 the existing margin gate. Exact duplicate seeds are tried once. The extent check uses the
 actual rounded local grid, not the larger grouping cell. It does not resample shifted grid
@@ -3075,6 +3096,41 @@ second weather wait; a larger footprint can require another archive download.
 ---
 
 ## Testing
+
+### Resume unused surveys and retain raw-frequency calibration
+
+`unused_short_survey_supplies_a_catalogued_pair` synthesizes an 83 Hz fast pass, a quiet
+catalogued 450 Hz pass and an uncatalogued 650 Hz pass. Ordinary measurement accepts the
+450/650 Hz events, with no usable fast detection; sibling recovery adds nothing and the
+catalogue comparison completes empty. Resuming the remaining surveys must recover both
+catalogued flights within 30 m and 0.1 s, each with chi below 1 and complete trace coverage.
+Original serialized observations and detections remain unchanged. The test also checks
+proposal exhaustion, event/detection caps, wrong-clock refusal, recurring exact clock
+windows, cumulative quick/fine/confirmation allowances and persistent truncation.
+
+The same unchanged waveform exposed a displaced normalized receding ridge. Direct raw
+spectral evidence identified the correct frequency, but the original raw-only calibration
+retained only 5.98 s of continuous receding support. The bounded longer-window retry restores
+9.93 s, clears the existing eight-second gate and lowers the fast match's chi from 1.146 to
+0.252. The final regression requires the adopted 1 s spectrum and its single fit warning.
+These are synthetic checks, not field-accuracy or performance measurements.
+
+All three exact-helper component regressions pass with the actual core/types libraries and
+pinned compiler/dependencies: the new case, existing deferred-sibling case and ordinary
+short-window control. Four actual `fdop-core` unit tests also pass:
+`deferred_diagnostics_match_eager_refinement`,
+`failed_later_round_retains_successful_trace_and_fit`,
+`continued_aircraft_use_raw_frequencies_from_their_own_spectrum` and
+`main_window_retry_preserves_successful_measurements_and_failed_recoveries`.
+The full core unit-test target compiles. The broader `confirmer_cap_is_reported` run was
+interrupted without a verdict after several minutes; its added counter assertions are not
+claimed as passed. The new physical component does exercise spent confirmation budgets.
+
+Full `locate` orchestration, selected-source re-decoding, weather/catalogue expansion,
+decoy dispatch and report writes remain outside the completed runtime checks. A full
+workspace check was stopped under memory pressure in upstream `asupersync 0.5.0`; complete
+workspace checks, release selftest and reference/field replays remain unverified. Workspace
+format checking reports differences in existing files; focused syntax and diff checks pass.
 
 ### Repair incomplete days through replacement release identities
 

@@ -700,6 +700,8 @@ struct Guided {
     reasons: Vec<String>,
     /// The next round's narrowed tolerance, retained so a continuation follows the same ridge.
     band: f64,
+    /// Set only when optional raw calibration adopts a longer main spectrum.
+    raw_calibration_window_s: Option<f64>,
 }
 
 /// One continuation of an already fitted ridge. Only missing side or central-drop coverage can
@@ -774,6 +776,7 @@ fn guided_rounds(
         prepared: None,
         reasons: Vec::new(),
         band,
+        raw_calibration_window_s: None,
     };
     // From the latest fit, since a detection can rate a steep pass far too gently.
     let mut fitted_roc = roc;
@@ -948,7 +951,9 @@ fn passes(g: &Guided, det_t0r: f64, span: f64, p: &MeasureParams) -> bool {
 
 /// Refine an accepted aircraft using only locally supported raw spectral vertices. Discovery
 /// may use a normalised peak without such a vertex, but that point cannot provide an unbiased
-/// frequency. A failed calibration leaves the accepted trace available to the caller.
+/// frequency. If a fitted calibration loses only observation coverage, one longer main window
+/// may resolve its narrow raw ridge. A failed calibration leaves the accepted trace available;
+/// an adopted replacement carries its own spectrum to the caller.
 fn raw_calibrated_rounds(
     fr: &Frames,
     accepted: &Guided,
@@ -956,7 +961,7 @@ fn raw_calibrated_rounds(
     span: f64,
     p: &MeasureParams,
     fit_trace: &mut impl FnMut(&[f64], &[f64], f64, Side) -> Result<PreparedFit, String>,
-) -> Option<Guided> {
+) -> Option<(Guided, Option<Spec>)> {
     if !passes(accepted, det_t0r, span, p) {
         return None;
     }
@@ -976,12 +981,62 @@ fn raw_calibrated_rounds(
         None,
         fit_trace,
     );
-    (passes(&calibrated, det_t0r, span, p)
+    if passes(&calibrated, det_t0r, span, p)
         && calibrated
             .prepared
             .as_ref()
-            .is_some_and(|f| aircraft_geometry(&f.best())))
-    .then_some(calibrated)
+            .is_some_and(|f| aircraft_geometry(&f.best()))
+    {
+        return Some((calibrated, None));
+    }
+    // A broad main-window lobe can overlap a long asymptote's row background.
+    // Keep the three-bin raw-vertex rule; resolve the observed lobe with a longer
+    // window instead. Solver, fit and aircraft-geometry failures do not retry.
+    // Restrict this to steep fits with the existing half-second main and shorter
+    // companion, preserving the established short-spectrum routing.
+    if !calibrated.reasons.is_empty()
+        || fr.spec.meta.win_s != MIN_MAIN_WIN_S
+        || window_for_roc(peak_received_chirp(b.f0, b.v, b.d, p.c)) >= MIN_MAIN_WIN_S
+    {
+        return None;
+    }
+    let fitted = calibrated.prepared.as_ref()?;
+    if !aircraft_geometry(&fitted.best()) {
+        return None;
+    }
+    let g = gate(&calibrated.trace, fitted.inlier_times(), &fitted.best(), det_t0r, span, p);
+    let lacks_points = calibrated.trace.len() < p.min_points;
+    let lacks_side = g.span_approach_s < p.min_side_s || g.span_recede_s < p.min_side_s;
+    let lacks_drop = g.drop_traversed < p.min_drop_traversed;
+    let failures = usize::from(lacks_points) + usize::from(lacks_side) + usize::from(lacks_drop);
+    let win = (2.0 * fr.spec.meta.win_s).min(2.0);
+    if failures == 0 || g.reasons.len() != failures || win <= fr.spec.meta.win_s {
+        return None;
+    }
+    let mut spec = stft_band_db(
+        &fr.x[fr.s0..fr.s1], fr.sr, win, p.hop_s, fr.fmin, fr.fmax, p.df_max, fr.ca,
+    ).ok()?;
+    let background = measurement_background(&mut spec, &fr.x[fr.s0..fr.s1]);
+    let mut calibrated = guided_rounds(
+        &Frames { raw_only: true, spec: &spec, background: &background, ..*fr },
+        (b.f0, b.v, b.d, b.t0r),
+        (3.0 * b.rmse).clamp(1.0, (0.04 * b.f0).clamp(3.0, 12.0)),
+        peak_received_chirp(b.f0, b.v, b.d, p.c),
+        p,
+        None,
+        fit_trace,
+    );
+    if passes(&calibrated, det_t0r, span, p)
+        && calibrated.prepared.as_ref().is_some_and(|f| {
+            aircraft_geometry(&f.best())
+                && contiguous_side_support(f.inlier_times(), f.best().t0r).complete(p.min_side_s)
+        })
+    {
+        calibrated.raw_calibration_window_s = Some(win);
+        Some((calibrated, Some(spec)))
+    } else {
+        None
+    }
 }
 
 /// A second start for an event whose guided rounds the gates refused. The detection's curve can
@@ -1140,7 +1195,7 @@ fn continued_rounds(
     // A recovered pass becomes an aircraft only here, after the ordinary calibration point.
     // Use this continuation's own spectrum and row offsets, including a renewed approach
     // band, so its physical parameters receive the same metrology as an ordinary pass.
-    if let Some(calibrated) = raw_calibrated_rounds(
+    if let Some((calibrated, longer)) = raw_calibrated_rounds(
         frames.as_ref().unwrap_or(fr),
         &continued,
         det_t0r,
@@ -1151,6 +1206,9 @@ fn continued_rounds(
         contiguous_side_support(f.inlier_times(), f.best().t0r).complete(p.min_side_s)
     }) {
         continued = calibrated;
+        if longer.is_some() {
+            spec = longer;
+        }
     }
     Some((continued, spec))
 }
@@ -1168,7 +1226,7 @@ fn main_window_recovered_rounds(
     span: f64,
     p: &MeasureParams,
     fit_trace: &mut impl FnMut(&[f64], &[f64], f64, Side) -> Result<PreparedFit, String>,
-) -> Option<Guided> {
+) -> Option<(Guided, Option<Spec>)> {
     let partial = first.prepared.is_none()
         && !first.trace.is_empty()
         && first.trace.len() < MIN_GUIDED_POINTS;
@@ -1211,13 +1269,15 @@ fn main_window_recovered_rounds(
     }
     // Calibration reads the same recovery observations. Its existing optional policy
     // retains an already qualified candidate when calibration itself cannot qualify.
-    if let Some(calibrated) =
+    let mut spec = None;
+    if let Some((calibrated, longer)) =
         raw_calibrated_rounds(&frames, &recovered, det.t0r, span, p, fit_trace)
         && accepted(&calibrated)
     {
         recovered = calibrated;
+        spec = longer;
     }
-    Some(recovered)
+    Some((recovered, spec))
 }
 
 fn measurement_band(f0: f64, v: f64, sr: u32, c: f64) -> (f64, f64) {
@@ -1348,13 +1408,14 @@ fn measure_with_recovery(
         chosen = second;
         quality.reseeded = true;
     }
-    if let Some(calibrated) =
+    let mut renewed_spec = None;
+    if let Some((calibrated, longer)) =
         raw_calibrated_rounds(&frames, &chosen, det.t0r, span, p, &mut fit_trace)
         && (!partial || supports_cpa(&calibrated))
     {
         chosen = calibrated;
+        renewed_spec = longer;
     }
-    let mut renewed_spec = None;
     if p.free_reseed
         && !quality.reseeded
         && allow_continuation
@@ -1368,14 +1429,15 @@ fn measure_with_recovery(
     if p.free_reseed
         && allow_main_recovery
         && !passes(&chosen, det.t0r, span, p)
-        && let Some(recovered) =
+        && let Some((recovered, longer)) =
             main_window_recovered_rounds(&frames, &chosen, det, span, p, &mut fit_trace)
     {
         chosen = recovered;
+        renewed_spec = longer;
         quality.reseeded = true;
     }
     // All attempts have released the original spectrum borrow before a successful
-    // continuation's owned spectrum replaces it. A failed recovery changes neither.
+    // continuation or calibration replaces it. A failed recovery changes neither.
     if let Some(wide) = renewed_spec {
         spec = wide;
     }
@@ -1383,6 +1445,7 @@ fn measure_with_recovery(
         trace,
         prepared,
         reasons,
+        raw_calibration_window_s,
         ..
     } = chosen;
     quality.reasons = reasons;
@@ -1390,7 +1453,15 @@ fn measure_with_recovery(
         .as_ref()
         .map(|f| gate(&trace, f.inlier_times(), &f.best(), det.t0r, span, p));
     // Only the final accepted trace needs uncertainty profiles and manoeuvre diagnostics.
-    let fit = prepared.map(PreparedFit::complete);
+    let mut fit = prepared.map(PreparedFit::complete);
+    if let Some(window) = raw_calibration_window_s
+        && let Some(fit) = &mut fit
+    {
+        fit.warnings.push(format!(
+            "raw-frequency calibration used a {window:.2} s main window after the original {:.2} s calibration lacked observation coverage; all original quality gates and local three-bin raw-vertex rules were retained",
+            MIN_MAIN_WIN_S,
+        ));
+    }
     // Keep only the analysis window plus a scoring margin in memory.
     let keep_a = spec.frame_index((ta - 60.0).max(spec.t[0]));
     let keep_b = (spec.frame_index((tb + 60.0).min(spec.t[spec.nt() - 1])) + 1).min(spec.nt());

@@ -2481,6 +2481,9 @@ pub struct Funnel {
     /// Fine grids actually attempted, including alternatives for failed representatives.
     pub fine_scored: usize,
     pub fine_passed: usize,
+    /// Candidates given the full confirmer search, including ones later removed
+    /// by the independent-clock check. Retries must retain this consumed work.
+    pub confirmed: usize,
     pub truncated: Vec<String>,
 }
 
@@ -5211,6 +5214,7 @@ pub fn run(inp: &SearchInputs, p: &SearchParams, progress: &(dyn Fn(&str) + Sync
     // confirmers + unheard close passes for the leading candidates
     let tix = TimeIndex::with_atmosphere(tracks, atmo);
     let n_conf = cands.len().min(p.max_confirm);
+    funnel.confirmed = n_conf;
     if n_conf < cands.len() {
         funnel
             .truncated
@@ -19321,6 +19325,8 @@ mod tests {
         case.p.max_confirm = usize::MAX;
         let res = run_case(&case, med);
         assert!(!res.candidates.is_empty(), "{:?}", res.funnel);
+        assert!(res.funnel.confirmed >= res.candidates.len());
+        assert!(res.funnel.confirmed <= res.funnel.fine_passed);
         assert!(
             !res.funnel
                 .truncated
@@ -19331,6 +19337,7 @@ mod tests {
         );
         case.p.max_confirm = 0;
         let res = run_case(&case, med);
+        assert_eq!(res.funnel.confirmed, 0);
         assert!(
             res.funnel
                 .truncated

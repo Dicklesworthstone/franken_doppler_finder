@@ -1648,6 +1648,15 @@ struct PreparedRecording<'a> {
     measurements: &'a AudioMeasurements,
 }
 
+const SHORT_RECOVERY_STAGES: [detect::FastRecoveryStage; 6] = [
+    detect::FastRecoveryStage::EdgeAndRefused,
+    detect::FastRecoveryStage::ShortInterior,
+    detect::FastRecoveryStage::OrdinaryShortInterior,
+    detect::FastRecoveryStage::OrdinaryEdges,
+    detect::FastRecoveryStage::CompactContrast,
+    detect::FastRecoveryStage::CompactContrastEdges,
+];
+
 #[derive(Clone)]
 pub(crate) struct AudioMeasurements {
     detections: Vec<Detection>,
@@ -1658,6 +1667,10 @@ pub(crate) struct AudioMeasurements {
     pub(crate) warnings: Vec<String>,
     detect_s: f64,
     measure_s: f64,
+    /// The first unattempted short-survey stage and the detector's actual unused
+    /// proposal allowance. A later empty catalogue search may resume this work.
+    next_recovery_stage: usize,
+    remaining_candidates: usize,
 }
 
 /// Survey harmonic families are provisional. If they leave a recording short of the two
@@ -1778,6 +1791,261 @@ fn measure_deferred_siblings(
     Ok(newly_eligible)
 }
 
+fn deferred_surveys_available(measured: &AudioMeasurements) -> bool {
+    measured.next_recovery_stage < SHORT_RECOVERY_STAGES.len()
+        && measured.remaining_candidates > 0
+        && measured.detections.len() < DetectParams::default().max_detections
+        && search::independent_measured_events(&measured.events, 0.0).len() < measure::MAX_MEASURED
+}
+
+/// Continue the original bounded surveys only after both ordinary observations
+/// and any previously detected siblings have left a complete empty comparison.
+fn measure_deferred_surveys(
+    x: &[f32],
+    sr: u32,
+    measured: &mut AudioMeasurements,
+    log: &Arc<Log>,
+    survey_path: Option<&Path>,
+) -> Result<usize, String> {
+    if !deferred_surveys_available(measured) {
+        return Ok(0);
+    }
+    let before: std::collections::HashSet<_> =
+        search::independent_measured_events(&measured.events, 0.0)
+            .into_iter()
+            .map(|e| e.id)
+            .collect();
+    let first_stage = measured.next_recovery_stage;
+    let first_detection = measured.detections.len();
+    let first_event = measured.events.len();
+    let t = Instant::now();
+    let (ls, survey) = detect::survey(x, sr, &DetectParams::default())?;
+    measured.detect_s += t.elapsed().as_secs_f64();
+    let t = Instant::now();
+    let before_detect_s = measured.detect_s;
+    measure_short_recovery_stages(x, sr, &survey, measured, log, measure::MAX_MEASURED);
+    let independent = search::independent_measured_events(&measured.events, 0.0);
+    let newly_eligible = independent
+        .iter()
+        .filter(|e| !before.contains(&e.id))
+        .count();
+    let warning = format!(
+        "after a complete empty trace search, resumed remaining short-window surveys from stage {}: {} new detections, {} new measurements and {newly_eligible} newly eligible independent aircraft observations; original observations and IDs are unchanged, every stage keeps the original proposal/detection/event limits, and all added measurements count as measured past the old line",
+        first_stage + 1,
+        measured.detections.len() - first_detection,
+        measured.events.len() - first_event,
+    );
+    log.say(&warning);
+    measured.warnings.push(warning);
+    if independent.len() >= measure::MAX_MEASURED
+        && measured.next_recovery_stage < SHORT_RECOVERY_STAGES.len()
+    {
+        measured.audit_limited = true;
+        measured.warnings.push(format!(
+            "deferred short-window recovery reached the existing {} independent-event limit; remaining surveys were not attempted",
+            measure::MAX_MEASURED,
+        ));
+    }
+    if measured.remaining_candidates == 0 {
+        measured.audit_limited = true;
+        measured.warnings.push("the audio detector exhausted or could not account for its remaining candidate-cell budget; additional flyovers may remain unmeasured".into());
+    }
+    measured.measure_s +=
+        (t.elapsed().as_secs_f64() - (measured.detect_s - before_detect_s)).max(0.0);
+    if let Some(path) = survey_path
+        && let Err(error) = survey_png(&ls, &survey, &measured.detections, &measured.events, path)
+    {
+        log.say(&format!("survey.png: {error}"));
+    }
+    Ok(newly_eligible)
+}
+
+/// Run each remaining recovery stage at most once. Ordinary measurement stops at
+/// two aircraft; a failed catalogue comparison may continue toward the same
+/// existing event cap. Only accepted observed ridges own later-stage evidence.
+fn measure_short_recovery_stages(
+    x: &[f32],
+    sr: u32,
+    survey: &Spec,
+    measured: &mut AudioMeasurements,
+    log: &Arc<Log>,
+    target: usize,
+) -> usize {
+    let dp = DetectParams::default();
+    let mp = MeasureParams::default();
+    let ordinary_aircraft = search::independent_measured_events(&measured.events, 0.0).len();
+    if ordinary_aircraft >= target {
+        return 0;
+    }
+    if measured.detections.len() >= dp.max_detections {
+        measured.audit_limited = true;
+        measured
+            .warnings
+            .push("short-window recovery skipped because the detection slots are full".into());
+        return 0;
+    }
+    if measured.remaining_candidates == 0
+        || measured.next_recovery_stage >= SHORT_RECOVERY_STAGES.len()
+    {
+        return 0;
+    }
+    log.say(&format!(
+        "{ordinary_aircraft} independent aircraft measured; checking unclaimed recording edges, refused detections and brief interior passes with shorter surveys"
+    ));
+    let first_recovery = measured.detections.len();
+    let mut recovery_cut = 0;
+    let mut interior_incomplete = false;
+    let mut sibling_measurements = 0;
+    while measured.next_recovery_stage < SHORT_RECOVERY_STAGES.len() {
+        let measured_aircraft = search::independent_measured_events(&measured.events, 0.0).len();
+        if measured_aircraft >= target {
+            break;
+        }
+        let stage = SHORT_RECOVERY_STAGES[measured.next_recovery_stage];
+        measured.next_recovery_stage += 1;
+        let owners: Vec<_> = measured
+            .events
+            .iter()
+            .filter(|event| event.is_aircraft_like())
+            .map(|event| {
+                let detection = &measured.detections[event.detection.id];
+                let family = detection.harmonic_of.unwrap_or(detection.id);
+                detect::RecoveryOwner {
+                    trace: &event.trace,
+                    harmonics: measured
+                        .detections
+                        .iter()
+                        .filter(|d| {
+                            d.id != detection.id
+                                && (d.id == family || d.harmonic_of == Some(family))
+                        })
+                        .map(|d| d.f0 / detection.f0)
+                        .collect(),
+                }
+            })
+            .collect();
+        let refused: Vec<_> = measured
+            .events
+            .iter()
+            .filter(|event| !event.is_aircraft_like())
+            .map(|event| &measured.detections[event.detection.id])
+            .collect();
+        let started = Instant::now();
+        let recovery = detect::recover_fast_passes_stage_with_owners(
+            x,
+            sr,
+            &dp,
+            dp.max_detections - measured.detections.len(),
+            measured.remaining_candidates,
+            &owners,
+            &refused,
+            stage,
+        );
+        measured.detect_s += started.elapsed().as_secs_f64();
+        match recovery {
+            Ok(batch) => {
+                measured.remaining_candidates = batch.remaining_candidates;
+                recovery_cut += batch.cut;
+                interior_incomplete |= batch.interior_incomplete;
+                let mut recovered = batch.detections;
+                let first_detection = measured.detections.len();
+                for d in &mut recovered {
+                    d.id += first_detection;
+                    d.harmonic_of = d.harmonic_of.map(|id| id + first_detection);
+                }
+                measured.detections.extend(recovered);
+                let recovery_prim: Vec<&Detection> = measured.detections[first_detection..]
+                    .iter()
+                    .filter(|d| d.harmonic_of.is_none() && d.score >= dp.thr_db)
+                    .collect();
+                let first_event = measured.events.len();
+                let remaining_events = measure::MAX_MEASURED.saturating_sub(measured_aircraft);
+                let mut recovered_events = measure::measure_ranked_counted(
+                    recovery_prim.len(),
+                    remaining_events,
+                    |ranks| {
+                        recovery_prim[ranks.clone()]
+                            .par_iter()
+                            .enumerate()
+                            .map(|(i, d)| {
+                                measure::measure_family(
+                                    x,
+                                    sr,
+                                    survey,
+                                    d,
+                                    &measured.detections,
+                                    &format!("e{}", first_event + ranks.start + i + 1),
+                                    &mp,
+                                )
+                            })
+                            .collect()
+                    },
+                    |events| search::independent_measured_events(events, 0.0).len(),
+                );
+                if recovery_prim.len() > recovered_events.len() {
+                    measured.audit_limited = true;
+                    measured.warnings.push(format!(
+                        "short-window recovery measured {} of {} families, reaching the limit of {} independent aircraft events; the rest only mark passes as heard",
+                        recovered_events.len(), recovery_prim.len(), measure::MAX_MEASURED,
+                    ));
+                }
+                measured
+                    .added
+                    .extend(recovered_events.iter().map(|e| e.id.clone()));
+                measured.events.append(&mut recovered_events);
+                let siblings = measure_family_siblings_to_limit(
+                    x,
+                    sr,
+                    survey,
+                    &measured.detections,
+                    &mut measured.events,
+                    dp.thr_silence_db,
+                    &mp,
+                    target,
+                );
+                sibling_measurements += siblings.len();
+                measured
+                    .added
+                    .extend(measured.events[siblings].iter().map(|e| e.id.clone()));
+            }
+            Err(error) => {
+                measured.audit_limited = true;
+                measured.warnings.push(format!(
+                    "short-window recovery failed: {error}; retaining the measurements collected so far",
+                ));
+                // The failed stage can have spent work without returning its
+                // balance. No later retry may reuse that unknown allowance.
+                measured.remaining_candidates = 0;
+                measured.next_recovery_stage = SHORT_RECOVERY_STAGES.len();
+                break;
+            }
+        }
+    }
+    let recovered_count = measured.detections.len() - first_recovery;
+    if recovered_count > 0 || ordinary_aircraft == 0 {
+        let before = if target == 2 {
+            "ordinary measurement"
+        } else {
+            "measurement before continuation"
+        };
+        measured.warnings.push(format!(
+            "short-window recovery: {before} found {ordinary_aircraft} independent aircraft; the recording's fast edges and refused detections, followed by brief fast and ordinary-speed interior passes, ordinary-speed true edges and short contrast curves through the interior and true edges as needed, supplied {recovered_count} candidates within the remaining detection budget; only accepted measured ridges and harmonic families own evidence between stages; all use the existing measurement gates and count as measured past the old line",
+        ));
+    }
+    measured.audit_limited |= interior_incomplete || recovery_cut > 0;
+    if interior_incomplete {
+        measured.warnings.push(
+            "short-window recovery could not confirm complete coverage within the existing candidate allowance or detection slots; other flyovers may remain undetected".into(),
+        );
+    }
+    if recovery_cut > 0 {
+        measured.warnings.push(format!(
+            "short-window recovery discarded at least {recovery_cut} candidate curves at the remaining detection limit; discarded curves neither explain events nor mark passes as heard",
+        ));
+    }
+    sibling_measurements
+}
+
 fn write_measured_events(
     run_dir: &Path,
     events: &[MeasuredEvent],
@@ -1798,7 +2066,7 @@ fn write_measured_events(
 
 /// The expanded event set gets only the comparison work left by its failed
 /// search at this same clock. Its current clouds and distinct pair count remain
-/// separate from cumulative attempts through the quick and fine scorers.
+/// separate from cumulative quick, fine and confirmation work.
 fn search_with_previous_work(
     input: &SearchInputs<'_>,
     params: &SearchParams,
@@ -1811,15 +2079,53 @@ fn search_with_previous_work(
     let mut remaining = params.clone();
     remaining.max_quick = remaining.max_quick.saturating_sub(work.joined);
     remaining.max_fine = remaining.max_fine.saturating_sub(work.fine_scored);
+    remaining.max_confirm = remaining.max_confirm.saturating_sub(work.confirmed);
     let mut result = search::run(input, &remaining, progress);
     result.funnel.joined += work.joined;
     result.funnel.quick_passed += work.quick_passed;
     result.funnel.fine_scored += work.fine_scored;
     result.funnel.fine_passed += work.fine_passed;
+    result.funnel.confirmed += work.confirmed;
+    for cut in &work.truncated {
+        if !result.funnel.truncated.contains(cut) {
+            result.funnel.truncated.push(cut.clone());
+            result.warnings.push(format!(
+                "earlier comparison at this clock was truncated: {cut}"
+            ));
+        }
+    }
     result.warnings.push(format!(
-        "deferred sibling search retained the earlier empty comparison's {} event pairs, {} quick checks and {} fine grids in its work accounting; event_pairs describes the expanded event set",
-        work.event_pairs, work.joined, work.fine_scored,
+        "deferred measurement search retained earlier same-clock work: {} event pairs, {} quick checks, {} fine grids and {} confirmation searches; event_pairs describes the current event set",
+        work.event_pairs, work.joined, work.fine_scored, work.confirmed,
     ));
+    result
+}
+
+/// Publication coverage can change as a larger detection footprint is checked,
+/// then return to an earlier clock. Retain each exact window's cumulative work
+/// so an intervening window cannot reset its comparison allowances or cuts.
+fn search_with_work_history(
+    input: &SearchInputs<'_>,
+    params: &SearchParams,
+    history: &mut Vec<((f64, f64), search::Funnel)>,
+    progress: &(dyn Fn(&str) + Sync),
+) -> search::SearchResult {
+    let clock = (params.start_lo, params.start_hi);
+    if !clock.0.is_finite() || !clock.1.is_finite() {
+        return search::run(input, params, progress);
+    }
+    let previous = history.iter().position(|(window, _)| *window == clock);
+    let result = search_with_previous_work(
+        input,
+        params,
+        previous.map(|index| &history[index].1),
+        progress,
+    );
+    if let Some(index) = previous {
+        history[index].1 = result.funnel.clone();
+    } else {
+        history.push((clock, result.funnel.clone()));
+    }
     result
 }
 
@@ -1833,7 +2139,7 @@ pub(crate) fn measure_recording(
     let t = Instant::now();
     let dp = DetectParams::default();
     let (ls, lin) = detect::survey(x, sr, &dp)?;
-    let (mut dets, det_cut, mut remaining_candidates) =
+    let (dets, det_cut, remaining_candidates) =
         detect::detect_counted_with_budget(&ls, &dp);
     let n_strong = dets
         .iter()
@@ -1859,7 +2165,7 @@ pub(crate) fn measure_recording(
             if det_cut >= 2 * dp.max_detections { "+" } else { "" },
         ));
     }
-    let mut detect_s = t.elapsed().as_secs_f64();
+    let detect_s = t.elapsed().as_secs_f64();
     let t = Instant::now();
     let mp = MeasureParams::default();
     // Every primary from the silence line up is measured strongest first. Refused, duplicate
@@ -1891,7 +2197,7 @@ pub(crate) fn measure_recording(
         },
         |events| search::independent_measured_events(events, 0.0).len(),
     );
-    let mut audit_limited = det_cut > 0 || prim.len() > events.len();
+    let audit_limited = det_cut > 0 || prim.len() > events.len();
     if prim.len() > events.len() {
         warnings.push(format!(
             "measured the {} strongest of {} flyover detections, reaching the limit of {max_measured} independent aircraft events; the rest neither drive nor confirm the answer, though they still count as heard",
@@ -1907,199 +2213,52 @@ pub(crate) fn measure_recording(
         measure_missing_family_siblings(x, sr, &lin, &dets, &mut events, dp.thr_silence_db, &mp);
     let mut sibling_measurements = siblings.len();
     added_ranks.extend(events[siblings].iter().map(|e| e.id.clone()));
-    let mut recovery_detect_s = 0.0;
-    // A one-second survey can smear a steep, short pass, and even an ordinary-speed
-    // close pass can fade before the full templates' long halves end.
-    // A location needs two independent passes. Preserve the observed ridges of any accepted
-    // aircraft so another fit of that same sound cannot manufacture the missing second event.
-    let ordinary_aircraft = search::independent_measured_events(&events, 0.0).len();
-    if ordinary_aircraft < 2 && dets.len() >= dp.max_detections {
-        audit_limited = true;
-        warnings.push("short-window recovery skipped because the detection slots are full".into());
-    }
-    if ordinary_aircraft < 2 && dets.len() < dp.max_detections && remaining_candidates > 0 {
-        log.say(&format!(
-            "{ordinary_aircraft} independent aircraft measured; checking unclaimed recording edges, refused detections and brief interior passes with shorter surveys"
-        ));
-        let first_recovery = dets.len();
-        let mut recovery_cut = 0;
-        let mut interior_incomplete = false;
-        for stage in [
-            detect::FastRecoveryStage::EdgeAndRefused,
-            detect::FastRecoveryStage::ShortInterior,
-            detect::FastRecoveryStage::OrdinaryShortInterior,
-            detect::FastRecoveryStage::OrdinaryEdges,
-            detect::FastRecoveryStage::CompactContrast,
-            detect::FastRecoveryStage::CompactContrastEdges,
-        ] {
-            let measured_aircraft = search::independent_measured_events(&events, 0.0).len();
-            if measured_aircraft >= 2 {
-                break;
-            }
-            // Measure the earlier recovery before it may own evidence in the short bank.
-            // Failed seeds still consume their detection slots and proposal allowance;
-            // only an accepted observed ridge (and its harmonics) can hide later sound.
-            let owners: Vec<_> = events
-                .iter()
-                .filter(|event| event.is_aircraft_like())
-                .map(|event| {
-                    let measured = &dets[event.detection.id];
-                    let family = measured.harmonic_of.unwrap_or(measured.id);
-                    detect::RecoveryOwner {
-                        trace: &event.trace,
-                        harmonics: dets
-                            .iter()
-                            .filter(|d| {
-                                d.id != measured.id
-                                    && (d.id == family || d.harmonic_of == Some(family))
-                            })
-                            .map(|d| d.f0 / measured.f0)
-                            .collect(),
-                    }
-                })
-                .collect();
-            let refused: Vec<_> = events
-                .iter()
-                .filter(|event| !event.is_aircraft_like())
-                .map(|event| &dets[event.detection.id])
-                .collect();
-            let recovery_started = Instant::now();
-            let recovery = detect::recover_fast_passes_stage_with_owners(
-                x,
-                sr,
-                &dp,
-                dp.max_detections - dets.len(),
-                remaining_candidates,
-                &owners,
-                &refused,
-                stage,
-            );
-            let stage_detect_s = recovery_started.elapsed().as_secs_f64();
-            recovery_detect_s += stage_detect_s;
-            detect_s += stage_detect_s;
-            match recovery {
-                Ok(batch) => {
-                    remaining_candidates = batch.remaining_candidates;
-                    recovery_cut += batch.cut;
-                    interior_incomplete |= batch.interior_incomplete;
-                    let mut recovered = batch.detections;
-                    let first_detection = dets.len();
-                    for d in &mut recovered {
-                        d.id += first_detection;
-                        d.harmonic_of = d.harmonic_of.map(|id| id + first_detection);
-                    }
-                    dets.extend(recovered);
-                    let recovery_prim: Vec<&Detection> = dets[first_detection..]
-                        .iter()
-                        .filter(|d| d.harmonic_of.is_none() && d.score >= dp.thr_db)
-                        .collect();
-                    let first_event = events.len();
-                    let remaining_events = max_measured.saturating_sub(measured_aircraft);
-                    let mut recovered_events = measure::measure_ranked_counted(
-                        recovery_prim.len(),
-                        remaining_events,
-                        |ranks| {
-                            recovery_prim[ranks.clone()]
-                                .par_iter()
-                                .enumerate()
-                                .map(|(i, d)| {
-                                    measure::measure_family(
-                                        x,
-                                        sr,
-                                        &lin,
-                                        d,
-                                        &dets,
-                                        &format!("e{}", first_event + ranks.start + i + 1),
-                                        &mp,
-                                    )
-                                })
-                                .collect()
-                        },
-                        |events| search::independent_measured_events(events, 0.0).len(),
-                    );
-                    if recovery_prim.len() > recovered_events.len() {
-                        audit_limited = true;
-                        warnings.push(format!(
-                        "short-window recovery measured {} of {} families, reaching the limit of {max_measured} independent aircraft events; the rest only mark passes as heard",
-                        recovered_events.len(), recovery_prim.len(),
-                    ));
-                    }
-                    // Provenance belongs to the recovery stage even if refinement lowers speed.
-                    added_ranks.extend(recovered_events.iter().map(|e| e.id.clone()));
-                    events.append(&mut recovered_events);
-                    let siblings = measure_missing_family_siblings(
-                        x,
-                        sr,
-                        &lin,
-                        &dets,
-                        &mut events,
-                        dp.thr_silence_db,
-                        &mp,
-                    );
-                    sibling_measurements += siblings.len();
-                    added_ranks.extend(events[siblings].iter().map(|e| e.id.clone()));
-                }
-                Err(error) => {
-                    audit_limited = true;
-                    warnings.push(format!(
-                    "short-window recovery failed: {error}; retaining the measurements collected so far",
-                ));
-                    // A failed scan may have consumed proposals before returning its error.
-                    // Do not retry another stage with an unaccounted allowance.
-                    break;
-                }
-            }
-        }
-        let recovered_count = dets.len() - first_recovery;
-        if recovered_count > 0 || ordinary_aircraft == 0 {
-            warnings.push(format!(
-                "short-window recovery: ordinary measurement found {ordinary_aircraft} independent aircraft; the recording's fast edges and refused detections, followed by brief fast and ordinary-speed interior passes, ordinary-speed true edges and short contrast curves through the interior and true edges as needed, supplied {recovered_count} candidates within the remaining detection budget; only accepted measured ridges and harmonic families own evidence between stages; all use the existing measurement gates and count as measured past the old line",
-            ));
-        }
-        audit_limited |= interior_incomplete || recovery_cut > 0;
-        if interior_incomplete {
-            warnings.push(
-                "short-window recovery could not confirm complete coverage within the existing candidate allowance or detection slots; other flyovers may remain undetected".into(),
-            );
-        }
-        if recovery_cut > 0 {
-            warnings.push(format!(
-                "short-window recovery discarded at least {recovery_cut} candidate curves at the remaining detection limit; discarded curves neither explain events nor mark passes as heard",
-            ));
-        }
-    }
-    if remaining_candidates == 0 {
-        audit_limited = true;
-        warnings.push("the audio detector exhausted its candidate-cell budget; additional flyovers may remain unmeasured".into());
+    let mut measured = AudioMeasurements {
+        detections: dets,
+        events,
+        audit_limited,
+        added: added_ranks,
+        warnings,
+        detect_s,
+        measure_s: 0.0,
+        next_recovery_stage: 0,
+        remaining_candidates,
+    };
+    sibling_measurements += measure_short_recovery_stages(x, sr, &lin, &mut measured, log, 2);
+    let recovery_detect_s = measured.detect_s - detect_s;
+    if measured.remaining_candidates == 0 {
+        measured.audit_limited = true;
+        measured.warnings.push("the audio detector exhausted its candidate-cell budget; additional flyovers may remain unmeasured".into());
     }
     if sibling_measurements > 0 {
-        warnings.push(format!(
+        measured.warnings.push(format!(
             "measured {sibling_measurements} additional detected harmonic siblings while fewer than two independent aircraft were available; coarse survey families can contain separate aircraft, so observed traces decide independence; these measurements use the existing gates and count as measured past the old line",
         ));
     }
-    events.sort_by(|p, q| q.quality.score.total_cmp(&p.quality.score));
+    measured.events.sort_by(|p, q| q.quality.score.total_cmp(&p.quality.score));
     let mut added = std::collections::HashSet::new();
-    for (k, e) in events.iter_mut().enumerate() {
+    for (k, e) in measured.events.iter_mut().enumerate() {
         let id = format!("e{}", k + 1);
-        if added_ranks.contains(&e.id) {
+        if measured.added.contains(&e.id) {
             added.insert(id.clone());
         }
         e.id = id;
     }
+    measured.added = added;
     log.say(&format!(
         "{} of them measured past the old line (detection score under {:.1}, past the strongest {max_measured}, found only on the contrast image, from the fast bank or shorter recovery survey, or recovered from a harmonic)",
-        added.len(),
+        measured.added.len(),
         dp.thr_db
     ));
-    let n_ok = events.iter().filter(|e| e.quality.ok).count();
-    let n_independent = search::independent_measured_events(&events, 0.0).len();
+    let n_ok = measured.events.iter().filter(|e| e.quality.ok).count();
+    let n_independent = search::independent_measured_events(&measured.events, 0.0).len();
     log.say(&format!(
         "measured {} events, {} pass quality gates, {} independent aircraft events",
-        events.len(),
+        measured.events.len(),
         n_ok,
         n_independent
     ));
-    for e in &events {
+    for e in &measured.events {
         if let Some(f) = &e.fit {
             log.say(&format!(
                 "  {} t_rec={:.2}s f0={:.2} v={:.1} d={:.0} rms={:.2} q={:.0} {}",
@@ -2118,21 +2277,13 @@ pub(crate) fn measure_recording(
             ));
         }
     }
-    let measure_s = (t.elapsed().as_secs_f64() - recovery_detect_s).max(0.0);
+    measured.measure_s = (t.elapsed().as_secs_f64() - recovery_detect_s).max(0.0);
     if let Some(path) = survey_path
-        && let Err(error) = survey_png(&ls, &lin, &dets, &events, path)
+        && let Err(error) = survey_png(&ls, &lin, &measured.detections, &measured.events, path)
     {
         log.say(&format!("survey.png: {error}"));
     }
-    Ok(AudioMeasurements {
-        audit_limited,
-        detections: dets,
-        events,
-        added,
-        warnings,
-        detect_s,
-        measure_s,
-    })
+    Ok(measured)
 }
 
 /// The published archive can cover the requested clock and still lack optional track padding.
@@ -2639,10 +2790,10 @@ fn locate_with_clock(
     let mut curve_match_s = curve_image_s;
     let mut curve = None;
     let mut curve_check = None;
-    let mut sibling_retry_attempted = false;
-    let mut sibling_search_work: Option<((f64, f64), search::Funnel)> = None;
+    let mut deferred_attempted = [false; 2];
+    let mut search_work = Vec::new();
     let mut retained_weather = None;
-    let (tracks, atmo, has_wind, sevs, res, assessment) = loop {
+    let (tracks, atmo, has_wind, sevs, res, assessment) = 'attempt: loop {
         // ---- atmosphere and physical catalogue coverage for this attempt ----------------
         let t = Instant::now();
         let (mut wx, mut fetch_s) = retained_weather.take().unwrap_or_else(|| {
@@ -2841,9 +2992,6 @@ fn locate_with_clock(
         sp.tonal_only = !a.include_jets;
         sp.max_events = a.max_events;
         (sp.max_hyp_per_event, sp.max_hyp_total) = search::hyp_budget(search::physical_memory());
-        let previous_work = sibling_search_work.as_ref()
-            .filter(|(clock, _)| *clock == archive.clock)
-            .map(|(_, work)| work);
         let inp = SearchInputs {
             events: sevs.clone(),
             tracks: &tracks,
@@ -2852,7 +3000,7 @@ fn locate_with_clock(
             fine_dem: &fine,
             atmo: &*atmo,
         };
-        let res = search_with_previous_work(&inp, &sp, previous_work, &|s: &str| log.say(s));
+        let res = search_with_work_history(&inp, &sp, &mut search_work, &|s: &str| log.say(s));
         search_s += t.elapsed().as_secs_f64();
         if decoy {
             require_decoy_comparison(&res.funnel.truncated)?;
@@ -3017,119 +3165,148 @@ fn locate_with_clock(
             warnings.push(why);
         }
         // Finish every ordinary clock attempt before expanding its acoustic
-        // evidence. An incomplete catalogue/comparison or an existing answer is
-        // not a completed failure. Decoys always receive the final observations.
+        // evidence. A recovered sibling gets its own comparison before any
+        // remaining survey is opened. Decoys borrow the final observations.
         if !decoy
-            && !sibling_retry_attempted
             && a.max_events >= 2
             && res.candidates.is_empty()
             && res.funnel.truncated.is_empty()
             && trace_errors == 0
             && assessment.call != CurveCall::Adopts
             && !verdict.as_ref().is_some_and(|v| v.stands && curve_clock == archive.clock)
-            && deferred_siblings_available(&measurements)
             && let Some(probe) = probe.as_ref()
         {
-            sibling_retry_attempted = true;
-            let old_weather_span = archive.measured_weather_span(
-                region.bbox, dur, a.curve_match.then_some(&curve_params), &base_events,
-            );
-            let old_events = events.len();
-            let old_warnings = measurements.warnings.len();
-            let old_detect_s = measurements.detect_s;
-            let old_measure_s = measurements.measure_s;
-            log.say("the complete trace search found no pair; measuring unused detected siblings on the selected audio source");
-            let recovered = (|| -> Result<usize, String> {
-                let started = Instant::now();
-                let pcm = audio::decode_probed(
-                    probe,
-                    a.analysis_window.offset_s,
-                    a.analysis_window.duration_s,
-                    a.sr,
-                    audio::AudioSelection {
-                        stream: info.audio_stream,
-                        channel: info.audio_channel,
-                    },
-                );
-                let elapsed = timings["decode_s"].as_f64().unwrap_or(0.0)
-                    + started.elapsed().as_secs_f64();
-                timings.insert("decode_s".into(), json!(elapsed));
-                let pcm = pcm?;
-                if pcm.len() != (dur * a.sr as f64).round() as usize {
-                    return Err("the selected audio timeline changed on the recovery decode".into());
-                }
-                let survey_path = run_dir.join("survey.png");
-                let newly_eligible = measure_deferred_siblings(
-                    &pcm, a.sr, measurements.to_mut(), log,
-                    extras.then_some(survey_path.as_path()),
-                )?;
-                if newly_eligible > 0 && a.curve_match {
-                    // The previous curve run had no trace answer to check. Rebuild
-                    // its released image so any new trace gets its own checkpoint.
-                    image_skipped_for_window =
-                        curve_match_skip_reason(&curve_params, region.bbox, archive.clock).is_some();
-                    if !image_skipped_for_window {
-                        let started = Instant::now();
-                        curve_image = match curvematch::build_image(&pcm, a.sr, &curve_params) {
-                            Ok(image) => Some(image),
-                            Err(error) => {
-                                warnings.push(format!("curve match after sibling recovery skipped: {error}"));
-                                None
-                            }
-                        };
-                        curve_match_s += started.elapsed().as_secs_f64();
-                        curve = None;
-                        curve_check = None;
-                    }
-                }
-                Ok(newly_eligible)
-            })();
-            events = &measurements.events;
-            added = &measurements.added;
-            warnings.extend(measurements.warnings[old_warnings..].iter().cloned());
-            for (key, extra) in [
-                ("detect_s", measurements.detect_s - old_detect_s),
-                ("measure_s", measurements.measure_s - old_measure_s),
-            ] {
-                let elapsed = timings[key].as_f64().unwrap_or(0.0) + extra;
-                timings.insert(key.into(), json!(elapsed));
-            }
-            if events.len() > old_events {
-                write_measured_events(&run_dir, events, c, extras)?;
-            }
-            match recovered {
-                Ok(newly_eligible) if newly_eligible > 0 => {
-                    base_events = search::independent_measured_events(events, MAX_WIND_GATE_ALLOWANCE_MPS);
-                    excluded_by_event_limit = base_events.iter().skip(max_measured)
-                        .map(|e| e.id.clone()).collect();
-                    if base_events.len() > max_measured {
-                        warnings.push(format!(
-                            "sibling recovery produced {} independent aircraft events after regrouping; the {max_measured} strongest were searched and {} omitted by the event limit",
-                            base_events.len(), base_events.len() - max_measured,
-                        ));
-                        base_events.truncate(max_measured);
-                    }
-                    heard = measurements.detections.iter().map(|d| d.t0r).collect();
-                    warnings.extend(res.warnings.iter().cloned());
-                    sibling_search_work = Some((archive.clock, res.funnel));
-                    let new_weather_span = archive.measured_weather_span(
-                        region.bbox, dur, a.curve_match.then_some(&curve_params), &base_events,
-                    );
-                    if new_weather_span.0 < old_weather_span.0 || new_weather_span.1 > old_weather_span.1 {
-                        weather_rx = start_weather(a, region.bbox, &archive, dur, &curve_params, &base_events);
-                    } else {
-                        retained_weather = Some((fdop_data::Weather {
-                            atmo: Arc::clone(&atmo), warnings: Vec::new(), winds_aloft: has_wind,
-                        }, if fetch_s.is_finite() { 0.0 } else { fetch_s }));
-                    }
-                    // Recompute the spatial and emission-time catalogue bounds,
-                    // publication coverage and terrain needs from the new events.
+            for (phase, surveys) in [false, true].into_iter().enumerate() {
+                if deferred_attempted[phase] {
                     continue;
                 }
-                Ok(_) => {}
-                Err(error) => warnings.push(format!(
-                    "deferred detected-sibling recovery failed: {error}; retaining the completed search and its original observations",
-                )),
+                // An unavailable earlier phase is finished too: newly detected
+                // siblings are measured by their own survey stage, not retried later.
+                deferred_attempted[phase] = true;
+                let available = if surveys {
+                    deferred_surveys_available(&measurements)
+                } else {
+                    deferred_siblings_available(&measurements)
+                };
+                if !available {
+                    continue;
+                }
+                let old_weather_span = archive.measured_weather_span(
+                    region.bbox, dur, a.curve_match.then_some(&curve_params), &base_events,
+                );
+                let old_events = events.len();
+                let old_detections = measurements.detections.len();
+                let old_warnings = measurements.warnings.len();
+                let old_detect_s = measurements.detect_s;
+                let old_measure_s = measurements.measure_s;
+                let phase_name = if surveys { "remaining short-window survey" } else { "detected-sibling" };
+                log.say(&format!(
+                    "the complete trace search found no pair; starting {phase_name} recovery on the selected audio source"
+                ));
+                let recovered = (|| -> Result<usize, String> {
+                    let started = Instant::now();
+                    let pcm = audio::decode_probed(
+                        probe,
+                        a.analysis_window.offset_s,
+                        a.analysis_window.duration_s,
+                        a.sr,
+                        audio::AudioSelection {
+                            stream: info.audio_stream,
+                            channel: info.audio_channel,
+                        },
+                    );
+                    let elapsed = timings["decode_s"].as_f64().unwrap_or(0.0)
+                        + started.elapsed().as_secs_f64();
+                    timings.insert("decode_s".into(), json!(elapsed));
+                    let pcm = pcm?;
+                    if pcm.len() != (dur * a.sr as f64).round() as usize {
+                        return Err("the selected audio timeline changed on the recovery decode".into());
+                    }
+                    let survey_path = run_dir.join("survey.png");
+                    let newly_eligible = if surveys {
+                        measure_deferred_surveys(
+                            &pcm, a.sr, measurements.to_mut(), log,
+                            extras.then_some(survey_path.as_path()),
+                        )?
+                    } else {
+                        measure_deferred_siblings(
+                            &pcm, a.sr, measurements.to_mut(), log,
+                            extras.then_some(survey_path.as_path()),
+                        )?
+                    };
+                    if newly_eligible > 0 && a.curve_match {
+                        // A previous empty trace has no curve checkpoint for its
+                        // recovered answer. Rebuild the released image to check it.
+                        image_skipped_for_window =
+                            curve_match_skip_reason(&curve_params, region.bbox, archive.clock).is_some();
+                        if !image_skipped_for_window {
+                            let started = Instant::now();
+                            curve_image = match curvematch::build_image(&pcm, a.sr, &curve_params) {
+                                Ok(image) => Some(image),
+                                Err(error) => {
+                                    warnings.push(format!("curve match after measurement recovery skipped: {error}"));
+                                    None
+                                }
+                            };
+                            curve_match_s += started.elapsed().as_secs_f64();
+                            curve = None;
+                            curve_check = None;
+                        }
+                    }
+                    Ok(newly_eligible)
+                })();
+                events = &measurements.events;
+                added = &measurements.added;
+                warnings.extend(measurements.warnings[old_warnings..].iter().cloned());
+                for (key, extra) in [
+                    ("detect_s", measurements.detect_s - old_detect_s),
+                    ("measure_s", measurements.measure_s - old_measure_s),
+                ] {
+                    let elapsed = timings[key].as_f64().unwrap_or(0.0) + extra;
+                    timings.insert(key.into(), json!(elapsed));
+                }
+                if measurements.detections.len() > old_detections {
+                    write_json(&run_dir.join("detections.json"), &measurements.detections)?;
+                    heard = measurements.detections.iter().map(|d| d.t0r).collect();
+                }
+                if events.len() > old_events {
+                    write_measured_events(&run_dir, events, c, extras)?;
+                }
+                match recovered {
+                    Ok(newly_eligible) if newly_eligible > 0 => {
+                        base_events = search::independent_measured_events(events, MAX_WIND_GATE_ALLOWANCE_MPS);
+                        excluded_by_event_limit = base_events.iter().skip(max_measured)
+                            .map(|e| e.id.clone()).collect();
+                        if base_events.len() > max_measured {
+                            warnings.push(format!(
+                                "measurement recovery produced {} independent aircraft events after regrouping; the {max_measured} strongest were searched and {} omitted by the event limit",
+                                base_events.len(), base_events.len() - max_measured,
+                            ));
+                            base_events.truncate(max_measured);
+                        }
+                        warnings.extend(res.warnings.iter().cloned());
+                        let new_weather_span = archive.measured_weather_span(
+                            region.bbox, dur, a.curve_match.then_some(&curve_params), &base_events,
+                        );
+                        if new_weather_span.0 < old_weather_span.0 || new_weather_span.1 > old_weather_span.1 {
+                            weather_rx = start_weather(a, region.bbox, &archive, dur, &curve_params, &base_events);
+                        } else {
+                            retained_weather = Some((fdop_data::Weather {
+                                atmo: Arc::clone(&atmo), warnings: Vec::new(), winds_aloft: has_wind,
+                            }, if fetch_s.is_finite() { 0.0 } else { fetch_s }));
+                        }
+                        // Recompute spatial and emission-time support before the
+                        // new comparison; its exact clock retrieves cumulative work.
+                        continue 'attempt;
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        warnings.push(format!(
+                            "deferred {phase_name} recovery failed: {error}; retaining the completed search and its original observations",
+                        ));
+                        break;
+                    }
+                }
             }
         }
         break (tracks, atmo, has_wind, sevs, res, assessment);
@@ -6310,6 +6487,288 @@ mod tests {
                     .legs
                     .is_empty(),
                 "the old catalogue bound discarded this permitted pass"
+            );
+        }
+    }
+
+    fn catalogue_hidden_short_pass_case(
+        start: f64,
+    ) -> (Vec<f32>, Vec<track::TrackModel>, SearchParams) {
+        use fdop_types::atmo::{Atmosphere, StandardAtmosphere};
+        use fdop_types::geo::{Enu, ecef_to_geodetic, m_per_deg};
+
+        // This brief interior fast pass and its quiet 450 Hz companion are the
+        // existing short-window second-aircraft case. The separate 650 Hz pass
+        // is audible but absent from the catalogue: its accepted ordinary fit
+        // stops early recovery before the useful short survey is attempted.
+        let fast = (83.0, 245.0, 700.0, 79.37);
+        let ordinary = (450.0, 90.0, 900.0, 40.13);
+        let mut x = fast_recording(180, fast, 0.32);
+        for (i, sample) in x.iter_mut().enumerate() {
+            let t = i as f64 / 4000.0;
+            for (f0, speed, distance, heard, amplitude) in [
+                (ordinary.0, ordinary.1, ordinary.2, ordinary.3, 0.04),
+                (650.0, 90.0, 900.0, 130.13, 0.12),
+            ] {
+                let tau =
+                    physics::retarded_tau(t, heard - distance / 343.0, speed, distance, 343.0);
+                let range = physics::cv_radial(tau, speed, distance).0;
+                *sample += (amplitude * distance / range * (std::f64::consts::TAU * f0 * tau).sin())
+                    as f32;
+            }
+        }
+        let (lat, lon) = (40.876466, -73.524951);
+        let enu = Enu::new(lat, lon, fdop_types::MIC_HEIGHT_M);
+        let atmo = StandardAtmosphere::new(15.0, 0.0, 0.5);
+        let mut tracks = Vec::new();
+        for (index, (key, pass)) in [("ordinary", ordinary), ("short", fast)]
+            .into_iter()
+            .enumerate()
+        {
+            let height = 500.0;
+            let mut cross = (pass.2 * pass.2 - height * height).sqrt();
+            let mut c = 343.0;
+            for _ in 0..4 {
+                let p0 = if index == 0 {
+                    [0.0, cross, height]
+                } else {
+                    [cross, 0.0, height]
+                };
+                let (_, _, z) = ecef_to_geodetic(enu.to_ecef(p0));
+                c = atmo.medium(lat, lon, start, fdop_types::MIC_HEIGHT_M, z).c;
+                cross = ((pass.2 * c / 343.0).powi(2) - height * height).sqrt();
+            }
+            let (position, velocity) = if index == 0 {
+                ([0.0, cross, height], [pass.1 * c / 343.0, 0.0, 0.0])
+            } else {
+                ([cross, 0.0, height], [0.0, pass.1 * c / 343.0, 0.0])
+            };
+            let mut tr = track::straight_track(
+                &enu,
+                position,
+                velocity,
+                start + pass.3 - pass.2 / 343.0,
+                start - 200.0,
+                start + 380.0,
+                2.0,
+            );
+            tr.key = key.into();
+            tr.icao = format!("00001{index}");
+            tracks.push(tr);
+        }
+        let (mlat, mlon) = m_per_deg(lat);
+        let p = SearchParams::new(
+            start,
+            start,
+            180.0,
+            BBox::new(
+                lat - 40.0 / mlat,
+                lon - 40.0 / mlon,
+                lat + 40.0 / mlat,
+                lon + 40.0 / mlon,
+            ),
+        );
+        (x, tracks, p)
+    }
+
+    #[test]
+    fn unused_short_survey_supplies_a_catalogued_pair() {
+        use fdop_types::atmo::StandardAtmosphere;
+        use fdop_types::geo::haversine_m;
+
+        let (x, tracks, p) = catalogue_hidden_short_pass_case(0.0);
+        let dp = DetectParams::default();
+        let (ls, _) = detect::survey(&x, 4000, &dp).unwrap();
+        let (ordinary_detections, cut, proposals) = detect::detect_counted_with_budget(&ls, &dp);
+        drop(ls);
+        assert_eq!(cut, 0);
+        let mut measured = measure_recording(&x, 4000, &Log::new(false), None).unwrap();
+        assert_eq!(
+            serde_json::to_value(&measured.detections).unwrap(),
+            serde_json::to_value(&ordinary_detections).unwrap()
+        );
+        assert!(
+            measured
+                .detections
+                .iter()
+                .all(|d| (d.f0 / 83.0).ln().abs() > 0.12 || (d.t0r - 79.37).abs() > 20.0),
+            "{:?}",
+            measured.detections
+        );
+        let before = search::independent_measured_events(&measured.events, 10.0);
+        assert_eq!(before.len(), 2, "{before:?}");
+        for f0 in [450.0, 650.0] {
+            assert!(before.iter().any(|e| (e.f0 - f0).abs() < 0.3), "{before:?}");
+        }
+        assert_eq!(measured.next_recovery_stage, 0);
+        assert_eq!(measured.remaining_candidates, proposals);
+        let atmo = StandardAtmosphere::new(15.0, 0.0, 0.5);
+        let dem = fdop_types::FlatElevation(0.0);
+        let input = |events, detections: &[Detection]| SearchInputs {
+            events,
+            tracks: &tracks,
+            heard_times: detections.iter().map(|d| d.t0r).collect(),
+            coarse_dem: &dem,
+            fine_dem: &dem,
+            atmo: &atmo,
+        };
+        let mut history = Vec::new();
+        let refused = search_with_work_history(
+            &input(before, &measured.detections),
+            &p,
+            &mut history,
+            &|_| {},
+        );
+        assert!(refused.candidates.is_empty());
+        assert!(refused.funnel.truncated.is_empty());
+        if deferred_siblings_available(&measured) {
+            assert_eq!(
+                measure_deferred_siblings(&x, 4000, &mut measured, &Log::new(false), None).unwrap(),
+                0
+            );
+        }
+        assert_eq!(
+            search::independent_measured_events(&measured.events, 10.0).len(),
+            2
+        );
+        let old_events = serde_json::to_value(&measured.events).unwrap();
+        let old_detections = serde_json::to_value(&measured.detections).unwrap();
+        let first_event = measured.events.len();
+        let first_detection = measured.detections.len();
+        assert!(deferred_surveys_available(&measured));
+        {
+            // A real missed pass does not authorize restarting the detector's
+            // original proposal allowance after it has been consumed.
+            let mut exhausted = measured.clone();
+            exhausted.remaining_candidates = 0;
+            assert_eq!(
+                measure_deferred_surveys(&x, 4000, &mut exhausted, &Log::new(true), None).unwrap(),
+                0
+            );
+            assert_eq!(exhausted.next_recovery_stage, 0);
+            assert_eq!(exhausted.remaining_candidates, 0);
+            assert_eq!(serde_json::to_value(&exhausted.events).unwrap(), old_events);
+            assert_eq!(
+                serde_json::to_value(&exhausted.detections).unwrap(),
+                old_detections
+            );
+        }
+        assert!(
+            measure_deferred_surveys(&x, 4000, &mut measured, &Log::new(false), None).unwrap() > 0
+        );
+        assert_eq!(measured.next_recovery_stage, SHORT_RECOVERY_STAGES.len());
+        assert!(measured.remaining_candidates < proposals);
+        assert!(!deferred_surveys_available(&measured));
+        assert!(!measured.audit_limited, "{:?}", measured.warnings);
+        assert!(measured.detections.len() <= dp.max_detections);
+        assert_eq!(
+            serde_json::to_value(&measured.events[..first_event]).unwrap(),
+            old_events
+        );
+        assert_eq!(
+            serde_json::to_value(&measured.detections[..first_detection]).unwrap(),
+            old_detections
+        );
+        assert!(
+            measured.events[first_event..]
+                .iter()
+                .all(|e| measured.added.contains(&e.id))
+        );
+        let expanded = search::independent_measured_events(&measured.events, 10.0);
+        assert_eq!(expanded.len(), 3, "{expanded:?}");
+        assert!(expanded.len() <= measure::MAX_MEASURED);
+        let recovered = search_with_work_history(
+            &input(expanded.clone(), &measured.detections),
+            &p,
+            &mut history,
+            &|_| {},
+        );
+        let winner = recovered
+            .candidates
+            .first()
+            .expect("the unused short survey restores the pair");
+        let short_match = winner
+            .events
+            .iter()
+            .find(|event| event.flight == "short")
+            .unwrap();
+        let short = measured
+            .events
+            .iter()
+            .find(|event| event.id == short_match.event)
+            .unwrap();
+        assert_eq!(short.win_s, 1.0);
+        assert_eq!(short.spec.as_ref().unwrap().meta.win_s, short.win_s);
+        assert_eq!(short.fit.as_ref().unwrap().warnings.iter().filter(|warning| {
+            warning.starts_with("raw-frequency calibration used a 1.00 s main window after the original 0.50 s calibration lacked observation coverage;")
+        }).count(), 1);
+        assert!(haversine_m(40.876466, -73.524951, winner.lat, winner.lon) < 30.0);
+        assert!(winner.t_start_utc.abs() < 0.1);
+        assert!(recovered.funnel.truncated.is_empty());
+        assert!(recovered.funnel.joined <= p.max_quick);
+        assert!(recovered.funnel.fine_scored <= p.max_fine);
+        assert!(recovered.funnel.confirmed > 0 && recovered.funnel.confirmed <= p.max_confirm);
+        let first_window = history[0].1.clone();
+        let mut wrong = p.clone();
+        wrong.start_lo += 30.0;
+        wrong.start_hi += 30.0;
+        let wrong_input = input(expanded.clone(), &measured.detections);
+        let fresh_wrong = search::run(&wrong_input, &wrong, &|_| {});
+        assert!(fresh_wrong.candidates.is_empty());
+        let intervening = search_with_work_history(&wrong_input, &wrong, &mut history, &|_| {});
+        assert_eq!(
+            serde_json::to_value(&intervening.dump()).unwrap(),
+            serde_json::to_value(&fresh_wrong.dump()).unwrap()
+        );
+        assert_eq!(history.len(), 2);
+        assert_eq!(
+            serde_json::to_value(&history[0].1).unwrap(),
+            serde_json::to_value(&first_window).unwrap()
+        );
+
+        // Publication checks can revisit a previous exact clock after another
+        // window. Its already spent confirmation allowance must still be spent.
+        let mut exhausted = p.clone();
+        exhausted.max_confirm = first_window.confirmed;
+        let revisit = search_with_work_history(
+            &input(expanded.clone(), &measured.detections),
+            &exhausted,
+            &mut history,
+            &|_| {},
+        );
+        assert_eq!(revisit.funnel.confirmed, first_window.confirmed);
+        assert!(
+            revisit
+                .funnel
+                .truncated
+                .iter()
+                .any(|cut| cut.starts_with("confirmers: ") && cut.ends_with(" -> 0"))
+        );
+        assert!(!revisit.margin_passes(0.0));
+        assert!(revisit.funnel.joined <= exhausted.max_quick);
+        assert!(revisit.funnel.fine_scored <= exhausted.max_fine);
+        assert!(revisit.funnel.confirmed <= exhausted.max_confirm);
+        // A later attempt which has no new pair work cannot erase the earlier
+        // incomplete comparison, nor add its cumulative work a second time.
+        let no_pairs = input(Vec::new(), &measured.detections);
+        let fresh_empty = search::run(&no_pairs, &p, &|_| {});
+        assert!(fresh_empty.funnel.truncated.is_empty());
+        let retained = search_with_work_history(&no_pairs, &p, &mut history, &|_| {});
+        assert!(retained.candidates.is_empty());
+        assert_eq!(retained.funnel.joined, revisit.funnel.joined);
+        assert_eq!(retained.funnel.fine_scored, revisit.funnel.fine_scored);
+        assert_eq!(retained.funnel.confirmed, revisit.funnel.confirmed);
+        assert_eq!(retained.funnel.truncated, revisit.funnel.truncated);
+        assert!(!retained.margin_passes(0.0));
+        assert_eq!(history.len(), 2);
+        for key in ["ordinary", "short"] {
+            assert!(
+                winner
+                    .events
+                    .iter()
+                    .any(|e| e.flight == key && e.chi < 1.0 && e.coverage == 1.0),
+                "{key}: {:?}",
+                winner.events
             );
         }
     }
