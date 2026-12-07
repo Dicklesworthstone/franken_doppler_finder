@@ -1157,8 +1157,9 @@ fn ingest_cached_release(
     opts: &FetchOptions,
     ingest: impl FnOnce() -> Result<Part, DataError>,
 ) -> Result<Part, DataError> {
+    let mut partial = None;
     match crate::raw_cache::load(dir, release, spec, context) {
-        Ok(Some(part)) => {
+        Ok(Some(part)) if opts.offline || part.1.parse_errors == 0 => {
             opts.say(&format!(
                 "[adsb] {}: reused completed raw feed ({} aircraft, {} points)",
                 release.tag,
@@ -1167,14 +1168,46 @@ fn ingest_cached_release(
             ));
             return Ok(part);
         }
+        Ok(Some(part)) => {
+            opts.say(&format!(
+                "[adsb] WARNING {}: retrying known-incomplete ADS-B feed ({} unreadable trace members); may redownload {:.0} MiB",
+                release.tag, part.1.parse_errors, mib(release.total_bytes())
+            ));
+            partial = Some(part);
+        }
         Ok(None) => {}
         Err(e) => opts.say(&format!(
             "[adsb] WARNING {}: raw checkpoint unreadable ({e}); fetching the feed again",
             release.tag
         )),
     }
-    let part = ingest()?;
-    crate::ingest::validate_trace_counts(part.1.members, part.1.parse_errors)?;
+    let part = match ingest().and_then(|part| {
+        crate::ingest::validate_trace_counts(part.1.members, part.1.parse_errors)?;
+        Ok(part)
+    }) {
+        Ok(part) => {
+            if part.1.parse_errors != 0
+                && let Some(previous) = partial
+            {
+                opts.say(&format!(
+                    "[adsb] WARNING {}: replacement still has {} unreadable trace members; retaining previously usable raw feed",
+                    release.tag, part.1.parse_errors
+                ));
+                return Ok(previous);
+            }
+            part
+        }
+        Err(error) => {
+            if let Some(previous) = partial {
+                opts.say(&format!(
+                    "[adsb] WARNING {}: trace repair failed ({error}); retaining previously usable raw feed",
+                    release.tag
+                ));
+                return Ok(previous);
+            }
+            return Err(error);
+        }
+    };
     if let Err(e) = crate::raw_cache::save(dir, release, spec, context, &part) {
         // Checkpointing saves work on a retry; it must not discard a successfully
         // ingested feed. Final day-store publication retains its existing policy.
@@ -1362,6 +1395,141 @@ fn recover_parsed_day(
     Some((path, restored))
 }
 
+/// Retry only the original feeds of an identified, known-incomplete day. Local
+/// identities can reuse complete reports, but only live metadata permits downloads.
+fn retry_parsed_day(
+    (dir, day, feedset): (&Path, (i64, u32, u32), &str),
+    spec: &IngestSpec,
+    cached: &CachedDay,
+    live_releases: &[DayRelease],
+    opts: &FetchOptions,
+    notes: &mut Vec<String>,
+    ingest: impl Fn(
+        &DayRelease,
+        &IngestSpec,
+        DayContext,
+        &(dyn Fn(&IngestProgress) + Sync),
+    ) -> Result<Part, DataError>,
+) -> Option<(PathBuf, CachedDay)> {
+    let unreadable = cached.meta.stats["parse_errors"]
+        .as_u64()
+        .filter(|&n| n > 0)?;
+    if opts.offline || !matches_day_releases(&cached.meta.sources, day, feedset) {
+        return None;
+    }
+    let context = day_context(day);
+    let valid = |release: &&DayRelease, tag: &str| {
+        release.tag == tag
+            && release_for_day(release, day)
+            && crate::adsblol::valid_archive_parts(&release.tag, &release.parts)
+    };
+    let local_releases = if cached
+        .meta
+        .sources
+        .iter()
+        .any(|tag| !live_releases.iter().any(|release| valid(&release, tag)))
+    {
+        crate::raw_cache::recovery_releases(dir, &[], context, feedset.contains("mlatonly"))
+    } else {
+        Vec::new()
+    };
+    let originals: Option<Vec<_>> = cached
+        .meta
+        .sources
+        .iter()
+        .map(|tag| {
+            live_releases
+                .iter()
+                .find(|release| valid(release, tag))
+                .map(|release| (release, true))
+                .or_else(|| {
+                    local_releases
+                        .iter()
+                        .find(|release| valid(release, tag))
+                        .map(|release| (release, false))
+                })
+        })
+        .collect();
+    let originals = originals?;
+    let label = format!("{:04}-{:02}-{:02}", day.0, day.1, day.2);
+    opts.say(&format!(
+        "[adsb] WARNING {label}: repairing {unreadable} unreadable trace member(s) using original feeds {}; may redownload missing or incomplete feeds once",
+        cached.meta.sources.join(", ")
+    ));
+    let mut parts = Vec::with_capacity(originals.len());
+    let mut failures = Vec::new();
+    for (release, live) in originals {
+        let result = if live {
+            let progress = |p: &IngestProgress| {
+                opts.say(&format!(
+                    "[adsb] {} repair: {:.0}/{:.0} MiB, {} members, {} kept, {:.0}s",
+                    release.tag,
+                    mib(p.bytes),
+                    mib(release.total_bytes()),
+                    p.members,
+                    p.kept_aircraft,
+                    p.elapsed_s
+                ));
+            };
+            ingest_cached_release(dir, release, spec, context, opts, || {
+                ingest(release, spec, context, &progress)
+            })
+        } else {
+            crate::raw_cache::load(dir, release, spec, context).and_then(|part| {
+                part.ok_or_else(|| DataError::new("original raw feed is unavailable locally"))
+            })
+        };
+        match result {
+            Ok(part) if part.1.parse_errors == 0 => parts.push(part),
+            Ok(part) => failures.push(format!(
+                "{} still has {} unreadable trace member(s){}",
+                release.tag,
+                part.1.parse_errors,
+                if live {
+                    ""
+                } else {
+                    " and has no live release identity for a retry"
+                }
+            )),
+            Err(error) => failures.push(format!("{}: {error}", release.tag)),
+        }
+    }
+    if !failures.is_empty() {
+        let note = format!(
+            "{label}: online trace repair remains incomplete ({}); retaining the previously usable processed catalogue",
+            failures.join("; ")
+        );
+        opts.say(&format!("[adsb] WARNING {note}"));
+        notes.push(note);
+        return None;
+    }
+    let mut tags = cached.meta.sources.clone();
+    tags.sort();
+    let store = build_day_store(parts, spec, tags, context);
+    let (_, key) = bbox_key(&spec.bbox);
+    let path = dir.join(format!(
+        "{}_{key}.fdtrk",
+        cache_feedset(feedset, spec.include_jets)
+    ));
+    let restored = match publish_day(store, &path, &label, opts) {
+        Ok(restored) => restored,
+        Err(error) => {
+            let note = format!(
+                "{label}: could not publish the fully parsed online repair ({error}); retaining the previously usable processed catalogue"
+            );
+            opts.say(&format!("[adsb] WARNING {note}"));
+            notes.push(note);
+            return None;
+        }
+    };
+    let note = format!(
+        "{label}: recovered fully parsed ADS-B coverage after {unreadable} unreadable trace member(s); repaired original feeds online and reused complete raw checkpoints"
+    );
+    opts.say(&format!("[adsb] {note}"));
+    notes.push(note);
+    Some((path, restored))
+}
+
 /// Tracks for `spec` (bbox + window), downloading and caching whole UTC days as needed.
 pub fn fetch_window(
     spec: &IngestSpec,
@@ -1492,6 +1660,8 @@ fn fetch_window_with_sources(
             }
             if cache_context_note(&label, &s, required_context).is_none()
                 && has_release_tags(&s.meta.sources)
+                && (opts.offline
+                    || !s.meta.stats["parse_errors"].as_u64().is_some_and(|n| n > 0))
             {
                 opts.say(&format!(
                     "[adsb] {label}: cached {} ({} legs)",
@@ -1502,8 +1672,9 @@ fn fetch_window_with_sources(
                 cache_hits += 1;
                 continue;
             }
-            // Completed raw feeds can establish a legacy store's source identity
-            // or supply missing midnight boundary support. Keep the store as a fallback.
+            // Keep usable reports while live metadata authorizes one attempt to
+            // repair unreadable members. Raw feeds can also restore legacy source
+            // identity or missing midnight boundary support.
             if has_release_tags(&s.meta.sources) {
                 partial = Some((feedset, p, s));
             } else {
@@ -1688,7 +1859,18 @@ fn fetch_window_with_sources(
         if available.is_none() && partial.is_none() {
             partial = unverified[i].take();
         }
-        if let Some((fs, path, store)) = partial {
+        if let Some((fs, mut path, mut store)) = partial {
+            if let Some((repaired_path, repaired)) = retry_parsed_day(
+                (&dir, day, fs),
+                &day_spec(day),
+                &store,
+                &rels,
+                opts,
+                &mut notes,
+                &ingest,
+            ) {
+                (path, store) = (repaired_path, repaired);
+            }
             let identified = has_release_tags(&store.meta.sources);
             let source = if identified { fs } else { "unverified legacy feeds" };
             opts.say(&format!(
@@ -2646,6 +2828,449 @@ mod tests {
         assert_eq!(import().unwrap(), 0);
     }
 
+
+    #[test]
+    fn online_partial_catalogue_retries_restore_observed_aircraft_without_erasing_cache() {
+        use crate::ingest::tests::{gz, pc12_json, tar_of};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let day = (2026, 9, 8);
+        let context = day_context(day);
+        for (main, include_mlat, affected) in [
+            (Feed::Prod, false, 0),
+            (Feed::Prod, true, 0),
+            (Feed::Prod, true, 1),
+            (Feed::Staging, false, 0),
+            (Feed::Staging, true, 0),
+            (Feed::Staging, true, 1),
+        ] {
+            for problem in [
+                "repair",
+                "missing raw",
+                "missing raw partial",
+                "offline",
+                "download",
+                "partial",
+                "truncated",
+                "lookup",
+                "MLAT lookup",
+                "wrong release",
+            ] {
+                if problem != "repair" && (main != Feed::Prod || !include_mlat || affected != 0) {
+                    continue;
+                }
+                let mut f = offline_raw_fixture(main, false);
+                f.want.keep_unknown = true;
+                let selected = if include_mlat { 2 } else { 1 };
+                let first = pc12_json();
+                let second = first.replace("A1B2C3", "D4E5F6").replace("PC12", "C208");
+                let archive = |second: &str| {
+                    tar_of(&[
+                        ("trace_full_a1b2c3.json", gz(&first)),
+                        ("trace_full_d4e5f6.json", gz(second)),
+                    ])
+                };
+                let mut complete = archive(&second);
+                let mut damaged = archive("broken");
+                // The live release has the same identity and byte count. The only
+                // change is that its previously unreadable aircraft can now be parsed.
+                let size = complete.len().max(damaged.len());
+                complete.resize(size, 0);
+                damaged.resize(size, 0);
+                let feed = if affected == 0 { main } else { Feed::Mlatonly };
+                f.releases[affected] = checkpoint_release(feed, &complete);
+                f.archives[affected] = complete;
+                let parse = |bytes: &[u8]| {
+                    ingest_day_reader(bytes, feed.label(), &f.spec, &|_| {}, context).unwrap()
+                };
+                let repaired_part = parse(&f.archives[affected]);
+                f.parts[affected] = parse(&damaged);
+                assert_eq!(f.parts[affected].1.parse_errors, 1);
+                assert_eq!(repaired_part.1.parse_errors, 0);
+                for i in 0..selected {
+                    if !matches!(problem, "missing raw" | "missing raw partial") || i != affected {
+                        f.checkpoint(i);
+                    }
+                }
+                let mut tags: Vec<_> = f.releases[..selected]
+                    .iter()
+                    .map(|release| release.tag.clone())
+                    .collect();
+                tags.sort();
+                let fs = feedset_name(main, include_mlat);
+                let path = f
+                    .dir
+                    .join(format!("{}_{}.fdtrk", fs, bbox_key(&f.spec.bbox).1));
+                let original =
+                    build_day_store(f.parts[..selected].to_vec(), &f.spec, tags.clone(), context);
+                original.save(&path).unwrap();
+                let mut saved = vec![(path.clone(), std::fs::read(&path).unwrap())];
+                for i in 0..selected {
+                    let raw = crate::raw_cache::path(&f.dir, &f.releases[i], &f.spec);
+                    if raw.is_file() {
+                        saved.push((raw.clone(), std::fs::read(raw).unwrap()));
+                    }
+                }
+                let original = merge_stores(vec![original], DAY_JOIN_GAP_S).into_filtered(
+                    &f.want.bbox,
+                    f.want.t_start,
+                    f.want.t_end,
+                );
+                let mut expected_parts = f.parts[..selected].to_vec();
+                expected_parts[affected] = repaired_part;
+                let expected = merge_stores(
+                    vec![build_day_store(
+                        expected_parts,
+                        &f.spec,
+                        tags.clone(),
+                        context,
+                    )],
+                    DAY_JOIN_GAP_S,
+                )
+                .into_filtered(&f.want.bbox, f.want.t_start, f.want.t_end);
+                assert!(!original.legs.iter().any(|leg| leg.icao == "d4e5f6"));
+                assert!(expected.legs.iter().any(|leg| leg.icao == "d4e5f6"));
+
+                let messages = Arc::new(Mutex::new(Vec::<String>::new()));
+                let log = messages.clone();
+                let opts = FetchOptions {
+                    offline: problem == "offline",
+                    include_mlat,
+                    progress: Some(Arc::new(move |line| {
+                        log.lock().unwrap().push(line.to_owned());
+                    })),
+                    ..Default::default()
+                };
+                let discoveries = AtomicUsize::new(0);
+                let downloads = [AtomicUsize::new(0), AtomicUsize::new(0)];
+                let got = fetch_window_with_sources(
+                    &f.want,
+                    &f.cache,
+                    &opts,
+                    |_, y, m, d, _, offline, want_mlat| {
+                        assert!(!offline, "offline cache reuse must not discover releases");
+                        assert_eq!((y, m, d), day);
+                        assert_eq!(want_mlat, include_mlat);
+                        discoveries.fetch_add(1, Ordering::Relaxed);
+                        if problem == "lookup" {
+                            return Err(DataError::new("synthetic release lookup failure"));
+                        }
+                        let mut releases = f.releases[..selected].to_vec();
+                        if problem == "wrong release" {
+                            let r = &mut releases[affected];
+                            r.tag = crate::adsblol::tag_for(y, m, d, r.feed, 1);
+                            r.parts[0].name = format!("{}.tar", r.tag);
+                            r.parts[0].url = format!("https://example.invalid/{}.tar", r.tag);
+                        }
+                        let mlat_error = if problem == "MLAT lookup" {
+                            releases.retain(|release| release.feed != Feed::Mlatonly);
+                            Some(DataError::new("synthetic MLAT lookup failure"))
+                        } else {
+                            None
+                        };
+                        Ok(crate::adsblol::ReleaseDiscovery {
+                            releases,
+                            prod_error: None,
+                            mlat_error,
+                        })
+                    },
+                    |release, sp, context, progress| {
+                        let i = usize::from(release.feed == Feed::Mlatonly);
+                        assert_eq!(i, affected, "complete unaffected feeds must stay cached");
+                        downloads[i].fetch_add(1, Ordering::Relaxed);
+                        assert!(
+                            messages
+                                .lock()
+                                .unwrap()
+                                .iter()
+                                .any(|message| message.contains(&release.tag)
+                                    && message.contains("may redownload")),
+                            "the operator must be warned before retrying a large feed"
+                        );
+                        if problem == "download" {
+                            return Err(DataError::new("synthetic archive download failure"));
+                        }
+                        let bytes = if matches!(problem, "partial" | "missing raw partial") {
+                            &damaged
+                        } else {
+                            &f.archives[i]
+                        };
+                        let end = if problem == "truncated" {
+                            bytes.len() - 512
+                        } else {
+                            bytes.len()
+                        };
+                        ingest_day_reader(
+                            &bytes[..end],
+                            release.feed.label(),
+                            sp,
+                            progress,
+                            context,
+                        )
+                    },
+                    |_, _, _, _, _| panic!("repair cannot substitute a different main release"),
+                )
+                .unwrap();
+                let repaired = matches!(problem, "repair" | "missing raw" | "MLAT lookup");
+                assert_same_legs(
+                    &got.legs,
+                    if repaired {
+                        &expected.legs
+                    } else {
+                        &original.legs
+                    },
+                );
+                assert_eq!(got.meta.sources, tags);
+                assert_eq!(
+                    discoveries.load(Ordering::Relaxed),
+                    usize::from(problem != "offline")
+                );
+                assert_eq!(
+                    downloads[affected].load(Ordering::Relaxed),
+                    usize::from(matches!(
+                        problem,
+                        "repair"
+                            | "missing raw"
+                            | "missing raw partial"
+                            | "download"
+                            | "partial"
+                            | "truncated"
+                            | "MLAT lookup"
+                    ))
+                );
+                assert_eq!(downloads[1 - affected].load(Ordering::Relaxed), 0);
+                let notes = got.meta.stats["notes"].as_array().unwrap();
+                assert_eq!(
+                    notes.iter().any(|note| note
+                        .as_str()
+                        .unwrap()
+                        .contains("trace members could not be parsed")),
+                    !repaired
+                );
+                if repaired {
+                    assert_eq!(
+                        TrackStore::load(&path).unwrap().meta.stats["parse_errors"],
+                        0
+                    );
+                    assert_eq!(
+                        crate::raw_cache::load(&f.dir, &f.releases[affected], &f.spec, context,)
+                            .unwrap()
+                            .unwrap()
+                            .1
+                            .parse_errors,
+                        0
+                    );
+                    assert!(notes.iter().any(|note| {
+                        note.as_str()
+                            .unwrap()
+                            .contains("recovered fully parsed ADS-B coverage")
+                    }));
+                    let healthy = fetch_window_with_sources(
+                        &f.want,
+                        &f.cache,
+                        &opts,
+                        |_, _, _, _, _, _, _| panic!("healthy day caches need no lookup"),
+                        |_, _, _, _| panic!("healthy day caches need no archive"),
+                        |_, _, _, _, _| panic!("healthy day caches need no staging lookup"),
+                    )
+                    .unwrap();
+                    assert_same_legs(&healthy.legs, &expected.legs);
+                    for (file, bytes) in saved.iter().skip(1) {
+                        if *file != crate::raw_cache::path(&f.dir, &f.releases[affected], &f.spec) {
+                            assert_eq!(
+                                std::fs::read(file).unwrap(),
+                                *bytes,
+                                "an unaffected raw feed must remain byte-exact"
+                            );
+                        }
+                    }
+                } else {
+                    for (file, bytes) in saved {
+                        assert_eq!(
+                            std::fs::read(file).unwrap(),
+                            bytes,
+                            "{main:?}/{include_mlat}/{affected}/{problem} replaced a usable cache"
+                        );
+                    }
+                    if problem == "missing raw partial" {
+                        assert_eq!(crate::raw_cache::load(
+                            &f.dir, &f.releases[affected], &f.spec, context,
+                        ).unwrap().unwrap().1.parse_errors, 1,
+                            "a newly retained partial raw feed must not certify complete coverage");
+                    }
+                }
+                let offline = fetch_window(
+                    &f.want,
+                    &f.cache,
+                    &FetchOptions {
+                        offline: true,
+                        include_mlat,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                assert_same_legs(&offline.legs, &got.legs);
+            }
+        }
+    }
+
+    #[test]
+    fn partial_online_repairs_keep_completed_feeds_until_the_whole_day_is_ready() {
+        use crate::ingest::tests::{gz, pc12_json, tar_of};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mut f = offline_raw_fixture(Feed::Prod, false);
+        f.want.keep_unknown = true;
+        let context = day_context((2026, 9, 8));
+        for (i, id) in ["D4E5F6", "00C0DE"].into_iter().enumerate() {
+            let first = pc12_json();
+            let second = first.replace("A1B2C3", id).replace("PC12", "C208");
+            let name = format!("trace_full_{}.json", id.to_ascii_lowercase());
+            let archive = |second: &str| {
+                tar_of(&[
+                    ("trace_full_a1b2c3.json", gz(&first)),
+                    (name.as_str(), gz(second)),
+                ])
+            };
+            let mut complete = archive(&second);
+            let mut damaged = archive("broken");
+            let size = complete.len().max(damaged.len());
+            complete.resize(size, 0);
+            damaged.resize(size, 0);
+            f.archives[i] = complete;
+            let feed = f.releases[i].feed;
+            f.releases[i] = checkpoint_release(feed, &f.archives[i]);
+            f.parts[i] =
+                ingest_day_reader(damaged.as_slice(), feed.label(), &f.spec, &|_| {}, context)
+                    .unwrap();
+            f.checkpoint(i);
+        }
+        let mut tags: Vec<_> = f
+            .releases
+            .iter()
+            .map(|release| release.tag.clone())
+            .collect();
+        tags.sort();
+        let path = f
+            .dir
+            .join(format!("prod+mlatonly_{}.fdtrk", bbox_key(&f.spec.bbox).1));
+        let original = build_day_store(f.parts.to_vec(), &f.spec, tags.clone(), context);
+        assert_eq!(original.meta.stats["parse_errors"], 2);
+        original.save(&path).unwrap();
+        let day_before = std::fs::read(&path).unwrap();
+        let raw_paths = [0, 1].map(|i| crate::raw_cache::path(&f.dir, &f.releases[i], &f.spec));
+        let raw_before = raw_paths
+            .each_ref()
+            .map(|path| std::fs::read(path).unwrap());
+        let original = merge_stores(vec![original], DAY_JOIN_GAP_S).into_filtered(
+            &f.want.bbox,
+            f.want.t_start,
+            f.want.t_end,
+        );
+        let downloads = [AtomicUsize::new(0), AtomicUsize::new(0)];
+        let opts = FetchOptions::default();
+        let run = |repair_all: bool| {
+            fetch_window_with_sources(
+                &f.want,
+                &f.cache,
+                &opts,
+                |_, _, _, _, _, offline, _| {
+                    assert!(!offline);
+                    Ok(crate::adsblol::ReleaseDiscovery {
+                        releases: f.releases.to_vec(),
+                        prod_error: None,
+                        mlat_error: None,
+                    })
+                },
+                |release, spec, context, progress| {
+                    let i = usize::from(release.feed == Feed::Mlatonly);
+                    downloads[i].fetch_add(1, Ordering::Relaxed);
+                    if !repair_all && i == 0 {
+                        return Err(DataError::new(
+                            "synthetic failure after the other raw feed repaired",
+                        ));
+                    }
+                    ingest_day_reader(
+                        f.archives[i].as_slice(),
+                        release.feed.label(),
+                        spec,
+                        progress,
+                        context,
+                    )
+                },
+                |_, _, _, _, _| panic!("partial repairs retain their original main feed"),
+            )
+            .unwrap()
+        };
+        let partial = run(false);
+        assert_same_legs(&partial.legs, &original.legs);
+        assert_eq!(std::fs::read(&path).unwrap(), day_before);
+        assert_eq!(std::fs::read(&raw_paths[0]).unwrap(), raw_before[0]);
+        assert_eq!(
+            downloads.each_ref().map(|n| n.load(Ordering::Relaxed)),
+            [1, 1]
+        );
+        let completed = crate::raw_cache::load(&f.dir, &f.releases[1], &f.spec, context)
+            .unwrap()
+            .unwrap();
+        assert_eq!(completed.1.parse_errors, 0);
+        assert!(completed.0.iter().any(|aircraft| aircraft.icao == "00c0de"));
+        assert!(
+            partial.meta.stats["notes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|note| note
+                    .as_str()
+                    .unwrap()
+                    .contains("online trace repair remains incomplete"))
+        );
+        assert!(
+            !partial.meta.stats["notes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|note| note
+                    .as_str()
+                    .unwrap()
+                    .contains("recovered fully parsed ADS-B coverage"))
+        );
+
+        let complete_parts = [0, 1].map(|i| {
+            ingest_day_reader(
+                f.archives[i].as_slice(),
+                f.releases[i].feed.label(),
+                &f.spec,
+                &|_| {},
+                context,
+            )
+            .unwrap()
+        });
+        let expected = merge_stores(
+            vec![build_day_store(
+                complete_parts.to_vec(),
+                &f.spec,
+                tags.clone(),
+                context,
+            )],
+            DAY_JOIN_GAP_S,
+        )
+        .into_filtered(&f.want.bbox, f.want.t_start, f.want.t_end);
+        let recovered = run(true);
+        assert_same_legs(&recovered.legs, &expected.legs);
+        assert_eq!(
+            downloads.each_ref().map(|n| n.load(Ordering::Relaxed)),
+            [2, 1],
+            "a completed individual repair must survive the next request"
+        );
+        assert_eq!(recovered.meta.sources, tags);
+        assert!(recovered.legs.iter().any(|leg| leg.icao == "d4e5f6"));
+        assert!(recovered.legs.iter().any(|leg| leg.icao == "00c0de"));
+        assert_eq!(
+            TrackStore::load(&path).unwrap().meta.stats["parse_errors"],
+            0
+        );
+    }
 
     #[test]
     fn completed_raw_repairs_restore_aircraft_hidden_by_a_partially_parsed_day() {

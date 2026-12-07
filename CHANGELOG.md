@@ -19,6 +19,25 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+### Repair partially parsed aircraft catalogues online
+
+An online `locate` or `fetch` can now restore aircraft omitted by unreadable trace
+members in a cached day. Recovery retries only the exact original feeds that are missing
+or still partially parsed, reuses complete feeds, and warns before a possible archive
+download. Failed, truncated or still-incomplete replacements retain the previous usable
+raw reports and processed catalogue. The day is replaced only after all original feeds
+parse completely; completed individual raw repairs remain available for the next request.
+Healthy caches and offline reuse keep their existing behavior.
+
+The identical raw-recovery assertion fails with the previous cache helper and passes
+with this repair. Three native component tests pass with the pinned compiler and
+dependencies, real gzip/tar ingestion, raw checkpoints and day-store publication.
+They cover recovered aircraft, failed and incomplete replacements, original release
+identity, unchanged unaffected feeds and durable progress between requests. The component
+excludes HTTP, release discovery and the full fetch coordinator; the two added coordinator
+regressions and full workspace/reference checks remain unverified. Source review,
+complete-file syntax parsing and diff checks pass. No field-accuracy claim is made.
+
 ### Recover low flyovers hidden by nonempty coarse hypotheses
 
 After all ordinary and empty-cloud recovery comparisons finish without a fine survivor,

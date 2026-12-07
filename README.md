@@ -1610,12 +1610,22 @@ aircraft-policy, altitude and feed checks. An unavailable or incompatible repair
 usable catalogue and its incomplete-data warning in place. If publishing an optional repair
 fails, the existing catalogue remains usable and the report explains the failure.
 
+Online requests can also repair a known-incomplete processed day when the original release
+identities are available. They reuse fully parsed raw feeds and retry only missing or
+partially parsed original feeds, with a warning before a potentially large download. Each
+feed gets one repair attempt in that request. A failed or still-incomplete replacement
+keeps the previous usable raw reports; the processed day is replaced only after every
+original required feed parses completely. Completed individual raw repairs remain reusable
+if another feed fails, while the old day catalogue and its missing-member warning stay
+available. Healthy cache hits and offline reuse keep their existing behavior.
+
 Completed raw feed checkpoints live under `adsb/<YYYY-MM-DD>/raw/` as
 `<feed[+jets]>_<S>_<W>_<N>_<E>.fdopraw.gz`. They retain the filtered reports before
 cross-feed reconciliation, including both altitude measurements, duplicate reports and
 leg-boundary provenance. A later online `locate` or `fetch` can reuse a completed feed
 when another feed failed, including an MLAT feed whose main feed failed. The archive stream
-is opened only when no usable checkpoint exists.
+is opened when no usable checkpoint exists or an online request retries a checkpoint
+with recorded trace parse failures.
 
 When building a day from raw reports, duplicate reconciliation prefers a fresh position over
 one readsb marked stale or estimated, including competing reports within one feed. Among
@@ -3046,6 +3056,24 @@ second weather wait; a larger footprint can require another archive download.
 ---
 
 ## Testing
+
+### Restore aircraft missing from partially parsed cached days
+
+`online_partial_catalogue_retries_restore_observed_aircraft_without_erasing_cache` and
+`partial_online_repairs_keep_completed_feeds_until_the_whole_day_is_ready` exercise
+online repair across prod, staging and MLAT feeds, failed or incomplete replacements,
+missing checkpoints, release identities, offline reuse and durable per-feed progress.
+They require the recovered aircraft's actual observations and preserve the exact old
+cache bytes whenever a replacement is unusable.
+
+Three native component tests pass using the pinned compiler and dependencies, exact
+production repair helpers, real gzip/tar ingestion, raw checkpoints, day-store publication
+and `fdop-types`. The same raw-recovery assertion fails with the previous helper. The
+component excludes HTTP, release discovery and the full fetch coordinator, so the two
+repository coordinator regressions remain unrun. Independent source/excerpt review,
+complete-file syntax parsing and diff checks pass. Full workspace checks, release
+selftest and reference/field replays remain unverified; this establishes cache recovery,
+not field accuracy.
 
 ### Recover a low flyover pair hidden by nonempty coarse hypotheses
 
