@@ -2054,6 +2054,15 @@ therefore preserves the original sound-speed profile while retaining its measure
 Thermal observations keep their measured humidity or existing missing-dewpoint fallback;
 wind-only levels outside thermal support remain excluded.
 
+If none of a response's profiles qualifies with supplied heights, the radiosonde parser
+retries observed wind rows that have pressure but lack height. It places them by log-pressure
+interpolation between an unambiguous monotone sequence of measured pressure/height anchors,
+within the original temperature support. Supplied heights and measured winds retain priority;
+missing-height temperatures are not used. A previously usable profile keeps its existing
+selection and atmosphere. Progressive and final warnings count the retained recovered winds.
+The recovered heights are not extrapolated; the existing wind interpolation and endpoint
+extension still apply after the profile is assembled.
+
 | Data | Source | Notes |
 |---|---|---|
 | ADS-B and MLAT tracks | [adsb.lol](https://adsb.lol) `globe_history_<year>` GitHub releases | ODbL. One global archive per UTC day (`prod` about 3.6–3.9 GB, `mlatonly` about 0.3 GB), streamed and filtered to the region; `staging` is used when `prod` is missing, or when its release lookup or archive fails and no usable local main catalogue remains |
@@ -3032,6 +3041,24 @@ second weather wait; a larger footprint can require another archive download.
 ---
 
 ## Testing
+
+### Recover observed radiosonde winds with missing heights
+
+`pressure_positioned_radiosonde_winds_restore_a_usable_profile` constructs a thermal
+column whose aloft winds have pressure but no height. It requires the fallback to recover
+the same path-averaged atmosphere as the complete-height control and exercises the public
+offline cache path, both sounding brackets, recovery warnings and certified bounds.
+Two companion regressions cover alias priority, measured-wind precedence, duplicate or
+conflicting anchors, invalid fields, calm, exact pressure anchors and bounded support.
+
+The identical computational regression fails on the previous parser because the sounding
+is discarded and passes with recovery. All three native component tests pass with the
+pinned compiler, exact production parser/helper bodies and the real `fdop-types` atmosphere.
+The component excludes HTTP and public weather assembly: the authored offline cache,
+bracket and warning assertions have not run. Independent source review, complete-file
+Rust syntax parsing and diff checks pass. Full workspace checks, release selftest and
+recording replays remain unverified after dependency compiler kills and executor failures.
+No field-accuracy or performance improvement is claimed.
 
 ### Wind-shifted curve tones and progressive weather
 

@@ -955,8 +955,89 @@ fn parse_raob_stations(
     Ok(out)
 }
 
-/// Parse an IEM RAOB profile into levels (heights MSL, winds from knots).
+/// Recover observed winds whose pressure is known but height is missing. The
+/// pressure/height anchors must describe one monotone column. This is the same
+/// log-pressure interpolation used for missing-temperature Open-Meteo winds;
+/// neither height nor the existing thermal support is extrapolated.
+fn recover_raob_wind_heights(
+    profile: &serde_json::Value,
+    thermal: &mut [Level],
+    winds: &mut Vec<(f64, f64, f64)>,
+) -> usize {
+    let Some((bottom, top)) = thermal.first().zip(thermal.last()) else {
+        return 0;
+    };
+    let (bottom, top) = (bottom.z_msl, top.z_msl);
+    let mut anchors: Vec<_> = profile
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|row| {
+            let (p, z) = (row["pres"].as_f64()?, row["hght"].as_f64()?);
+            (p > 0.0 && p.is_finite() && z.is_finite()).then_some((p, z))
+        })
+        .collect();
+    anchors.sort_by(|a, b| b.0.total_cmp(&a.0));
+    anchors.dedup();
+    if anchors.len() < 2
+        || anchors.windows(2).any(|pair| pair[0].0 <= pair[1].0 || pair[0].1 >= pair[1].1)
+    {
+        return 0;
+    }
+    let mut recovered = 0;
+    for row in profile.as_array().into_iter().flatten() {
+        if row["hght"].as_f64().is_some_and(f64::is_finite) {
+            continue;
+        }
+        let Some(p) = row["pres"].as_f64().filter(|p| p.is_finite() && *p > 0.0) else {
+            continue;
+        };
+        let Some((we, wn)) = pressure_wind(
+            row["sknt"].as_f64().unwrap_or(f64::NAN) * KT,
+            row["drct"].as_f64().unwrap_or(f64::NAN),
+        ) else {
+            continue;
+        };
+        let k = anchors.partition_point(|&(known, _)| known > p);
+        let z = if anchors.get(k).is_some_and(|a| a.0 == p) {
+            anchors[k].1
+        } else if k > 0 && k < anchors.len() {
+            let (a, b) = (anchors[k - 1], anchors[k]);
+            let w = (a.0 / p).ln() / (a.0 / b.0).ln();
+            a.1 + w * (b.1 - a.1)
+        } else {
+            continue;
+        };
+        if !z.is_finite()
+            || z < bottom
+            || z > top
+            || winds.iter().any(|w| (w.0 - z).abs() < 1.0)
+            || thermal.iter().any(|l| l.wind_e.is_finite() && (l.z_msl - z).abs() < 1.0)
+        {
+            continue;
+        }
+        // Fill a thermal knot only when no measured or earlier retained wind
+        // already owns it. Two winds 1–2 m apart can both be within 1 m of it.
+        for level in thermal.iter_mut().filter(|l| (l.z_msl - z).abs() < 1.0) {
+            (level.wind_e, level.wind_n) = (we, wn);
+        }
+        winds.push((z, we, wn));
+        recovered += 1;
+    }
+    recovered
+}
+
+#[cfg(test)]
 fn parse_raob(profile: &serde_json::Value) -> Vec<Level> {
+    parse_raob_with_height_recovery(profile, false).0
+}
+
+/// Parse an IEM RAOB profile into levels (heights MSL, winds from knots).
+/// Recovery is attempted only after every measured-height alias was unusable.
+fn parse_raob_with_height_recovery(
+    profile: &serde_json::Value,
+    recover_heights: bool,
+) -> (Vec<Level>, usize) {
     let mut lv = Vec::new();
     let mut winds: Vec<(f64, f64, f64)> = Vec::new();
     for r in profile.as_array().into_iter().flatten() {
@@ -990,6 +1071,13 @@ fn parse_raob(profile: &serde_json::Value) -> Vec<Level> {
             (l.wind_e, l.wind_n) = (w.1, w.2);
         }
     }
+    let recovered_heights = if recover_heights {
+        let count = recover_raob_wind_heights(profile, &mut lv, &mut winds);
+        winds.sort_by(|a, b| a.0.total_cmp(&b.0));
+        count
+    } else {
+        0
+    };
     // add wind-only levels' information by interpolation
     let mut with_w: Vec<Level> = lv.clone();
     for &(z, we, wn) in &winds {
@@ -1025,18 +1113,18 @@ fn parse_raob(profile: &serde_json::Value) -> Vec<Level> {
     // no wind reported is not calm air, and the lowest level's alone would pass for winds aloft:
     // the caller drops a sounding with too few levels
     if out.iter().skip(1).all(|l| l.wind_e.is_nan()) {
-        return Vec::new();
+        return (Vec::new(), 0);
     }
     fill_wind(&mut out);
-    out
+    (out, recovered_heights)
 }
 
 #[cfg(test)]
 fn parse_raob_response(v: serde_json::Value) -> Result<Vec<Level>, DataError> {
-    select_raob_profile(v).map(|(levels, _)| levels)
+    select_raob_profile(v).map(|(levels, _, _)| levels)
 }
 
-fn select_raob_profile(v: serde_json::Value) -> Result<(Vec<Level>, usize), DataError> {
+fn select_raob_profile(v: serde_json::Value) -> Result<(Vec<Level>, usize, usize), DataError> {
     let profiles = v
         .get("profiles")
         .and_then(|p| p.as_array())
@@ -1045,10 +1133,15 @@ fn select_raob_profile(v: serde_json::Value) -> Result<(Vec<Level>, usize), Data
     // A virtual station can return several historical station aliases for the
     // requested launch time. Keep the first usable sounding, without combining
     // different profiles or letting an incomplete first alias hide a complete one.
-    for (index, profile) in profiles.iter().enumerate() {
-        let levels = parse_raob(&profile["profile"]);
-        if levels.len() >= 5 && levels.last().is_some_and(|l| l.z_msl > 5000.0) {
-            return Ok((levels, index));
+    // Preserve every previously usable alias and its atmosphere exactly. Only
+    // when none qualifies can pressure-positioned winds restore a sounding.
+    for recover_heights in [false, true] {
+        for (index, profile) in profiles.iter().enumerate() {
+            let (levels, recovered) =
+                parse_raob_with_height_recovery(&profile["profile"], recover_heights);
+            if levels.len() >= 5 && levels.last().is_some_and(|l| l.z_msl > 5000.0) {
+                return Ok((levels, index, recovered));
+            }
         }
     }
     Err(DataError::new(
@@ -1188,11 +1281,17 @@ fn raob_atmosphere_with_progress(
     let mut preferred_soundings = 0;
     let (mut n_ok, mut n_tried) = (0, 0);
     let mut alias_recoveries = 0;
-    let profile_warnings = |count, cache_warnings: &[String]| {
+    let mut height_recoveries = 0;
+    let profile_warnings = |count, heights, cache_warnings: &[String]| {
         let mut warnings = cache_warnings.to_vec();
         if count > 0 {
             warnings.push(format!(
                 "radiosondes: recovered {count} sounding(s) from later returned profiles after incomplete aliases; profiles were not combined"
+            ));
+        }
+        if heights > 0 {
+            warnings.push(format!(
+                "radiosondes: retained {heights} observed radiosonde winds with missing heights; heights interpolated in log pressure between measured pressure/height anchors within the original thermal support"
             ));
         }
         warnings
@@ -1214,7 +1313,7 @@ fn raob_atmosphere_with_progress(
                 continue;
             }
             n_tried += 1;
-            if let Ok((lv, index)) = get_cached_validated(
+            if let Ok((lv, index, recovered_heights)) = get_cached_validated(
                 &raob_url(t, id),
                 cache,
                 offline,
@@ -1231,6 +1330,7 @@ fn raob_atmosphere_with_progress(
                 }
                 n_ok += 1;
                 alias_recoveries += usize::from(index > 0);
+                height_recoveries += recovered_heights;
                 // A later sounding or station can stall past the pipeline deadline.
                 // Publish only already validated profiles, with the same treatment
                 // of differing observed launch coverage as the final result.
@@ -1249,7 +1349,7 @@ fn raob_atmosphere_with_progress(
                 ) {
                     source
                         .warnings
-                        .extend(profile_warnings(alias_recoveries, &cache_warnings));
+                        .extend(profile_warnings(alias_recoveries, height_recoveries, &cache_warnings));
                     on_profile(source);
                 }
             }
@@ -1290,7 +1390,7 @@ fn raob_atmosphere_with_progress(
     .map(|mut source| {
         source
             .warnings
-            .extend(profile_warnings(alias_recoveries, &cache_warnings));
+            .extend(profile_warnings(alias_recoveries, height_recoveries, &cache_warnings));
         source
     })
 }
@@ -3271,7 +3371,7 @@ mod tests {
             .collect();
         let value = serde_json::json!({"profiles": [{"profile": profile}]});
         let (url, server) = serve_weather_once(&value);
-        let (levels, recovered) = get_cached_validated(
+        let (levels, recovered, heights) = get_cached_validated(
             &url,
             &blocked,
             false,
@@ -3282,6 +3382,7 @@ mod tests {
         .expect("a validated sounding must remain usable without persistence");
         server.join().unwrap();
         assert_eq!(recovered, 0);
+        assert_eq!(heights, 0);
         assert_eq!(levels, parse_raob_response(value).unwrap());
         assert_eq!(warnings.len(), 2);
         assert!(warnings.iter().all(|w| w.contains("could not be cached")));
@@ -4509,6 +4610,207 @@ mod tests {
         assert!(m.wind_n.abs() < 1e-8, "{m:?}");
     }
 
+    fn pressure_positioned_radiosonde_fixture() -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
+        let mut rows: Vec<_> = (0..6)
+            .map(|i| {
+                let z = 100.0 + 1200.0 * f64::from(i);
+                serde_json::json!({
+                    "pres": 1000.0 * (-z / 8000.0).exp(), "hght": z,
+                    "tmpc": 25.0 - 5.0 * f64::from(i),
+                    "dwpc": 20.0 - 6.0 * f64::from(i),
+                })
+            })
+            .collect();
+        let mut complete = rows.clone();
+        for i in 0..5 {
+            let z = 700.0 + 1200.0 * f64::from(i);
+            let wind = serde_json::json!({
+                "pres": 1000.0 * (-z / 8000.0).exp(), "hght": null,
+                "sknt": 20.0, "drct": 270.0,
+            });
+            rows.push(wind.clone());
+            let mut measured = wind;
+            measured["hght"] = serde_json::json!(z);
+            complete.push(measured);
+        }
+        (rows, complete)
+    }
+
+    #[test]
+    fn pressure_positioned_radiosonde_winds_restore_a_usable_profile() {
+        let (rows, complete) = pressure_positioned_radiosonde_fixture();
+        let response = |rows| serde_json::json!({"profiles": [{"profile": rows}]});
+        let mut unsupported = rows.clone();
+        for row in &mut unsupported[6..] {
+            row["pres"] = serde_json::Value::Null;
+        }
+        assert!(parse_raob_response(response(unsupported)).is_err());
+        let recovered = parse_raob_response(response(rows.clone()))
+            .expect("observed pressure-positioned winds must retain the sounding");
+        let expected = parse_raob_response(response(complete.clone())).unwrap();
+        assert_eq!(recovered.len(), expected.len());
+        let recovered = fdop_types::atmo::Column::from_levels(&recovered);
+        let expected = fdop_types::atmo::Column::from_levels(&expected);
+        for (low, high) in [(-100.0, 30.0), (100.0, 1300.0), (400.0, 1000.0), (30.0, 6000.0), (6500.0, 8000.0)] {
+            let got = recovered.mean(low, high);
+            let want = expected.mean(low, high);
+            assert!((got.c - want.c).abs() < 1e-10, "{got:?} != {want:?}");
+            assert!((got.wind_e - 20.0 * KT).abs() < 1e-10, "{got:?}");
+            assert!(got.wind_n.abs() < 1e-10, "{got:?}");
+        }
+
+        // Exercise the public offline path through station selection, validation,
+        // both launch brackets, warnings and the same atmospheric path integrator.
+        let day = fdop_types::time::unix_from_utc(2026, 9, 8, 0, 0, 0.0);
+        let (lat, lon) = (40.876466, -73.524951);
+        let bbox = BBox::new(lat, lon, lat, lon);
+        let (dir, index) = weather_test_cache(IEM_RAOB_NETWORK, "pressure-height-raob");
+        std::fs::write(index, raob_station_index_fixture().to_string()).unwrap();
+        let put = |profile: Vec<serde_json::Value>| {
+            for t in [day, day + 43_200.0] {
+                let path = dir.join("weather").join(format!("{:016x}.json", fnv(&raob_url(t, "KOLD"))));
+                std::fs::write(path, response(profile.clone()).to_string()).unwrap();
+            }
+        };
+        put(complete);
+        let expected = fetch_atmosphere(&bbox, day + 3600.0, day + 39_600.0, &dir, true);
+        assert!(expected.winds_aloft);
+        put(rows);
+        let recovered = fetch_atmosphere(&bbox, day + 3600.0, day + 39_600.0, &dir, true);
+        assert!(recovered.winds_aloft);
+        assert!(recovered.warnings.iter().any(|warning| warning.contains("10 observed radiosonde winds with missing heights")), "{:?}", recovered.warnings);
+        let bounds = recovered.atmo.medium_bounds().expect("recovered profiles remain bounded");
+        for t in [day + 3600.0, day + 21_600.0, day + 39_600.0] {
+            let got = recovered.atmo.medium(lat, lon, t, 30.0, 4000.0);
+            let want = expected.atmo.medium(lat, lon, t, 30.0, 4000.0);
+            assert!((got.c - want.c).abs() < 1e-10);
+            assert!((got.wind_e - want.wind_e).abs() < 1e-10);
+            assert!((got.wind_n - want.wind_n).abs() < 1e-10);
+            assert_enclosed(bounds, got);
+        }
+    }
+
+    #[test]
+    fn pressure_positioned_radiosondes_keep_observed_aliases_and_bound_recovery() {
+        let (rows, complete) = pressure_positioned_radiosonde_fixture();
+        let select = |rows: &[serde_json::Value]| {
+            select_raob_profile(serde_json::json!({"profiles": [{"profile": rows}]}))
+        };
+        let (recovered, _, count) = select(&rows).unwrap();
+        assert_eq!(count, 5);
+        let reference = fdop_types::atmo::Column::from_levels(&recovered);
+        let (observed, _, count) = select(&complete).unwrap();
+        assert_eq!(count, 0);
+        for earlier in [Vec::new(), rows.clone()] {
+            let (kept, index, count) = select_raob_profile(serde_json::json!({
+                "profiles": [{"profile": earlier}, {"profile": complete}]
+            }))
+            .unwrap();
+            assert_eq!(index, 1);
+            assert_eq!(count, 0);
+            assert_eq!(kept, observed);
+        }
+        // Measured heights retain their precedence over inconsistent pressure tags.
+        let mut conflicting_measured = complete.clone();
+        conflicting_measured[1]["pres"] = complete[0]["pres"].clone();
+        conflicting_measured[6]["pres"] = serde_json::json!(1.0);
+        assert_eq!(select(&conflicting_measured).unwrap(), (observed, 0, 0));
+
+        let mut reversed = rows.clone();
+        reversed.reverse();
+        let mut duplicate_anchor = rows.clone();
+        duplicate_anchor.push(rows[0].clone());
+        for reordered in [reversed, duplicate_anchor] {
+            let (levels, _, count) = select(&reordered).unwrap();
+            assert_eq!(count, 5);
+            let column = fdop_types::atmo::Column::from_levels(&levels);
+            for (low, high) in [(30.0, 3000.0), (1300.0, 4900.0), (4000.0, 8000.0)] {
+                assert_eq!(column.mean(low, high), reference.mean(low, high));
+            }
+        }
+
+        // Conflicting duplicate or nonmonotone anchors never establish new heights.
+        let mut duplicate_conflict = rows.clone();
+        duplicate_conflict.push(serde_json::json!({
+            "pres": rows[1]["pres"], "hght": 1400.0,
+        }));
+        let mut nonmonotone = rows.clone();
+        nonmonotone[2]["hght"] = serde_json::json!(900.0);
+        for broken in [duplicate_conflict, nonmonotone] {
+            assert!(select(&broken).is_err());
+        }
+        for invalid in [serde_json::Value::Null, serde_json::json!("bad"), serde_json::json!(0.0), serde_json::json!(-50.0)] {
+            for anchors in [false, true] {
+                let mut broken = rows.clone();
+                let affected = if anchors { 0..6 } else { 6..11 };
+                for i in affected {
+                    broken[i]["pres"] = invalid.clone();
+                }
+                assert!(select(&broken).is_err(), "{invalid}, anchors={anchors}");
+            }
+        }
+        for (speed, direction) in [(20.0, None), (-1.0, Some(270.0)), (20.0, Some(450.0))] {
+            let mut broken = rows.clone();
+            for row in &mut broken[6..] {
+                row["sknt"] = serde_json::json!(speed);
+                row["drct"] = serde_json::json!(direction);
+            }
+            assert!(select(&broken).is_err());
+        }
+        let mut calm = rows.clone();
+        for row in &mut calm[6..] {
+            row["sknt"] = serde_json::json!(0.0);
+            row["drct"] = serde_json::Value::Null;
+        }
+        let (levels, _, count) = select(&calm).unwrap();
+        assert_eq!(count, 5);
+        assert!(levels.iter().all(|l| l.wind_e == 0.0 && l.wind_n == 0.0));
+
+        for (height, extra_anchor) in [(-50.0_f64, false), (7200.0, false), (-50.0, true), (7200.0, true)] {
+            let mut outside = rows[..6].to_vec();
+            if extra_anchor {
+                // Even an observed pressure/height outside the temperature support
+                // cannot make a wind there part of this sounding's thermal column.
+                for z in [-100.0_f64, 8000.0] {
+                    outside.push(serde_json::json!({"pres": 1000.0 * (-z / 8000.0).exp(), "hght": z}));
+                }
+            }
+            outside.push(serde_json::json!({"pres": 1000.0 * (-height / 8000.0).exp(), "sknt": 20.0, "drct": 270.0}));
+            assert!(select(&outside).is_err());
+        }
+        // A shared observed pressure identifies its measured height exactly, but
+        // does not replace the thermal row's measured temperature or humidity.
+        let mut exact = rows[..6].to_vec();
+        exact.push(serde_json::json!({"pres": rows[3]["pres"], "tmpc": -100.0, "sknt": 20.0, "drct": 270.0}));
+        let (levels, _, count) = select(&exact).unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(levels.len(), 6);
+        assert_eq!(levels[3].z_msl, 3700.0);
+        assert_eq!(levels[3].t_c, 10.0);
+        assert!((levels[3].wind_e - 20.0 * KT).abs() < 1e-12);
+    }
+
+    #[test]
+    fn pressure_positioned_winds_do_not_replace_observations_at_nearby_knots() {
+        let (rows, _) = pressure_positioned_radiosonde_fixture();
+        let mut profile: Vec<_> = [0, 1, 3, 5].map(|i| rows[i].clone()).into();
+        profile.push(serde_json::json!({"hght": 1300.8, "sknt": 8.0, "drct": 270.0}));
+        assert!(parse_raob_response(serde_json::json!({"profiles": [{"profile": profile}]})).is_err(), "four original thermal levels do not satisfy the existing minimum");
+        for z in [700.0_f64, 2500.0, 4900.0, 1299.2, 1299.5, 2500.5] {
+            profile.push(serde_json::json!({"pres": 1000.0 * (-z / 8000.0).exp(), "sknt": 40.0, "drct": 90.0}));
+        }
+        let (levels, _, count) = select_raob_profile(serde_json::json!({"profiles": [{"profile": profile}]})).unwrap();
+        assert_eq!(count, 3, "nearby discarded observations must not count as recoveries");
+        assert_eq!(levels.len(), 7);
+        let measured = levels.iter().find(|l| l.z_msl == 1300.0).unwrap();
+        assert!((measured.wind_e - 8.0 * KT).abs() < 1e-12);
+        assert_eq!(measured.t_c, 20.0);
+        for z in [700.0_f64, 2500.0, 4900.0] {
+            let recovered = levels.iter().find(|l| (l.z_msl - z).abs() < 1e-8).unwrap();
+            assert!((recovered.wind_e + 40.0 * KT).abs() < 1e-12);
+        }
+    }
+
     #[test]
     fn wind_only_radiosondes_preserve_observed_thermal_profiles() {
         for temperature_shift in [0.0, 2.0] {
@@ -4900,10 +5202,11 @@ mod tests {
             level["drct"] = serde_json::json!(270.0);
             level["sknt"] = serde_json::json!(20.0);
         }
-        let (expected, index) = select_raob_profile(serde_json::json!({
+        let (expected, index, heights) = select_raob_profile(serde_json::json!({
             "profiles": [calm, windy]
         }))
         .unwrap();
+        assert_eq!(heights, 0);
         assert_eq!(
             index, 0,
             "measured calm remains authoritative without direction"
@@ -4918,10 +5221,11 @@ mod tests {
             serde_json::json!({"profile": rows(serde_json::json!(20.0))}),
         ];
         for partial in &invalid {
-            let (actual, index) = select_raob_profile(serde_json::json!({
+            let (actual, index, heights) = select_raob_profile(serde_json::json!({
                 "profiles": [partial, calm, windy]
             }))
             .unwrap();
+            assert_eq!(heights, 0);
             assert_eq!(actual, expected);
             assert_eq!(index, 1);
         }

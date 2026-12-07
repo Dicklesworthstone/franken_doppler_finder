@@ -19,6 +19,30 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+### Recover observed radiosonde winds when their heights are missing
+
+The weather fallback now retries pressure-positioned wind observations only after every
+returned radiosonde profile fails the original measured-height qualification. Previously
+usable aliases and their atmospheric values remain unchanged. Missing wind heights are
+interpolated in log pressure between measured pressure/height anchors, requiring a monotone
+unambiguous column and retaining the original thermal support. Measured wind vectors take
+precedence, including overlapping sub-metre knot neighborhoods. No missing-height thermal
+values are used, and recovered heights are never extrapolated. The existing later wind
+interpolation and endpoint extension remain in place. Progressive and final warnings count
+only admitted recovered wind observations.
+
+Three regressions cover known-height physical `Column` averages and the public offline
+weather path, both launch brackets and warnings, existing alias selection, measured-vector
+priority, invalid fields, duplicate/conflicting anchors, calm and support boundaries.
+The identical computational regression rejects the sounding with the previous parser;
+all three current native component tests pass with the pinned compiler, exact production
+parser/helper bodies and the real `fdop-types` atmosphere. The component excludes HTTP
+and public weather assembly, so the authored offline cache, bracket and warning assertions
+remain unverified. Independent source review, complete-file Rust syntax parsing and diff
+checks pass. Full workspace checks, release selftest, UBS and recording replays remain
+outstanding after dependency compiler kills and executor failures. No field-accuracy or
+performance improvement is claimed.
+
 ### Compare fine-terrain pairs even when an ordinary candidate survives
 
 The deferred fine-terrain pass now revisits empty coarse-ground event clouds after all ordinary
