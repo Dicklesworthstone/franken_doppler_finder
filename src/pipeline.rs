@@ -1648,6 +1648,7 @@ struct PreparedRecording<'a> {
     measurements: &'a AudioMeasurements,
 }
 
+#[derive(Clone)]
 pub(crate) struct AudioMeasurements {
     detections: Vec<Detection>,
     pub(crate) events: Vec<MeasuredEvent>,
@@ -1672,13 +1673,27 @@ fn measure_missing_family_siblings(
     min_score: f64,
     params: &MeasureParams,
 ) -> std::ops::Range<usize> {
+    measure_family_siblings_to_limit(x, sr, survey, detections, events, min_score, params, 2)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn measure_family_siblings_to_limit(
+    x: &[f32],
+    sr: u32,
+    survey: &Spec,
+    detections: &[Detection],
+    events: &mut Vec<MeasuredEvent>,
+    min_score: f64,
+    params: &MeasureParams,
+    limit: usize,
+) -> std::ops::Range<usize> {
     let first = events.len();
     let mut independent = search::independent_measured_events(events, 0.0).len();
-    if independent >= 2 {
+    if independent >= limit {
         return first..first;
     }
     for sibling in measure::unmeasured_family_siblings(detections, events, min_score, params) {
-        if independent >= 2 {
+        if independent >= limit {
             break;
         }
         let id = format!("e{}", events.len() + 1);
@@ -1688,6 +1703,124 @@ fn measure_missing_family_siblings(
         independent = search::independent_measured_events(events, 0.0).len();
     }
     first..events.len()
+}
+
+/// A complete failed flight comparison can expose the difference between two
+/// acoustic fits and two catalogue-supported passes. Only already detected,
+/// unmeasured siblings are eligible; the detector and its allowances do not rerun.
+fn deferred_siblings_available(measured: &AudioMeasurements) -> bool {
+    search::independent_measured_events(&measured.events, 0.0).len() < measure::MAX_MEASURED
+        && !measure::unmeasured_family_siblings(
+            &measured.detections,
+            &measured.events,
+            DetectParams::default().thr_silence_db,
+            &MeasureParams::default(),
+        )
+        .is_empty()
+}
+
+/// Append observations after an empty search, retaining every original event and
+/// ID. The expanded set is then shared by the real clock and all decoy clocks.
+fn measure_deferred_siblings(
+    x: &[f32],
+    sr: u32,
+    measured: &mut AudioMeasurements,
+    log: &Arc<Log>,
+    survey_path: Option<&Path>,
+) -> Result<usize, String> {
+    let dp = DetectParams::default();
+    let mp = MeasureParams::default();
+    let before: std::collections::HashSet<_> =
+        search::independent_measured_events(&measured.events, 0.0)
+            .into_iter()
+            .map(|e| e.id)
+            .collect();
+    let t = Instant::now();
+    let (ls, survey) = detect::survey(x, sr, &dp)?;
+    measured.detect_s += t.elapsed().as_secs_f64();
+    let t = Instant::now();
+    let appended = measure_family_siblings_to_limit(
+        x,
+        sr,
+        &survey,
+        &measured.detections,
+        &mut measured.events,
+        dp.thr_silence_db,
+        &mp,
+        measure::MAX_MEASURED,
+    );
+    measured.added.extend(measured.events[appended.clone()].iter().map(|e| e.id.clone()));
+    let independent = search::independent_measured_events(&measured.events, 0.0);
+    let newly_eligible = independent.iter().filter(|e| !before.contains(&e.id)).count();
+    let warning = format!(
+        "after a complete empty trace search, measured {} unused detected siblings and retained {newly_eligible} newly eligible independent aircraft observations; original observations and IDs are unchanged, all added measurements use the existing gates and count as measured past the old line",
+        appended.len(),
+    );
+    log.say(&warning);
+    measured.warnings.push(warning);
+    if independent.len() >= measure::MAX_MEASURED
+        && !measure::unmeasured_family_siblings(
+            &measured.detections, &measured.events, dp.thr_silence_db, &mp,
+        ).is_empty()
+    {
+        measured.audit_limited = true;
+        measured.warnings.push(format!(
+            "deferred sibling measurement reached the existing {} independent-event limit; other detected siblings remain unmeasured",
+            measure::MAX_MEASURED,
+        ));
+    }
+    measured.measure_s += t.elapsed().as_secs_f64();
+    if let Some(path) = survey_path
+        && let Err(error) = survey_png(&ls, &survey, &measured.detections, &measured.events, path)
+    {
+        log.say(&format!("survey.png: {error}"));
+    }
+    Ok(newly_eligible)
+}
+
+fn write_measured_events(
+    run_dir: &Path,
+    events: &[MeasuredEvent],
+    c: f64,
+    extras: bool,
+) -> Result<(), String> {
+    write_json(&run_dir.join("events.json"), &events)?;
+    for e in events {
+        if e.fit.is_some() {
+            if extras {
+                let _ = event_png(e, c, &run_dir.join(format!("{}.png", e.id)), None, "");
+            }
+            let _ = e.trace.write_csv(&run_dir.join(format!("{}_trace.csv", e.id)));
+        }
+    }
+    Ok(())
+}
+
+/// The expanded event set gets only the comparison work left by its failed
+/// search at this same clock. Its current clouds and distinct pair count remain
+/// separate from cumulative attempts through the quick and fine scorers.
+fn search_with_previous_work(
+    input: &SearchInputs<'_>,
+    params: &SearchParams,
+    previous: Option<&search::Funnel>,
+    progress: &(dyn Fn(&str) + Sync),
+) -> search::SearchResult {
+    let Some(work) = previous else {
+        return search::run(input, params, progress);
+    };
+    let mut remaining = params.clone();
+    remaining.max_quick = remaining.max_quick.saturating_sub(work.joined);
+    remaining.max_fine = remaining.max_fine.saturating_sub(work.fine_scored);
+    let mut result = search::run(input, &remaining, progress);
+    result.funnel.joined += work.joined;
+    result.funnel.quick_passed += work.quick_passed;
+    result.funnel.fine_scored += work.fine_scored;
+    result.funnel.fine_passed += work.fine_passed;
+    result.warnings.push(format!(
+        "deferred sibling search retained the earlier empty comparison's {} event pairs, {} quick checks and {} fine grids in its work accounting; event_pairs describes the expanded event set",
+        work.event_pairs, work.joined, work.fine_scored,
+    ));
+    result
 }
 
 pub(crate) fn measure_recording(
@@ -2379,10 +2512,10 @@ fn locate_with_clock(
     };
     let mut image_skipped_for_window = a.curve_match && curve_skip.is_some();
     let curve_image_s = t.elapsed().as_secs_f64();
-    // ---- detection and measurement: one immutable observation set for every clock ---------
-    let measured;
-    let measurements = match (recording, source_measurements.as_ref()) {
-        (Some(r), _) => r.measurements,
+    // Main attempts own their observations; decoys borrow the final immutable set.
+    let source_measurements_used = source_measurements.is_some();
+    let mut measurements = match (recording, source_measurements.take()) {
+        (Some(r), _) => std::borrow::Cow::Borrowed(r.measurements),
         (None, Some(measurements)) => {
             if extras {
                 let rendered =
@@ -2399,19 +2532,20 @@ fn locate_with_clock(
                     log.say(&format!("survey.png: {error}"));
                 }
             }
-            measurements
+            std::borrow::Cow::Owned(measurements)
         }
         (None, None) => {
             let survey_path = run_dir.join("survey.png");
-            measured = measure_recording(&x, a.sr, log, extras.then_some(survey_path.as_path()))?;
-            &measured
+            std::borrow::Cow::Owned(measure_recording(
+                &x, a.sr, log, extras.then_some(survey_path.as_path()),
+            )?)
         }
     };
     drop(x);
     warnings.extend(measurements.warnings.iter().cloned());
     timings.insert(
         "detect_s".into(),
-        json!(if recording.is_some() || source_measurements.is_some() {
+        json!(if recording.is_some() || source_measurements_used {
             0.0
         } else {
             measurements.detect_s
@@ -2419,33 +2553,23 @@ fn locate_with_clock(
     );
     timings.insert(
         "measure_s".into(),
-        json!(if recording.is_some() || source_measurements.is_some() {
+        json!(if recording.is_some() || source_measurements_used {
             0.0
         } else {
             measurements.measure_s
         }),
     );
     let dets = &measurements.detections;
-    let events = &measurements.events;
-    let added = &measurements.added;
+    let mut events = &measurements.events;
+    let mut added = &measurements.added;
     let max_measured = measure::MAX_MEASURED;
     write_json(&run_dir.join("detections.json"), dets)?;
-    write_json(&run_dir.join("events.json"), events)?;
-    for e in events {
-        if e.fit.is_some() {
-            if extras {
-                let _ = event_png(e, c, &run_dir.join(format!("{}.png", e.id)), None, "");
-            }
-            let _ = e
-                .trace
-                .write_csv(&run_dir.join(format!("{}_trace.csv", e.id)));
-        }
-    }
+    write_measured_events(&run_dir, events, c, extras)?;
     // Wind changes speed gates, not event eligibility, order, distance gates or grouping.
     // The catalogue must cover the largest speed allowance of either weather outcome.
     // Select the capped event IDs once; rebuild their speed gates for each attempted atmosphere.
     let mut base_events = search::independent_measured_events(events, MAX_WIND_GATE_ALLOWANCE_MPS);
-    let excluded_by_event_limit: std::collections::HashSet<String> = base_events
+    let mut excluded_by_event_limit: std::collections::HashSet<String> = base_events
         .iter()
         .skip(max_measured)
         .map(|e| e.id.clone())
@@ -2472,7 +2596,7 @@ fn locate_with_clock(
         );
         weather_rx = start_weather(a, region.bbox, &archive, dur, &curve_params, &base_events);
     }
-    let heard: Vec<f64> = dets.iter().map(|d| d.t0r).collect();
+    let mut heard: Vec<f64> = dets.iter().map(|d| d.t0r).collect();
     // No clock can supply a second measured trace. Keep clock-dependent curve eligibility
     // out of this shortcut: publication clipping can make a broad clock searchable later.
     let audio_refusal = !decoy && base_events.len() < 2
@@ -2515,11 +2639,15 @@ fn locate_with_clock(
     let mut curve_match_s = curve_image_s;
     let mut curve = None;
     let mut curve_check = None;
+    let mut sibling_retry_attempted = false;
+    let mut sibling_search_work: Option<((f64, f64), search::Funnel)> = None;
+    let mut retained_weather = None;
     let (tracks, atmo, has_wind, sevs, res, assessment) = loop {
         // ---- atmosphere and physical catalogue coverage for this attempt ----------------
         let t = Instant::now();
-        let (mut wx, mut fetch_s) =
-            wait_for_weather(&weather_rx, fdop_data::weather::FETCH_WAIT_TIMEOUT);
+        let (mut wx, mut fetch_s) = retained_weather.take().unwrap_or_else(|| {
+            wait_for_weather(&weather_rx, fdop_data::weather::FETCH_WAIT_TIMEOUT)
+        });
         weather_wait_s += t.elapsed().as_secs_f64();
         let Some((geoid_n, geoid_src)) = geoid else {
             weather_fetch_s += fetch_s;
@@ -2713,6 +2841,9 @@ fn locate_with_clock(
         sp.tonal_only = !a.include_jets;
         sp.max_events = a.max_events;
         (sp.max_hyp_per_event, sp.max_hyp_total) = search::hyp_budget(search::physical_memory());
+        let previous_work = sibling_search_work.as_ref()
+            .filter(|(clock, _)| *clock == archive.clock)
+            .map(|(_, work)| work);
         let inp = SearchInputs {
             events: sevs.clone(),
             tracks: &tracks,
@@ -2721,7 +2852,7 @@ fn locate_with_clock(
             fine_dem: &fine,
             atmo: &*atmo,
         };
-        let res = search::run(&inp, &sp, &|s: &str| log.say(s));
+        let res = search_with_previous_work(&inp, &sp, previous_work, &|s: &str| log.say(s));
         search_s += t.elapsed().as_secs_f64();
         if decoy {
             require_decoy_comparison(&res.funnel.truncated)?;
@@ -2822,7 +2953,7 @@ fn locate_with_clock(
                 info: &info,
                 duration_s: dur,
                 low_band_warning: low_band.as_deref(),
-                measurements,
+                measurements: measurements.as_ref(),
             };
             let attempts = decoy_shifts(centre, dates, tol).into_iter().map(|shift| {
                 let d = decoy_args(a, centre, tol, shift, &run_dir);
@@ -2884,6 +3015,122 @@ fn locate_with_clock(
             );
             log.say(&why);
             warnings.push(why);
+        }
+        // Finish every ordinary clock attempt before expanding its acoustic
+        // evidence. An incomplete catalogue/comparison or an existing answer is
+        // not a completed failure. Decoys always receive the final observations.
+        if !decoy
+            && !sibling_retry_attempted
+            && a.max_events >= 2
+            && res.candidates.is_empty()
+            && res.funnel.truncated.is_empty()
+            && trace_errors == 0
+            && assessment.call != CurveCall::Adopts
+            && !verdict.as_ref().is_some_and(|v| v.stands && curve_clock == archive.clock)
+            && deferred_siblings_available(&measurements)
+            && let Some(probe) = probe.as_ref()
+        {
+            sibling_retry_attempted = true;
+            let old_weather_span = archive.measured_weather_span(
+                region.bbox, dur, a.curve_match.then_some(&curve_params), &base_events,
+            );
+            let old_events = events.len();
+            let old_warnings = measurements.warnings.len();
+            let old_detect_s = measurements.detect_s;
+            let old_measure_s = measurements.measure_s;
+            log.say("the complete trace search found no pair; measuring unused detected siblings on the selected audio source");
+            let recovered = (|| -> Result<usize, String> {
+                let started = Instant::now();
+                let pcm = audio::decode_probed(
+                    probe,
+                    a.analysis_window.offset_s,
+                    a.analysis_window.duration_s,
+                    a.sr,
+                    audio::AudioSelection {
+                        stream: info.audio_stream,
+                        channel: info.audio_channel,
+                    },
+                );
+                let elapsed = timings["decode_s"].as_f64().unwrap_or(0.0)
+                    + started.elapsed().as_secs_f64();
+                timings.insert("decode_s".into(), json!(elapsed));
+                let pcm = pcm?;
+                if pcm.len() != (dur * a.sr as f64).round() as usize {
+                    return Err("the selected audio timeline changed on the recovery decode".into());
+                }
+                let survey_path = run_dir.join("survey.png");
+                let newly_eligible = measure_deferred_siblings(
+                    &pcm, a.sr, measurements.to_mut(), log,
+                    extras.then_some(survey_path.as_path()),
+                )?;
+                if newly_eligible > 0 && a.curve_match {
+                    // The previous curve run had no trace answer to check. Rebuild
+                    // its released image so any new trace gets its own checkpoint.
+                    image_skipped_for_window =
+                        curve_match_skip_reason(&curve_params, region.bbox, archive.clock).is_some();
+                    if !image_skipped_for_window {
+                        let started = Instant::now();
+                        curve_image = match curvematch::build_image(&pcm, a.sr, &curve_params) {
+                            Ok(image) => Some(image),
+                            Err(error) => {
+                                warnings.push(format!("curve match after sibling recovery skipped: {error}"));
+                                None
+                            }
+                        };
+                        curve_match_s += started.elapsed().as_secs_f64();
+                        curve = None;
+                        curve_check = None;
+                    }
+                }
+                Ok(newly_eligible)
+            })();
+            events = &measurements.events;
+            added = &measurements.added;
+            warnings.extend(measurements.warnings[old_warnings..].iter().cloned());
+            for (key, extra) in [
+                ("detect_s", measurements.detect_s - old_detect_s),
+                ("measure_s", measurements.measure_s - old_measure_s),
+            ] {
+                let elapsed = timings[key].as_f64().unwrap_or(0.0) + extra;
+                timings.insert(key.into(), json!(elapsed));
+            }
+            if events.len() > old_events {
+                write_measured_events(&run_dir, events, c, extras)?;
+            }
+            match recovered {
+                Ok(newly_eligible) if newly_eligible > 0 => {
+                    base_events = search::independent_measured_events(events, MAX_WIND_GATE_ALLOWANCE_MPS);
+                    excluded_by_event_limit = base_events.iter().skip(max_measured)
+                        .map(|e| e.id.clone()).collect();
+                    if base_events.len() > max_measured {
+                        warnings.push(format!(
+                            "sibling recovery produced {} independent aircraft events after regrouping; the {max_measured} strongest were searched and {} omitted by the event limit",
+                            base_events.len(), base_events.len() - max_measured,
+                        ));
+                        base_events.truncate(max_measured);
+                    }
+                    heard = measurements.detections.iter().map(|d| d.t0r).collect();
+                    warnings.extend(res.warnings.iter().cloned());
+                    sibling_search_work = Some((archive.clock, res.funnel));
+                    let new_weather_span = archive.measured_weather_span(
+                        region.bbox, dur, a.curve_match.then_some(&curve_params), &base_events,
+                    );
+                    if new_weather_span.0 < old_weather_span.0 || new_weather_span.1 > old_weather_span.1 {
+                        weather_rx = start_weather(a, region.bbox, &archive, dur, &curve_params, &base_events);
+                    } else {
+                        retained_weather = Some((fdop_data::Weather {
+                            atmo: Arc::clone(&atmo), warnings: Vec::new(), winds_aloft: has_wind,
+                        }, if fetch_s.is_finite() { 0.0 } else { fetch_s }));
+                    }
+                    // Recompute the spatial and emission-time catalogue bounds,
+                    // publication coverage and terrain needs from the new events.
+                    continue;
+                }
+                Ok(_) => {}
+                Err(error) => warnings.push(format!(
+                    "deferred detected-sibling recovery failed: {error}; retaining the completed search and its original observations",
+                )),
+            }
         }
         break (tracks, atmo, has_wind, sevs, res, assessment);
     };
@@ -6065,6 +6312,216 @@ mod tests {
                 "the old catalogue bound discarded this permitted pass"
             );
         }
+    }
+
+    fn catalogue_hidden_sibling_case(
+        start: f64,
+    ) -> (Vec<f32>, Vec<track::TrackModel>, SearchParams) {
+        use fdop_types::atmo::{Atmosphere, StandardAtmosphere};
+        use fdop_types::geo::{Enu, ecef_to_geodetic, m_per_deg};
+
+        let (lat, lon) = (40.876466, -73.524951);
+        let enu = Enu::new(lat, lon, fdop_types::MIC_HEIGHT_M);
+        let atmo = StandardAtmosphere::new(15.0, 0.0, 0.5);
+        let mut tracks = Vec::new();
+        // The stronger 200 Hz source is a real pass absent from the supplied catalogue.
+        // Its near-integer tone ratio with the 400 Hz pass puts those distinct
+        // observed motions in one coarse survey family, as in the earlier
+        // harmonic-sibling regression. The clear third pass supplies the second
+        // ordinary event, which previously prevented any sibling measurement.
+        let sources = [
+            (200.0, 88.0, 1492.4421390996094, 80.0, 0.15),
+            (400.0, 100.0, 1492.4421390996094, 80.0, 0.075),
+            (650.0, 90.0, 1000.0, 120.0, 0.25),
+        ];
+        let mut seed = 1789_u64;
+        let x = (0..160 * 4000)
+            .map(|i| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                let t = i as f64 / 4000.0;
+                let mut value = 0.3 * (2.0 * seed as f64 / u64::MAX as f64 - 1.0);
+                for (f0, v, d, t0r, amplitude) in sources {
+                    let tau = physics::retarded_tau(t, t0r - d / 343.0, v, d, 343.0);
+                    let range = physics::cv_radial(tau, v, d).0;
+                    value += amplitude * d / range * (std::f64::consts::TAU * f0 * tau).sin();
+                }
+                value as f32
+            })
+            .collect();
+        for (index, &(_, speed, distance, t0r, _)) in sources.iter().enumerate().skip(1) {
+            let height = 600.0;
+            let mut cross = (distance * distance - height * height).sqrt();
+            let mut c = 343.0;
+            // Scaling v, d and c together preserves the synthesized retarded
+            // curve exactly. Match the real offline atmosphere at this track's
+            // CPA height instead of substituting a weather mock in locate.
+            for _ in 0..4 {
+                let p0 = if index == 1 { [0.0, cross, height] } else { [cross, 0.0, height] };
+                let (_, _, z) = ecef_to_geodetic(enu.to_ecef(p0));
+                c = atmo.medium(lat, lon, start, fdop_types::MIC_HEIGHT_M, z).c;
+                cross = ((distance * c / 343.0).powi(2) - height * height).sqrt();
+            }
+            let (position, velocity) = if index == 1 {
+                ([0.0, cross, height], [speed * c / 343.0, 0.0, 0.0])
+            } else {
+                ([cross, 0.0, height], [0.0, speed * c / 343.0, 0.0])
+            };
+            let mut tr = track::straight_track(
+                &enu,
+                position,
+                velocity,
+                start + t0r - distance / 343.0,
+                start - 200.0,
+                start + 360.0,
+                2.0,
+            );
+            tr.key = format!("synthetic-{index}");
+            tr.icao = format!("00000{index}");
+            tracks.push(tr);
+        }
+        let (mlat, mlon) = m_per_deg(lat);
+        let p = SearchParams::new(
+            start,
+            start,
+            160.0,
+            BBox::new(
+                lat - 40.0 / mlat,
+                lon - 40.0 / mlon,
+                lat + 40.0 / mlat,
+                lon + 40.0 / mlon,
+            ),
+        );
+        (x, tracks, p)
+    }
+
+    #[test]
+    fn unused_detected_sibling_supplies_a_catalogued_pair() {
+        use fdop_types::atmo::StandardAtmosphere;
+        use fdop_types::geo::haversine_m;
+
+        let (x, tracks, p) = catalogue_hidden_sibling_case(0.0);
+        let atmo = StandardAtmosphere::new(15.0, 0.0, 0.5);
+        let dem = fdop_types::FlatElevation(0.0);
+        let mut measured = measure_recording(&x, 4000, &Log::new(false), None).unwrap();
+        let before = search::independent_measured_events(&measured.events, 10.0);
+        assert_eq!(before.len(), 2, "{before:?}");
+        for f0 in [200.0, 650.0] {
+            assert!(before.iter().any(|event| (event.f0 - f0).abs() < 1.0), "{before:?}");
+        }
+        let heard: Vec<_> = measured.detections.iter().map(|d| d.t0r).collect();
+        let input = |events| SearchInputs {
+            events,
+            tracks: &tracks,
+            heard_times: heard.clone(),
+            coarse_dem: &dem,
+            fine_dem: &dem,
+            atmo: &atmo,
+        };
+        let refused = search::run(&input(before), &p, &|_| {});
+        assert!(refused.candidates.is_empty(), "{:?}", refused.candidates);
+        assert!(refused.funnel.truncated.is_empty());
+        assert!(refused.funnel.joined > 0);
+        let old = serde_json::to_value(&measured.events).unwrap();
+        let first = measured.events.len();
+        assert!(deferred_siblings_available(&measured));
+        assert!(measure_deferred_siblings(&x, 4000, &mut measured, &Log::new(true), None).unwrap() > 0);
+        assert_eq!(serde_json::to_value(&measured.events[..first]).unwrap(), old);
+        assert!(measured.events[first..].iter().all(|event| measured.added.contains(&event.id)));
+        assert!(!deferred_siblings_available(&measured));
+        let expanded = search::independent_measured_events(&measured.events, 10.0);
+        assert!(expanded.len() > 2, "{expanded:?}");
+        assert!(expanded.len() <= measure::MAX_MEASURED);
+        let recovered = search_with_previous_work(
+            &input(expanded.clone()), &p, Some(&refused.funnel), &|_| {},
+        );
+        let winner = recovered.candidates.first().expect("the observed sibling restores the pair");
+        assert!(haversine_m(40.876466, -73.524951, winner.lat, winner.lon) < 30.0);
+        assert!(winner.t_start_utc.abs() < 0.1);
+        for key in ["synthetic-1", "synthetic-2"] {
+            assert!(winner.events.iter().any(|e| e.flight == key && e.chi < 1.0 && e.coverage == 1.0));
+        }
+        assert!(recovered.funnel.truncated.is_empty());
+        assert!(recovered.funnel.joined <= p.max_quick);
+        assert!(recovered.funnel.fine_scored <= p.max_fine);
+        for quick in [true, false] {
+            let mut exhausted = p.clone();
+            if quick {
+                exhausted.max_quick = refused.funnel.joined;
+            } else {
+                exhausted.max_fine = refused.funnel.fine_scored;
+            }
+            let limited = search_with_previous_work(
+                &input(expanded.clone()), &exhausted, Some(&refused.funnel), &|_| {},
+            );
+            assert!(limited.candidates.is_empty());
+            assert!(!limited.funnel.truncated.is_empty());
+            assert!(!limited.margin_passes(0.0));
+            assert!(limited.funnel.joined <= exhausted.max_quick);
+            assert!(limited.funnel.fine_scored <= exhausted.max_fine);
+        }
+        let mut wrong = p.clone();
+        wrong.start_lo += 30.0;
+        wrong.start_hi += 30.0;
+        assert!(search::run(&input(expanded), &wrong, &|_| {}).candidates.is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires ffmpeg, ffprobe and the complete offline location search"]
+    fn offline_empty_search_recovers_an_unused_detected_sibling() {
+        use fdop_types::geo::{Enu, ecef_to_geodetic, haversine_m};
+        use fdop_types::store::{FlightLeg, TrackPoint, alt_src};
+        use std::io::Write;
+
+        let start = 1_788_895_000.0;
+        let (x, tracks, p) = catalogue_hidden_sibling_case(start);
+        let mut a = offline_test_args("deferred-sibling");
+        a.media.set_extension("wav");
+        a.dates = "2026-09-08".into();
+        a.start = Some(start.to_string());
+        a.clock_tol_s = 0.0;
+        a.near = format!("{},{},{},{}", p.region.south, p.region.west, p.region.north, p.region.east);
+        std::fs::create_dir_all(a.media.parent().unwrap()).unwrap();
+        let mut wav = std::io::BufWriter::new(std::fs::File::create(&a.media).unwrap());
+        let bytes = u32::try_from(x.len() * 4).unwrap();
+        wav.write_all(b"RIFF").unwrap();
+        wav.write_all(&(36 + bytes).to_le_bytes()).unwrap();
+        wav.write_all(b"WAVEfmt ").unwrap();
+        wav.write_all(&16_u32.to_le_bytes()).unwrap();
+        wav.write_all(&3_u16.to_le_bytes()).unwrap();
+        wav.write_all(&1_u16.to_le_bytes()).unwrap();
+        wav.write_all(&4000_u32.to_le_bytes()).unwrap();
+        wav.write_all(&16000_u32.to_le_bytes()).unwrap();
+        wav.write_all(&4_u16.to_le_bytes()).unwrap();
+        wav.write_all(&32_u16.to_le_bytes()).unwrap();
+        wav.write_all(b"data").unwrap();
+        wav.write_all(&bytes.to_le_bytes()).unwrap();
+        for value in x { wav.write_all(&value.to_le_bytes()).unwrap(); }
+        wav.flush().unwrap();
+        drop(wav);
+        let legs = tracks.iter().map(|tr| FlightLeg {
+            key: tr.key.clone(), icao: tr.icao.clone(), reg: String::new(),
+            typ: tr.typ.clone(), source: "synthetic".into(), engine: tr.engine,
+            points: tr.t.iter().zip(&tr.pos).zip(&tr.vel).map(|((&t, &position), &velocity)| {
+                let (lat, lon, altitude) = ecef_to_geodetic(position);
+                let v = Enu::new(lat, lon, 0.0).vec_from_ecef(velocity);
+                TrackPoint {
+                    t, lat, lon, alt_m: altitude as f32,
+                    gs_mps: v[0].hypot(v[1]) as f32,
+                    track_deg: v[0].atan2(v[1]).to_degrees().rem_euclid(360.0) as f32,
+                    vrate_mps: v[2] as f32, alt_src: alt_src::GEOM, flags: 0,
+                }
+            }).collect(),
+        }).collect();
+        cache_test_day(&a, p.region.padded_km(100.0), (2026, 9, 8), legs);
+        let outcome = locate(&a, &Log::new(true)).unwrap();
+        assert!(outcome.found, "{:?}", outcome.report.funnel);
+        let answer = &outcome.report.answer;
+        assert!(haversine_m(40.876466, -73.524951, answer.lat, answer.lon) < 30.0);
+        let best = outcome.report.candidates.first().expect("recovered trace candidate");
+        assert!((parse_iso_utc(&best.recording_start_utc).unwrap() - start).abs() < 0.1);
+        assert!(outcome.report.warnings.iter().any(|w| w.contains("detected sibling") && w.contains("empty")));
     }
 
     #[test]

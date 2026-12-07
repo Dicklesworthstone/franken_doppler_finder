@@ -19,6 +19,33 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+### Measure unused detected siblings after an empty catalogue search
+
+After every ordinary clock attempt finishes without a trace candidate, `locate` can
+measure unused detected harmonic siblings once. Two accepted acoustic events may not
+both have catalogue support; a separate source grouped into a detected family can
+supply the missing flight. The retry preserves original events and IDs, applies the
+existing quality/independence gates and 24-event limit, and marks appended observations
+as expanded search. It rechecks weather and catalogue coverage, charges earlier work
+at the same clock against the original comparison limits, and shares finalized
+observations with decoys. Existing standing answers and incomplete searches or
+catalogues retain their original path.
+
+The physical native regression first requires the ordinary 200/650 Hz observations to
+complete an empty catalogue search, then recovers the two catalogued aircraft after
+measuring the unused 400 Hz sibling, within 30 m and 0.1 s. It verifies exact preservation
+of the original event prefix, added-event provenance, complete trace coverage, cumulative
+comparison limits, exhausted-budget refusal and a wrong-clock refusal. The component
+uses exact production helpers and the actual core/types libraries with pinned dependencies.
+The authored public offline WAV test remains unrun; audio re-decode, weather/catalogue
+refresh, curve checkpoints, decoy dispatch and report integration are outside this
+component's runtime coverage. No field-accuracy or runtime improvement is claimed.
+
+Independent review, complete-file syntax parsing and diff checks pass. Two one-job
+full library checks, including a reduced-optimization retry, were killed while compiling
+the upstream `asupersync 0.5.0` dependency, before reaching the pipeline. Full workspace
+checks, release selftest and reference/field replays remain unverified.
+
 ### Repair partially parsed aircraft catalogues online
 
 An online `locate` or `fetch` can now restore aircraft omitted by unreadable trace

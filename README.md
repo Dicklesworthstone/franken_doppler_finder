@@ -1020,9 +1020,10 @@ interior scan looks for any still-missing fast pass. Failed earlier candidates r
 and proposal costs but do not hide sound from that later scan. The observed ridges and detected harmonic families
 of accepted aircraft are excluded from that recovery. Every recovered candidate must pass the
 unchanged measurement and aircraft checks; warnings identify added candidates and any cap.
-Final events are ranked by measured quality and numbered
-`e1`, `e2`, ... exactly as in `locate`, so an audit and a location search identify the same measured
-passes. This replaces `detect`'s former detector-order output and event numbering.
+Initial events are ranked by measured quality and numbered `e1`, `e2`, ... with the same
+IDs in `detect` and `locate`. After a complete empty catalogue search, `locate` can append
+previously unused detected siblings; it preserves all original measurements and IDs.
+This replaces `detect`'s former detector-order output and event numbering.
 If a family's primary lost its
 ridge around the closest approach, its detected harmonic siblings are tried strongest first until one passes
 the existing quality and aircraft gates. This first attempt supplies one result per family;
@@ -2618,6 +2619,16 @@ Design notes:
   motion from every complete refused member of that family. The primary remains refused;
   compatible motion or insufficient overlap refuses the sibling too, with its trace and fit
   retained for inspection. All extra attempts retain expanded-measurement provenance.
+- **An empty catalogue search can expose a missing measured aircraft.** Two accepted acoustic
+  fits do not establish that two catalogued flights explain them. After all ordinary clock
+  attempts finish with a complete empty trace search, `locate` can measure remaining detected
+  siblings once on the same selected audio source and analysis interval. Original events and
+  IDs stay intact, and appended observations pass the existing measurement and independence
+  gates under the 24-event limit. They retain expanded-search provenance. Weather and catalogue
+  coverage are checked again for the expanded observations; earlier work at the same clock
+  still consumes the original quick/fine allowances. Decoys reuse the finalized observations.
+  An incomplete comparison or catalogue, an existing standing answer or a decoy attempt does
+  not trigger this recovery.
 - **Measurement slots belong to independent aircraft events.** The same measured-curve comparison used by
   the search groups duplicate seeds and harmonics before deciding whether the 24-event allowance is full.
   Fits below the existing aircraft limits (28 m/s or 200 m closest distance) do not fill it either. Later
@@ -3056,6 +3067,30 @@ second weather wait; a larger footprint can require another archive download.
 ---
 
 ## Testing
+
+### Recover a catalogued pair from unused detected siblings
+
+`unused_detected_sibling_supplies_a_catalogued_pair` synthesizes three independent
+Doppler sources. Ordinary measurement retains a 200 Hz source absent from the supplied
+catalogue and a catalogued 650 Hz source, while a catalogued 400 Hz sibling remains
+unmeasured. The regression requires the ordinary search to complete empty before the
+deferred measurement restores both catalogued flights within 30 m and 0.1 s. Original
+serialized event values and IDs remain unchanged; added observations retain their provenance.
+The same test checks complete trace coverage, the 24-event limit, cumulative quick/fine
+allowances, exhausted-budget truncation and refusal at a clock shifted by 30 s.
+
+The native component test passes with exact production measurement/recovery helpers,
+the actual `fdop-core` and `fdop-types` libraries and pinned compiler/dependencies.
+`offline_empty_search_recovers_an_unused_detected_sibling` adds a public `locate` test
+with a real synthesized WAV and cached tracks; it is explicitly ignored unless requested
+and remains unrun. Selected-source decoding, weather/catalogue expansion, curve
+checkpoints, decoy dispatch and report writes therefore remain outside the completed
+runtime checks. The synthetic result does not establish field accuracy or performance.
+
+Complete-file syntax parsing and independent review pass. Two one-job full library
+checks, including a reduced-optimization retry, were killed while compiling
+`asupersync 0.5.0`, before reaching the pipeline. Full workspace checks, release selftest
+and reference/field replays remain unverified.
 
 ### Restore aircraft missing from partially parsed cached days
 
