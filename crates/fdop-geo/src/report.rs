@@ -250,17 +250,27 @@ impl ReportInput {
         }
     }
 
-    // Older reports also stored the discarded trace candidate's gates under answer.gates.
+    // Older curve answers mixed trace-specific checks into answer.gates. Only move those
+    // historical checks. The archive completeness gate applies to the reported location too.
+    fn legacy_trace_gate(&self, gate: &str) -> bool {
+        self.adopted_curve()
+            && self.extra["discarded_trace"].is_null()
+            && matches!(
+                gate,
+                "core matches" | "clock lock" | "margin" | "no unheard close pass"
+                    | "radius" | "measurement line" | "decoy clocks"
+            )
+    }
+
     fn answer_gates(&self) -> impl Iterator<Item = &(String, bool, String)> {
-        let adopted = self.adopted_curve();
-        self.answer.gates.iter().filter(move |(gate, _, _)| !adopted || gate == "curve match")
+        self.answer.gates.iter().filter(|(gate, _, _)| !self.legacy_trace_gate(gate))
     }
 
     fn discarded_trace(&self) -> std::borrow::Cow<'_, serde_json::Value> {
         let saved = &self.extra["discarded_trace"];
         if self.adopted_curve() && saved.is_null() {
             let old: Vec<_> = self.answer.gates.iter()
-                .filter(|(gate, _, _)| gate != "curve match")
+                .filter(|(gate, _, _)| self.legacy_trace_gate(gate))
                 .collect();
             if !old.is_empty() {
                 return std::borrow::Cow::Owned(serde_json::json!({"gates": old}));
@@ -1336,10 +1346,43 @@ pub(crate) mod tests {
         // Preserve the attribution when rendering an older result.json with mixed gates.
         input.answer.gates.push(("margin".into(), false, "old trace margin".into()));
         input.extra.as_object_mut().unwrap().remove("discarded_trace");
+        input.candidates.clear();
+        input.answer.gates.push(("ADS-B archive completeness".into(), false, "archive cut".into()));
         let legacy = render_markdown(&input);
         let (answer, diagnostics) = legacy.split_once("## Discarded trace candidate").unwrap();
         assert!(!answer.contains("old trace margin"));
+        assert!(answer.contains("| ADS-B archive completeness | FAIL | archive cut |"));
         assert!(diagnostics.contains("old trace margin"));
+        assert!(!diagnostics.contains("archive cut"));
+    }
+
+    #[test]
+    fn adopted_curve_reports_the_failed_archive_gate_at_the_answer() {
+        let dir = std::env::temp_dir().join(format!("fdop-geo-curve-archive-{}", std::process::id()));
+        let mut input = sample();
+        input.answer.confidence = "low".into();
+        input.answer.gates = vec![
+            ("curve match".into(), true, "curve evidence".into()),
+            ("ADS-B archive completeness".into(), false, "missing recording starts".into()),
+        ];
+        input.extra = serde_json::json!({
+            "curve_match": {"call": "Adopts"},
+            "discarded_trace": {"gates": [["margin", false, "trace-only failure"]]}
+        });
+        for displaced_trace in [true, false] {
+            if !displaced_trace {
+                input.candidates.clear();
+                input.extra.as_object_mut().unwrap().remove("discarded_trace");
+            }
+            let md = render_markdown(&input);
+            let html = std::fs::read_to_string(render_html(&input, &dir).unwrap()).unwrap();
+            assert!(md.contains("| ADS-B archive completeness | FAIL | missing recording starts |"));
+            assert!(html.contains(r#"ADS-B archive completeness</td><td class="fail">FAIL</td><td>missing recording starts"#));
+            for report in [md, html] {
+                assert_eq!(report.contains("Discarded trace candidate"), displaced_trace);
+                assert_eq!(report.contains("trace-only failure"), displaced_trace);
+            }
+        }
     }
 
     #[test]

@@ -19,6 +19,10 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+### Preserve confidence and its supporting gates across report formats
+
+Markdown and HTML keep the archive-completeness gate with the adopted curve answer, including when a legacy saved result mixes answer and trace gates. Both static maps include the final confidence grade alongside the place estimate.
+
 ### Check embedded XMP before publication
 
 Whole-file audits now flag opaque XMP packets, including MOV and MP4 metadata normally hidden by FFprobe. Both text and JSON report their presence without exposing their contents. The verified exporter rejects staged output that still carries an XMP packet. A synthetic silent-video regression checks the publication exit code before and after export.

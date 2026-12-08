@@ -3494,7 +3494,8 @@ fn locate_with_clock(
         }
         let mopts = fdop_geo::staticmap::StaticMapOptions {
             cache_dir: a.cache.clone(),
-            headline: Some(headline),
+            // A copied map must carry the final grade even when a long place name is clipped.
+            headline: Some(format!("{} confidence - {headline}", report.answer.confidence)),
             radius_status: report.answer.radius_status,
             markers,
             ..Default::default()
@@ -7369,6 +7370,8 @@ mod tests {
         }
         assert_eq!(results, DECOY_CLOCKS);
         assert!(outcome.run_dir.join("survey.png").is_file());
+        let svg = std::fs::read_to_string(outcome.run_dir.join("map.svg")).unwrap();
+        assert!(svg.contains(&format!(">{} confidence - ", answer.confidence)));
 
         if long_video {
             // A borrowed recording must also reproduce a nonempty, correct search. The four

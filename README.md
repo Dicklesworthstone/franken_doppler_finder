@@ -1410,7 +1410,7 @@ Use an official descriptor to select a specific Census record. For example, `Oys
 
 ### Outputs
 
-When the curve match supplies the reported location on its own, `answer.gates` contains its curve gate.
+When the curve match supplies the reported location on its own, the Markdown and HTML answer tables show its curve gate and any archive-completeness gate. This includes reports regenerated from saved results.
 If it displaced a trace candidate, `extra.discarded_trace` preserves that candidate's coordinates, clock,
 grade and gates. The reports label its flights and ranked alternatives as trace-search results. The interactive
 map lets you turn on the trace layer to compare them with the published point.
@@ -1426,7 +1426,7 @@ returns an error and the directory contains partial outputs.
 |---|---|
 | `report.html` | Single-page report with local figures, candidates and the location estimate. Choose **Load online interactive map** to load Leaflet and request tiles covering the estimated area. A refusal shows its reason without offering a map |
 | `report.md` | The same report in Markdown: answer, gates, ranked candidates, events, funnel, margin, timings, warnings, data attribution |
-| `map.png`, `map.svg` | Static 1024² map on USGS Topo tiles with the radius ring and runner-up markers |
+| `map.png`, `map.svg` | Static 1024² map on USGS Topo tiles with the final confidence grade, radius ring and runner-up markers |
 | `result.json` | Everything: answer and gates, place, top 25 candidates, events, chance-match calibration, atmosphere, funnel, margin, warnings, heat map, figures, timings |
 | `candidates.csv` | Up to 25 trace candidates, one row per matched event. The final three columns give the source of the reported answer, its confidence, and whether a recorded budget limit cut the trace comparison short. Older results can have unspecified provenance. |
 | `survey.png` | Log-frequency spectrogram of the analyzed audio, with detections and traces marked |
