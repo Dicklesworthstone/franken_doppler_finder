@@ -2203,6 +2203,16 @@ Design notes:
   exclusions and trace scoring retain their existing behavior. These changes have no
   measured end-to-end speedup yet. Unknown providers can require more weather queries;
   a finite sampling grid does not guarantee recovery through arbitrary discontinuous weather.
+- **Alternative flight assignments can recover another measured aircraft.** A broad optional
+  event can take the only flight available to a narrower event even though the broad event
+  fits another flight. Confirmation can reassign that optional match and add the missing
+  event at the same observer and recording clock. Both new matches must pass every existing
+  physical and independent-clock gate; locating pair assignments remain fixed, and a physical
+  pass cannot be counted twice. The complete reassignment must preserve or improve both fit
+  score and calibrated evidence, including unheard-pass costs. Every eligible candidate within
+  the existing confirmation budget gets this opportunity before ranking. Each successful swap
+  adds an event from the existing list; this is bounded recovery, not a globally optimal assignment
+  search. It adds clock-check work, with no measured end-to-end performance or field-accuracy claim.
 - **Hillside rejections can reach the observer's exact closest approach.** The initial CPA line
   uses terrain beneath the aircraft. A climb or descent over a slope can therefore imply the
   wrong distance or recording start at a candidate observer, even when the real pass fits.

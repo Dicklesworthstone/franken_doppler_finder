@@ -19,6 +19,36 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+### Recover additional aircraft hidden by greedy flight assignments
+
+Confirmation can now reassign one optional match to another qualifying flight when doing so
+frees the only valid pass for an unmatched independent event. The observer, shared clock and
+locating pair stay fixed during each complete swap. Both new matches must satisfy the existing
+geometry, trace coverage, residual and independent-clock gates, with the original exclusion of
+already used physical passes. Adoption requires an additional event and finite, nondecreasing
+fit score and calibrated evidence, including recalculated unheard-pass costs.
+
+Every eligible candidate in the original confirmation-admitted batch gets this recovery before
+ranking, including candidates below the later twenty-leader clock-check frontier. A private
+admission flag preserves the existing budget; JSON output and thresholds are unchanged. Each
+successful swap adds an existing event, so recovery terminates without a new assignment budget.
+This is a bounded one-swap search, not a guarantee of globally optimal matching. The extra
+independent-clock checks can add work; there is no end-to-end performance or field-accuracy claim.
+
+All four new native core regressions and seven existing pass-identity, pruning, refinement and
+incomplete-margin controls pass. The physical case improves from three matched events to four,
+with both recovered matches below chi 2, at least 99% trace coverage and independent clock offsets
+within 0.5 s. The public search regression recovers the synthetic observer within 50 m and 0.1 s,
+and verifies the zero-confirmation budget. Other controls cover local/Unix clocks, ordering,
+failed swaps, objective preservation, repeat calls and equal treatment of every admitted slot.
+The full core unit-test target compiles; independent review and focused format/diff checks pass.
+The unchanged production `selftest::run` also passes in a native component with actual core/types
+and pinned dependencies: synthetic observer error 1.240341 m, radius 75 m, clock error +0.010417 s,
+and exactly the two expected flights. This runs synthesis, ffmpeg decoding, detection, measurement,
+search and refinement; it excludes CLI/ledger/HTTP integration. Full workspace gates, release CLI
+selftest and reference/field recordings remain unverified. Workspace formatting still reports
+existing differences in 29 files; the full data build was killed in upstream `asupersync 0.6.2`.
+
 ### Recover complementary weather hours across cache refreshes
 
 Open-Meteo refreshes can restore local weather from complementary cached observations,
