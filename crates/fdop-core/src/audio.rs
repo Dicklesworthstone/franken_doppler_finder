@@ -72,13 +72,15 @@ enum InputAccess {
     Offline,
 }
 
+/// Local container files, encrypted segments and embedded data. FFmpeg also
+/// applies this allowlist when opening nested inputs such as HLS playlists.
+pub const OFFLINE_INPUT_PROTOCOLS: &str = "file,crypto,data";
+
 impl InputAccess {
     fn command(self, program: &str) -> Command {
         let mut command = Command::new(program);
         if matches!(self, Self::Offline) {
-            // FFmpeg applies this whitelist to nested inputs as well. Local
-            // segments, local encrypted media and embedded data remain readable.
-            command.args(["-protocol_whitelist", "file,crypto,data"]);
+            command.args(["-protocol_whitelist", OFFLINE_INPUT_PROTOCOLS]);
         }
         command
     }

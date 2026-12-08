@@ -336,12 +336,12 @@ pub(crate) fn export(
         "-abort_on",
         "empty_output_stream",
         "-protocol_whitelist",
-        "file",
+        audio::OFFLINE_INPUT_PROTOCOLS,
         "-i",
     ])
     .arg(&media);
     if let Some(track) = &soundtrack {
-        cmd.args(["-protocol_whitelist", "file", "-i"]).arg(track);
+        cmd.args(["-protocol_whitelist", audio::OFFLINE_INPUT_PROTOCOLS, "-i"]).arg(track);
     }
     // Uppercase V excludes cover art. Explicit input numbers prevent FFmpeg
     // from choosing any camera audio or any picture from the replacement.
@@ -657,6 +657,45 @@ mod tests {
         let mut cmd = Command::new("ffmpeg");
         cmd.args(["-nostdin", "-v", "error"]);
         cmd
+    }
+
+    #[test]
+    #[ignore = "requires ffmpeg with libx264 and ffprobe"]
+    fn redacts_an_encrypted_offline_recording_and_reads_its_replacement_audio() {
+        let dir = tempfile::tempdir().unwrap();
+        let playlist = dir.path().join("camera.m3u8");
+        // Keep the HLS demuxer's default extension restrictions in force.
+        let key = dir.path().join("local-key.ts");
+        std::fs::write(&key, b"0123456789abcdef").unwrap();
+        std::fs::write(dir.path().join("keyinfo"), "local-key.ts\nlocal-key.ts\n").unwrap();
+        let made = ffmpeg().current_dir(dir.path()).args([
+            "-f", "lavfi", "-i", "testsrc2=size=32x24:rate=5:duration=2",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=16000:duration=2",
+            "-c:v", "libx264", "-threads", "1", "-g", "5", "-c:a", "aac",
+            "-f", "hls", "-hls_time", "1", "-hls_list_size", "0", "-hls_key_info_file",
+            "keyinfo", "-hls_segment_filename", "part-%02d.ts", "camera.m3u8",
+        ]).output().unwrap();
+        assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+        let edited = dir.path().join("edited.m4a");
+        export(&playlist, &edited, None, &["0.5..1".parse().unwrap()], None, None,
+            ExportChecks::default()).unwrap();
+        let pcm = audio::decode_with_selection(&edited, 0.0, None, 16000, Default::default()).unwrap();
+        assert!(pcm[4000..8000].iter().any(|x| x.abs() > 0.05));
+        assert!(pcm[8000..16000].iter().all(|&x| x == 0.0));
+        assert!(pcm[16000..20000].iter().any(|x| x.abs() > 0.05));
+
+        let silent = dir.path().join("silent.mp4");
+        export(&playlist, &silent, None, &[], None, None, strip_sei()).unwrap();
+        assert_eq!(decoded_video_hash(&silent), decoded_video_hash(&playlist));
+        let replaced = dir.path().join("replacement.mp4");
+        export(&silent, &replaced, Some(&playlist), &[], None, None, ExportChecks::default()).unwrap();
+        let pcm = audio::decode_with_selection(&replaced, 0.0, None, 16000, Default::default()).unwrap();
+        assert!(pcm[8000..16000].iter().any(|x| x.abs() > 0.05));
+
+        std::fs::rename(key, dir.path().join("unavailable-key")).unwrap();
+        let refused = dir.path().join("missing-key.mp4");
+        assert!(export(&silent, &refused, Some(&playlist), &[], None, None, ExportChecks::default()).is_err());
+        assert!(!refused.exists());
     }
 
     #[test]

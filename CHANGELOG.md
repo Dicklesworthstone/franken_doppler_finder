@@ -19,6 +19,10 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+### Redact local AES-encrypted HLS recordings
+
+The exporter accepts local encrypted segments for the recording and replacement soundtrack using the same offline input protocols as the publication audit. SEI removal now reads the selected codec from the top-level stream list when a program container also lists the stream under its program. A synthetic regression exercises interval muting, silent video export, replacement audio and a missing decryption key.
+
 ### Preserve confidence and its supporting gates across report formats
 
 Markdown and HTML keep the archive-completeness gate with the adopted curve answer, including when a legacy saved result mixes answer and trace gates. Both static maps include the final confidence grade alongside the place estimate.

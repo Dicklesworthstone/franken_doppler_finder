@@ -1244,7 +1244,7 @@ playback clock, including packet gaps and a delayed audio start in the movie.
 An interval past the end of the selected audio is an error.
 Use range mode with a stable audio format on that track.
 
-`mute` works offline with FFmpeg and FFprobe. It copies the first video stream that is not
+`mute` works offline with FFmpeg and FFprobe. Local HLS recordings and replacement soundtracks can use AES-encrypted segments when FFmpeg can read the key and segments offline. Its HLS filename restrictions still apply. Keep the playlist, key and segment files unchanged throughout the export. It copies the first video stream that is not
 cover art into a new MP4, without re-encoding. It drops additional video streams, subtitles, data tracks, attachments and chapters, and disables copying container
 and stream metadata. The silent and replacement modes drop every original audio track. With `--soundtrack`, FFmpeg encodes the replacement as AAC, starting
 its first sample at the beginning of the export. A short track is padded with silence and

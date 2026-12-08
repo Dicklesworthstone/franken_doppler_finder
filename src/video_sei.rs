@@ -29,13 +29,13 @@ impl Codec {
                 "-v",
                 "error",
                 "-protocol_whitelist",
-                "file",
+                fdop_core::audio::OFFLINE_INPUT_PROTOCOLS,
                 "-select_streams",
                 "V:0",
                 "-show_entries",
                 "stream=codec_name",
                 "-of",
-                "default=nw=1:nk=1",
+                "json",
             ])
             .arg(path)
             .output()
@@ -46,9 +46,13 @@ impl Codec {
                 String::from_utf8_lossy(&output.stderr).trim()
             ));
         }
-        match String::from_utf8_lossy(&output.stdout).trim() {
-            "h264" => Ok(Self::H264),
-            "hevc" => Ok(Self::Hevc),
+        // Program-based containers repeat stream records under each program.
+        // The top-level streams array contains the selected stream just once.
+        let document: serde_json::Value = serde_json::from_slice(&output.stdout)
+            .map_err(|e| format!("cannot read video stream probe: {e}"))?;
+        match document["streams"][0]["codec_name"].as_str() {
+            Some("h264") => Ok(Self::H264),
+            Some("hevc") => Ok(Self::Hevc),
             _ => Err("--strip-video-sei requires a primary H.264 or HEVC video stream".into()),
         }
     }
