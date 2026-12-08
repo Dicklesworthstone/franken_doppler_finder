@@ -19,6 +19,10 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+### Check embedded XMP before publication
+
+Whole-file audits now flag opaque XMP packets, including MOV and MP4 metadata normally hidden by FFprobe. Both text and JSON report their presence without exposing their contents. The verified exporter rejects staged output that still carries an XMP packet. A synthetic silent-video regression checks the publication exit code before and after export.
+
 ### Recover additional aircraft hidden by greedy flight assignments
 
 Confirmation can now reassign one optional match to another qualifying flight when doing so

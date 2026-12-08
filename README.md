@@ -1054,7 +1054,7 @@ For a prepublication check of the whole file, run `fdop detect clip.mov --all-au
 To use the audit in a publication script, run `fdop detect clip.mov --fail-on-findings --offline --json`.
 This checks every audio track and channel and still writes the whole report. Exit 1 means at least one measured
 flyover interval, a recognized location tag, a possible GPS telemetry track, GPS captions,
-a recognized route attachment, GPS metadata in cover art, or an incomplete audio, subtitle
+a recognized route attachment, embedded XMP metadata, GPS metadata in cover art, or an incomplete audio, subtitle
 or cover-art inspection.
 Exit 2 means the audit failed. Exit 0 means none of these checks flagged the file. Visual landmarks, other
 metadata, and sounds outside the detector’s coverage can still disclose a recording site. The same decision
@@ -1080,6 +1080,7 @@ During a whole-file audit, the mix decode also checks for changes in channel cou
 present in that layout gets its own view when the track has multiple channels. A channel
 that is absent during part of the recording has silence there on the original recording clock.
 The same aircraft can appear in several views, so compare their counts individually.
+Whole-file audits request embedded XMP from FFprobe, including Adobe UUID packets in MOV and MP4. A packet sets `embedded_xmp_detected` and requires review because it can contain location fields. The audit omits its contents, and `mute` checks the finished export for a remaining packet.
 The file-wide `possible_location_telemetry` list identifies data streams whose format can
 carry GPS samples. Each entry gives the FFprobe `stream_index` and `codec_tag`. The text
 summary warns about the same streams, including on videos with no audio or location tags.

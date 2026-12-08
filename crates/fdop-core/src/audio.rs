@@ -273,6 +273,8 @@ pub struct LocationAttachment {
 pub struct AudioInventory {
     pub streams: Vec<MediaInfo>,
     pub location_tag_detected: bool,
+    /// FFprobe exposed an opaque XMP packet that may contain place or GPS fields.
+    pub embedded_xmp_detected: bool,
     /// Data track formats that can carry GPS. Their packets have not been inspected.
     pub possible_location_telemetry: Vec<TelemetryTrack>,
     pub possible_location_attachments: Vec<LocationAttachment>,
@@ -342,6 +344,7 @@ fn audit_inventory(path: &Path, doc: &serde_json::Value) -> Result<AudioInventor
         Vec::new()
     };
     let location_tag_detected = media_tags(doc).any(|(k, v)| is_location_tag(k, v));
+    let embedded_xmp_detected = media_tags(doc).any(|(key, _)| key.eq_ignore_ascii_case("xmp") || key.eq_ignore_ascii_case("xml:com.adobe.xmp"));
     let mut possible_location_telemetry = Vec::new();
     let mut possible_location_attachments = Vec::new();
     for stream in streams {
@@ -377,6 +380,7 @@ fn audit_inventory(path: &Path, doc: &serde_json::Value) -> Result<AudioInventor
     Ok(AudioInventory {
         streams: audio,
         location_tag_detected,
+        embedded_xmp_detected,
         possible_location_telemetry,
         possible_location_attachments,
         single_video_without_chapters,
@@ -393,7 +397,8 @@ fn probe_document(
 ) -> Result<serde_json::Value, String> {
     let mut cmd = access.command("ffprobe");
     if require_clean_probe {
-        cmd.env("AV_LOG_FORCE_NOCOLOR", "1");
+        // MOV/MP4 hides Adobe UUID metadata by default, even with -show_format.
+        cmd.args(["-export_xmp", "1"]).env("AV_LOG_FORCE_NOCOLOR", "1");
     }
     if complete {
         cmd.args(FULL_PROBE_ARGS);

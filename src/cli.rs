@@ -1053,6 +1053,7 @@ fn run_all_audio(d: DetectCli, mut stdout: impl std::io::Write) -> Result<i32, S
         return Err(format!("input changed during the whole-file audit; partial outputs in {}", out.display()));
     }
     let review_required = location_tag_detected
+        || inventory.embedded_xmp_detected
         || subtitle_tracks.iter().any(audio::SubtitleAudit::requires_review)
         || cover_art.iter().any(audio::CoverArtAudit::requires_review)
         || !inventory.possible_location_telemetry.is_empty()
@@ -1065,6 +1066,7 @@ fn run_all_audio(d: DetectCli, mut stdout: impl std::io::Write) -> Result<i32, S
             review_required: bool,
             audio_stream_count: usize,
             location_tag_detected: bool,
+            embedded_xmp_detected: bool,
             possible_location_telemetry: Vec<audio::TelemetryTrack>,
             possible_location_attachments: Vec<audio::LocationAttachment>,
             subtitle_tracks: Vec<audio::SubtitleAudit>,
@@ -1076,6 +1078,7 @@ fn run_all_audio(d: DetectCli, mut stdout: impl std::io::Write) -> Result<i32, S
             review_required,
             audio_stream_count: streams.len(),
             location_tag_detected,
+            embedded_xmp_detected: inventory.embedded_xmp_detected,
             possible_location_telemetry: inventory.possible_location_telemetry,
             possible_location_attachments: inventory.possible_location_attachments,
             subtitle_tracks,
@@ -1096,6 +1099,9 @@ fn run_all_audio(d: DetectCli, mut stdout: impl std::io::Write) -> Result<i32, S
         }
         if location_tag_detected && !streams.is_empty() {
             writeln!(stdout, "recognized location tag detected").map_err(|e| e.to_string())?;
+        }
+        if inventory.embedded_xmp_detected {
+            writeln!(stdout, "embedded XMP metadata may contain a place or GPS coordinates and requires review").map_err(|e| e.to_string())?;
         }
         for subtitle in subtitle_tracks {
             let finding = match subtitle.status {

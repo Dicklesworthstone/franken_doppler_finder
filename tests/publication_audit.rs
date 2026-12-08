@@ -134,3 +134,47 @@ fn a_missing_hls_segment_cannot_receive_a_clean_publication_audit() {
     assert_eq!(partial.status.code(), Some(2), "{}", String::from_utf8_lossy(&partial.stderr));
     assert!(partial.stdout.is_empty());
 }
+
+#[test]
+#[ignore = "requires ffmpeg and ffprobe"]
+fn embedded_mp4_xmp_requires_review_until_removed_by_export() {
+    use std::io::Write;
+
+    let dir = tempfile::tempdir().unwrap();
+    let run = |program: &str, args: &[&str]| {
+        Command::new(program).current_dir(dir.path()).args(args).output().unwrap()
+    };
+    let made = run("ffmpeg", &[
+        "-nostdin", "-v", "error", "-f", "lavfi", "-i", "color=s=16x16:d=0.2",
+        "-c:v", "mpeg4", "input.mp4",
+    ]);
+    assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+    // Adobe XMP UUID box. Ordinary FFprobe tag discovery hides the entire packet.
+    let uuid = [0xbe, 0x7a, 0xcf, 0xcb, 0x97, 0xa9, 0x42, 0xe8,
+                0x9c, 0x71, 0x99, 0x94, 0x91, 0xe3, 0xaf, 0xac];
+    let packet = br#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:exif="http://ns.adobe.com/exif/1.0/" exif:GPSLatitude="0,0N" /></rdf:RDF></x:xmpmeta>"#;
+    {
+        let mut file = std::fs::OpenOptions::new().append(true)
+            .open(dir.path().join("input.mp4")).unwrap();
+        file.write_all(&((24 + packet.len()) as u32).to_be_bytes()).unwrap();
+        file.write_all(b"uuid").unwrap();
+        file.write_all(&uuid).unwrap();
+        file.write_all(packet).unwrap();
+    }
+    let fdop = env!("CARGO_BIN_EXE_fdop");
+    let audit = |path: &str, expected: bool| {
+        let result = run(fdop, &["detect", path, "--offline", "--fail-on-findings", "--json"]);
+        assert_eq!(result.status.code(), Some(i32::from(expected)), "{}", String::from_utf8_lossy(&result.stderr));
+        let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(report["embedded_xmp_detected"], expected);
+        assert_eq!(report["review_required"], expected);
+        assert_eq!(report["location_tag_detected"], false);
+        for output in [&result.stdout, &result.stderr] {
+            assert!(!String::from_utf8_lossy(output).contains("0,0N"));
+        }
+    };
+    audit("input.mp4", true);
+    let export = run(fdop, &["mute", "input.mp4", "--out", "clean.mp4"]);
+    assert!(export.status.success(), "{}", String::from_utf8_lossy(&export.stderr));
+    audit("clean.mp4", false);
+}

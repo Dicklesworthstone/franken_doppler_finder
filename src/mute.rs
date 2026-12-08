@@ -432,6 +432,9 @@ pub(crate) fn export(
     } else {
         audit.single_video_without_chapters
     };
+    if audit.embedded_xmp_detected {
+        return Err("export verification found embedded XMP metadata".into());
+    }
     if !expected_layout || audit.location_tag_detected {
         return Err("export verification failed: unexpected streams, chapters or location tags".into());
     }
