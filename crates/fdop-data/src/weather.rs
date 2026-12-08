@@ -81,7 +81,7 @@ fn get_cached_validated<T>(
         offline,
         (timeout_s, max_age_s, retries),
         validate,
-        |_| None,
+        (|_| None, |_, _| None),
         warnings,
     )
 }
@@ -96,7 +96,10 @@ fn get_cached_recoverable<T>(
     offline: bool,
     (timeout_s, max_age_s, retries): (u64, Option<f64>, u32),
     validate: impl Fn(serde_json::Value) -> Result<T, DataError>,
-    quality: impl Fn(&T) -> Option<(usize, usize)>,
+    (quality, combine): (
+        impl Fn(&T) -> Option<(usize, usize)>,
+        impl Fn(&serde_json::Value, &serde_json::Value) -> Option<serde_json::Value>,
+    ),
     warnings: &mut Vec<String>,
 ) -> Result<T, DataError> {
     let dir = cache.join("weather");
@@ -112,15 +115,17 @@ fn get_cached_recoverable<T>(
     };
     let mut cached_error = None;
     let mut recovery = None;
+    let mut cached_value = None;
     if fresh(&path)
         && let Ok(b) = std::fs::read(&path)
         && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&b)
     {
-        match validate(v) {
+        match validate(v.clone()) {
             Ok(parsed) if offline || quality(&parsed).is_none() => return Ok(parsed),
             Ok(parsed) => recovery = Some(parsed),
             Err(e) => cached_error = Some(e),
         }
+        cached_value = Some(v);
     }
     if offline {
         return Err(cached_error.unwrap_or_else(|| DataError::new("offline and not cached")));
@@ -152,7 +157,7 @@ fn get_cached_recoverable<T>(
         }
         Ok((v, r.body))
     })();
-    let (v, body) = match res {
+    let (v, mut body) = match res {
         Ok(x) => x,
         Err(e) => {
             let msg: String = e.to_string().chars().take(200).collect();
@@ -162,7 +167,15 @@ fn get_cached_recoverable<T>(
     };
     // A response can be unusable only for these hours. Do not turn that into a
     // URL-wide failure marker that would block another window's valid weather.
-    let parsed = match validate(v) {
+    let parsed = match validate_refreshed(
+        cached_value.as_ref(),
+        recovery.as_ref(),
+        v,
+        &mut body,
+        &validate,
+        &quality,
+        &combine,
+    ) {
         Ok(parsed) => parsed,
         Err(e) => return recovery.ok_or(e),
     };
@@ -181,6 +194,39 @@ fn get_cached_recoverable<T>(
         ));
     }
     Ok(parsed)
+}
+
+/// A refresh can repair one missing hour while losing a different one. Only a
+/// provider-specific union of independently usable observations may bridge them;
+/// the ordinary validator and coverage ordering still decide whether it helps.
+fn validate_refreshed<T>(
+    cached: Option<&serde_json::Value>,
+    previous: Option<&T>,
+    fresh: serde_json::Value,
+    body: &mut Vec<u8>,
+    validate: &impl Fn(serde_json::Value) -> Result<T, DataError>,
+    quality: &impl Fn(&T) -> Option<(usize, usize)>,
+    combine: &impl Fn(&serde_json::Value, &serde_json::Value) -> Option<serde_json::Value>,
+) -> Result<T, DataError> {
+    let mut validated = validate(fresh.clone());
+    if !validated.as_ref().is_ok_and(|p| quality(p).is_none())
+        && let Some(combined) = cached.and_then(|old| combine(old, &fresh))
+        && let Ok(parsed) = validate(combined.clone())
+    {
+        let improves = |previous: &T| match (quality(&parsed), quality(previous)) {
+            (None, Some(_)) => true,
+            (Some(a), Some(b)) => a > b,
+            _ => false,
+        };
+        if previous.is_none_or(improves)
+            && validated.as_ref().ok().is_none_or(improves)
+            && let Ok(bytes) = serde_json::to_vec(&combined)
+        {
+            *body = bytes;
+            validated = Ok(parsed);
+        }
+    }
+    validated
 }
 
 /// A fetched atmosphere with source-specific recovery warnings. Partial grids retain
@@ -300,6 +346,7 @@ struct LocationProfiles {
     missing_surface_winds: usize,
     missing_aloft_winds: usize,
     wind_only_levels: usize,
+    cached_hours: usize,
 }
 
 fn parse_location(
@@ -316,8 +363,15 @@ fn parse_location(
         missing_surface_winds: 0,
         missing_aloft_winds: 0,
         wind_only_levels: 0,
+        cached_hours: 0,
     };
     for i in hours {
+        out.cached_hours += usize::from(
+            h.get("_fdop_cached_hour")
+                .and_then(|hours| hours.get(i))
+                .and_then(serde_json::Value::as_bool)
+                == Some(true),
+        );
         let t2 = arr(h, "temperature_2m", i);
         if !t2.is_finite() {
             return Err(DataError::new("open-meteo: missing surface temperature"));
@@ -454,6 +508,131 @@ fn fill_wind(lv: &mut [Level]) {
     }
 }
 
+/// Fill missing hourly profiles from an earlier reply for the same requested cells.
+/// Never assemble one profile from different replies: surface pressure, temperature,
+/// height and winds must keep their original relationship. Changed cell geometry or
+/// units cannot share rows, and every donated row passes the original profile parser.
+fn combine_om_grid(
+    cached: &serde_json::Value,
+    refreshed: &serde_json::Value,
+    levels: bool,
+) -> Option<serde_json::Value> {
+    let old_cells = cached
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_else(|| std::slice::from_ref(cached));
+    let new_cells = refreshed
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_else(|| std::slice::from_ref(refreshed));
+    if old_cells.len() != new_cells.len() {
+        return None;
+    }
+    let mut combined = new_cells.to_vec();
+    let mut reused = 0;
+    for ((old, new), out) in old_cells.iter().zip(new_cells).zip(&mut combined) {
+        if [
+            "latitude",
+            "longitude",
+            "elevation",
+            "utc_offset_seconds",
+            "timezone",
+            "timezone_abbreviation",
+            "hourly_units",
+        ]
+        .iter()
+        .any(|key| old.get(key) != new.get(key))
+        {
+            continue;
+        }
+        let (Ok(old_times), Ok(new_times)) = (
+            observed_times_of(&old["hourly"]),
+            observed_times_of(&new["hourly"]),
+        ) else {
+            continue;
+        };
+        if old_times
+            .first()
+            .zip(new_times.first())
+            .is_some_and(|(a, b)| (a - b).rem_euclid(3600.0) != 0.0)
+        {
+            continue;
+        }
+        let (Some(old_hours), Some(new_hours)) =
+            (old["hourly"].as_object(), new["hourly"].as_object())
+        else {
+            continue;
+        };
+        let mut rows = BTreeMap::new();
+        for (i, &t) in old_times.iter().enumerate() {
+            rows.insert(
+                t as i64,
+                (old_hours, i, parse_location(old, levels, i..i + 1).is_ok()),
+            );
+        }
+        for (i, &t) in new_times.iter().enumerate() {
+            if parse_location(new, levels, i..i + 1).is_ok()
+                || rows.get(&(t as i64)).is_none_or(|(_, _, valid)| !valid)
+            {
+                rows.insert(t as i64, (new_hours, i, false));
+            }
+        }
+        let retained = rows
+            .values()
+            .filter(|(_, _, from_cache)| *from_cache)
+            .count();
+        if retained == 0 {
+            continue;
+        }
+        reused += retained;
+        let keys: BTreeSet<_> = old_hours.keys().chain(new_hours.keys()).collect();
+        let mut hourly = serde_json::Map::new();
+        for key in keys {
+            hourly.insert(
+                key.clone(),
+                serde_json::Value::Array(
+                    rows.values()
+                        .map(|(source, i, _)| {
+                            source
+                                .get(key)
+                                .and_then(|a| a.get(*i))
+                                .cloned()
+                                .unwrap_or(serde_json::Value::Null)
+                        })
+                        .collect(),
+                ),
+            );
+        }
+        // The annotation stays with the actual row through later repairs and
+        // offline reuse. It changes neither provider values nor the cache layout.
+        hourly.insert(
+            "_fdop_cached_hour".into(),
+            serde_json::Value::Array(
+                rows.values()
+                    .map(|(source, i, from_cache)| {
+                        serde_json::Value::Bool(
+                            *from_cache
+                                || source
+                                    .get("_fdop_cached_hour")
+                                    .and_then(|a| a.get(*i))
+                                    .and_then(serde_json::Value::as_bool)
+                                    == Some(true),
+                        )
+                    })
+                    .collect(),
+            ),
+        );
+        out["hourly"] = serde_json::Value::Object(hourly);
+    }
+    (reused > 0).then(|| {
+        if refreshed.is_array() {
+            serde_json::Value::Array(combined)
+        } else {
+            combined.pop().unwrap()
+        }
+    })
+}
+
 fn om_grid(
     url_base: &str,
     b: &BBox,
@@ -509,7 +688,10 @@ fn om_grid(
             if levels { 0 } else { 1 },
         ),
         |v| parse_om_grid(v, &lats, &lons, t_start, t_end, levels),
-        WeatherSource::partial_quality,
+        (
+            WeatherSource::partial_quality,
+            |cached, refreshed| combine_om_grid(cached, refreshed, levels),
+        ),
         &mut cache_warnings,
     )?;
     source.warnings.extend(cache_warnings);
@@ -621,6 +803,7 @@ fn model_grid_by_hour(
     let complete_profiles = needed.len() * complete_cells;
     let mut retained = 0;
     let mut recoveries = [0; 3];
+    let mut cached_hours = 0;
     let mut slices = Vec::with_capacity(needed.len());
     for (t, cells) in hours.into_iter().skip(needed.start).take(needed.len()) {
         retained += cells.len();
@@ -630,6 +813,7 @@ fn model_grid_by_hour(
                 recoveries[0] += p.missing_surface_winds;
                 recoveries[1] += p.missing_aloft_winds;
                 recoveries[2] += p.wind_only_levels;
+                cached_hours += p.cached_hours;
                 (
                     lats[cell / lons.len()],
                     lons[cell % lons.len()],
@@ -665,6 +849,7 @@ fn model_grid_by_hour(
         missing.join("; ")
     )];
     warnings.extend(wind_recovery_warnings(source, recoveries));
+    add_cached_hours_warning(&mut warnings, cached_hours);
     Some(WeatherSource {
         atmo: Arc::new(TimeSliceAtmosphere {
             slices,
@@ -698,6 +883,14 @@ fn wind_recovery_warnings(src: &str, [surface, aloft, wind_only]: [usize; 3]) ->
     warnings
 }
 
+fn add_cached_hours_warning(warnings: &mut Vec<String>, hours: usize) {
+    if hours > 0 {
+        warnings.push(format!(
+            "Open-Meteo: retained {hours} observed cell-hours from an earlier cached reply where the refreshed hourly profiles were absent or unusable; whole profiles were reused without combining their fields"
+        ));
+    }
+}
+
 fn parse_om_grid(
     v: serde_json::Value,
     lats: &[f64],
@@ -722,6 +915,7 @@ fn parse_om_grid(
     let mut surface_wind_recoveries = 0usize;
     let mut aloft_wind_recoveries = 0usize;
     let mut wind_only_recoveries = 0usize;
+    let mut cached_hours = 0usize;
     for (index, l) in locs.iter().enumerate() {
         let t = match times_of(&l["hourly"]) {
             Ok(t) => t,
@@ -746,6 +940,7 @@ fn parse_om_grid(
                 surface_wind_recoveries += p.missing_surface_winds;
                 aloft_wind_recoveries += p.missing_aloft_winds;
                 wind_only_recoveries += p.wind_only_levels;
+                cached_hours += p.cached_hours;
                 per_loc.push((index, selected, p.profiles));
             }
             Err(e) => missing.push(format!("cell {}: {e}", index + 1)),
@@ -778,7 +973,7 @@ fn parse_om_grid(
     } else {
         "Open-Meteo ERA5 archive (surface + standard lapse)"
     };
-    let wind_warnings = wind_recovery_warnings(
+    let mut wind_warnings = wind_recovery_warnings(
         src,
         [
             surface_wind_recoveries,
@@ -786,6 +981,7 @@ fn parse_om_grid(
             wind_only_recoveries,
         ],
     );
+    add_cached_hours_warning(&mut wind_warnings, cached_hours);
     let partial = !missing.is_empty();
     let aligned = per_loc.windows(2).all(|p| p[0].1 == p[1].1);
     if partial || !aligned {
@@ -3033,6 +3229,287 @@ mod tests {
     }
 
     #[test]
+    fn complementary_cached_replies_restore_complete_observed_weather() {
+        use fdop_types::atmo::Column;
+
+        let day = fdop_types::time::unix_from_utc(2026, 9, 8, 0, 0, 0.0);
+        for levels in [false, true] {
+            for sparse in [false, true] {
+                for far_cell in [false, true] {
+                    let mut old = constant_pressure_cell(day as i64, 30.0, 20.0);
+                    let mut fresh = constant_pressure_cell(day as i64, 38.0, 25.0);
+                    old["hourly"]["temperature_2m"][1] = serde_json::Value::Null;
+                    fresh["hourly"]["temperature_2m"][0] = serde_json::Value::Null;
+                    if sparse {
+                        retain_hourly_rows(&mut old, &[0, 2]);
+                        retain_hourly_rows(&mut fresh, &[1, 2]);
+                    }
+                    let lons = if far_cell { vec![0.0, 1.0] } else { vec![0.0] };
+                    if far_cell {
+                        old =
+                            serde_json::json!([old, constant_pressure_cell(day as i64, 10.0, 5.0)]);
+                        fresh = serde_json::json!([
+                            fresh,
+                            constant_pressure_cell(day as i64, 8.0, 7.0)
+                        ]);
+                    }
+                    let parse =
+                        |v| parse_om_grid(v, &[0.0], &lons, day + 900.0, day + 6300.0, levels);
+                    let before = parse(old.clone()).ok();
+                    let refreshed = parse(fresh.clone()).ok();
+                    if far_cell {
+                        assert_eq!(before.as_ref().unwrap().partial_quality(), Some((1, 5)));
+                        assert_eq!(refreshed.as_ref().unwrap().partial_quality(), Some((1, 5)));
+                        // Neither individually usable reply retains local weather
+                        // at both ends of the requested recording window.
+                        assert!(
+                            (refreshed
+                                .as_ref()
+                                .unwrap()
+                                .medium(0.0, 0.0, day, 30.0, 5000.0)
+                                .wind_e
+                                - 7.0)
+                                .abs()
+                                < 1e-10
+                        );
+                    } else {
+                        assert!(before.is_none() && refreshed.is_none());
+                    }
+                    let mut body = serde_json::to_vec(&fresh).unwrap();
+                    let restored = validate_refreshed(
+                        Some(&old),
+                        before.as_ref(),
+                        fresh.clone(),
+                        &mut body,
+                        &parse,
+                        &WeatherSource::partial_quality,
+                        &|a, b| combine_om_grid(a, b, levels),
+                    )
+                    .expect("complementary observations must cover the recording window");
+                    assert_eq!(restored.partial_quality(), None);
+                    assert_eq!(restored.warnings.len(), 1);
+                    assert!(restored.warnings[0].contains("1 observed cell-hours"));
+                    let kept: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    let near = if far_cell { &kept[0] } else { &kept };
+                    assert_eq!(
+                        near["hourly"]["_fdop_cached_hour"],
+                        serde_json::json!([true, false, false])
+                    );
+                    // A new, independently usable row wins as a whole even when
+                    // the cached row has different temperatures and winds.
+                    for name in [
+                        "temperature_2m",
+                        "temperature_925hPa",
+                        "wind_speed_10m",
+                        "wind_speed_925hPa",
+                    ] {
+                        let expected = if name.starts_with("temperature") {
+                            serde_json::json!([30.0, 38.0, 38.0])
+                        } else {
+                            serde_json::json!([20.0, 25.0, 25.0])
+                        };
+                        assert_eq!(near["hourly"][name], expected);
+                    }
+                    let column = |temperature, wind| {
+                        if levels {
+                            Column::from_levels(&[32.0, 10_000.0].map(|z_msl| Level {
+                                z_msl,
+                                t_c: temperature,
+                                rh: 0.3,
+                                wind_e: wind,
+                                wind_n: 0.0,
+                            }))
+                        } else {
+                            Column::from_levels(&standard_levels(temperature, 32.0, 0.3, wind, 0.0))
+                        }
+                    };
+                    let (early, later, far) =
+                        (column(30.0, 20.0), column(38.0, 25.0), column(8.0, 7.0));
+                    let bounds = restored.atmo.medium_bounds().unwrap();
+                    let reloaded = parse(serde_json::from_slice(&body).unwrap()).unwrap();
+                    assert_eq!(reloaded.warnings, restored.warnings);
+                    assert_eq!(reloaded.atmo.medium_bounds(), Some(bounds));
+                    for hour in [0.0_f64, 0.25, 0.5, 1.0, 1.75, 2.0] {
+                        for lon in [0.0, 0.3, 1.0] {
+                            for (za, zb) in [(30.0, 30.0), (30.0, 5000.0), (5000.0, 30.0)] {
+                                let (a, b, f) =
+                                    (early.mean(za, zb), later.mean(za, zb), far.mean(za, zb));
+                                let time_weight = hour.min(1.0);
+                                let near_c = 1.0 / ((1.0 - time_weight) / a.c + time_weight / b.c);
+                                let near_wind =
+                                    (1.0 - time_weight) * a.wind_e + time_weight * b.wind_e;
+                                let spatial_weight = if far_cell { lon } else { 0.0 };
+                                let expected_c =
+                                    1.0 / ((1.0 - spatial_weight) / near_c + spatial_weight / f.c);
+                                let expected_wind =
+                                    (1.0 - spatial_weight) * near_wind + spatial_weight * f.wind_e;
+                                let t = day + hour * 3600.0;
+                                let got = restored.medium(0.0, lon, t, za, zb);
+                                assert!(
+                                    (got.c - expected_c).abs() < 1e-10,
+                                    "{got:?} vs {expected_c}"
+                                );
+                                assert!(
+                                    (got.wind_e - expected_wind).abs() < 1e-10,
+                                    "{got:?} vs {expected_wind}"
+                                );
+                                assert!(got.wind_n.abs() < 1e-10);
+                                assert_enclosed(bounds, got);
+                                assert_eq!(reloaded.medium(0.0, lon, t, za, zb), got);
+                            }
+                        }
+                    }
+                    let later_only =
+                        parse_om_grid(kept, &[0.0], &lons, day + 3600.0, day + 7200.0, levels)
+                            .unwrap();
+                    assert!(
+                        later_only.warnings.is_empty(),
+                        "unused cached hours must not be counted"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn combined_weather_cache_reuses_complete_profiles_offline() {
+        let day = fdop_types::time::unix_from_utc(2026, 9, 8, 0, 0, 0.0);
+        let (lat, lon) = (40.876466, -73.524951);
+        let bbox = BBox::new(lat, lon, lat, lon);
+        let mut old = constant_pressure_cell(day as i64, 30.0, 20.0);
+        let mut fresh = constant_pressure_cell(day as i64, 38.0, 25.0);
+        old["hourly"]["temperature_2m"][1] = serde_json::Value::Null;
+        fresh["hourly"]["temperature_2m"][0] = serde_json::Value::Null;
+        let mut body = serde_json::to_vec(&fresh).unwrap();
+        let expected = validate_refreshed(
+            Some(&old),
+            None,
+            fresh,
+            &mut body,
+            &|v| parse_om_grid(v, &[lat], &[lon], day + 900.0, day + 6300.0, true),
+            &WeatherSource::partial_quality,
+            &|a, b| combine_om_grid(a, b, true),
+        )
+        .unwrap();
+        let (dir, _) = weather_test_cache("synthetic:combined-weather", "combined-offline");
+        cache_open_meteo_fixture(
+            &dir,
+            true,
+            "2026-09-08",
+            &serde_json::from_slice(&body).unwrap(),
+        );
+        let recovered = fetch_atmosphere(&bbox, day + 900.0, day + 6300.0, &dir, true);
+        assert!(recovered.winds_aloft);
+        assert_eq!(recovered.warnings, expected.warnings);
+        assert_eq!(recovered.atmo.describe(), expected.describe());
+        for hour in [0.0, 0.5, 1.0, 1.75, 2.0] {
+            let t = day + hour * 3600.0;
+            assert_eq!(
+                recovered.atmo.medium(lat, lon, t, 30.0, 5000.0),
+                expected.medium(lat, lon, t, 30.0, 5000.0)
+            );
+        }
+    }
+
+    #[test]
+    fn cached_weather_recovery_preserves_complete_refreshes_and_rejects_mixed_profiles() {
+        let day = fdop_types::time::unix_from_utc(2026, 9, 8, 0, 0, 0.0);
+        let full = constant_pressure_cell(day as i64, 30.0, 20.0);
+        let mut old = full.clone();
+        old["hourly"]["temperature_2m"][1] = serde_json::Value::Null;
+        let mut fresh = constant_pressure_cell(day as i64, 38.0, 25.0);
+        fresh["hourly"]["temperature_2m"][0] = serde_json::Value::Null;
+        let parse = |v| parse_om_grid(v, &[0.0], &[0.0], day + 900.0, day + 6300.0, true);
+        let mut body = serde_json::to_vec(&full).unwrap();
+        let bytes = body.clone();
+        let complete = validate_refreshed(
+            Some(&old),
+            None,
+            full.clone(),
+            &mut body,
+            &parse,
+            &WeatherSource::partial_quality,
+            &|_, _| panic!("a complete refreshed grid must stay unchanged"),
+        )
+        .unwrap();
+        assert_eq!(body, bytes);
+        assert!(complete.warnings.is_empty());
+
+        // Filling a lost row without improving on the retained cache must not
+        // replace its equally complete observations with a different profile.
+        let far = constant_pressure_cell(day as i64, 8.0, 7.0);
+        let previous_grid = serde_json::json!([old, far]);
+        let mut fewer = constant_pressure_cell(day as i64, 38.0, 25.0);
+        fewer["hourly"]["temperature_2m"][1] = serde_json::Value::Null;
+        fewer["hourly"]["temperature_2m"][2] = serde_json::Value::Null;
+        let next_grid = serde_json::json!([fewer, far]);
+        let parse_grid = |v| parse_om_grid(v, &[0.0], &[0.0, 1.0], day + 900.0, day + 6300.0, true);
+        let previous = parse_grid(previous_grid.clone()).unwrap();
+        assert_eq!(previous.partial_quality(), Some((1, 5)));
+        let mut body = serde_json::to_vec(&next_grid).unwrap();
+        let bytes = body.clone();
+        let uncombined = validate_refreshed(
+            Some(&previous_grid),
+            Some(&previous),
+            next_grid,
+            &mut body,
+            &parse_grid,
+            &WeatherSource::partial_quality,
+            &|a, b| combine_om_grid(a, b, true),
+        )
+        .unwrap();
+        assert_eq!(uncombined.partial_quality(), Some((1, 4)));
+        assert_eq!(body, bytes);
+
+        for (key, value) in [
+            ("latitude", serde_json::json!(1.0)),
+            ("longitude", serde_json::json!(1.0)),
+            ("elevation", serde_json::json!(31.0)),
+            ("utc_offset_seconds", serde_json::json!(3600)),
+            ("timezone", serde_json::json!("different")),
+            (
+                "hourly_units",
+                serde_json::json!({"temperature_2m": "different"}),
+            ),
+        ] {
+            let mut incompatible = fresh.clone();
+            incompatible[key] = value;
+            assert!(
+                combine_om_grid(&old, &incompatible, true).is_none(),
+                "{key}"
+            );
+        }
+        for times in [
+            serde_json::json!([day as i64, day as i64, day as i64 + 7200]),
+            serde_json::json!([day as i64 + 7200, day as i64 + 3600, day as i64]),
+            serde_json::json!([day as i64 + 1800, day as i64 + 5400, day as i64 + 9000]),
+            serde_json::json!([day, day + 3600.5, day + 7200.0]),
+        ] {
+            let mut incompatible = fresh.clone();
+            incompatible["hourly"]["time"] = times;
+            assert!(combine_om_grid(&old, &incompatible, true).is_none());
+        }
+        // These two incomplete rows jointly contain every required field, but
+        // neither observed thermodynamic profile is usable on its own.
+        old["hourly"]["surface_pressure"][0] = serde_json::Value::Null;
+        let mut body = serde_json::to_vec(&fresh).unwrap();
+        let bytes = body.clone();
+        assert!(
+            validate_refreshed(
+                Some(&old),
+                None,
+                fresh,
+                &mut body,
+                &parse,
+                &WeatherSource::partial_quality,
+                &|a, b| combine_om_grid(a, b, true),
+            )
+            .is_err()
+        );
+        assert_eq!(body, bytes);
+    }
+
+    #[test]
     fn partial_model_cache_repairs_online_and_survives_unusable_refreshes() {
         let day = fdop_types::time::unix_from_utc(2026, 9, 8, 0, 0, 0.0);
         let first = open_meteo_fixture(day as i64, 24);
@@ -3068,7 +3545,7 @@ mod tests {
                     offline,
                     (2, None, 0),
                     parse,
-                    WeatherSource::partial_quality,
+                    (WeatherSource::partial_quality, |_, _| None),
                     &mut Vec::new(),
                 )
             };
@@ -3119,7 +3596,7 @@ mod tests {
                 offline,
                 (2, None, 0),
                 parse,
-                WeatherSource::partial_quality,
+                (WeatherSource::partial_quality, |_, _| None),
                 &mut Vec::new(),
             )
         };
@@ -3207,7 +3684,7 @@ mod tests {
                     offline,
                     (2, None, 0),
                     |v| parse_om_grid(v, &[0.0], &lons, day + 900.0, day + 6300.0, true),
-                    WeatherSource::partial_quality,
+                    (WeatherSource::partial_quality, |_, _| None),
                     &mut Vec::new(),
                 )
             };

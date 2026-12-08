@@ -2027,9 +2027,14 @@ least two observed aloft temperatures, and missing-temperature winds above that 
 or below the surface are not extrapolated. Reports count these recovered observations
 separately, using only retained cells and hours.
 
-Partial cached grids remain usable offline and still trigger an online repair attempt. A failed or
-unusable refresh preserves the cached partial response, as does another partial response with no more
-complete cells. This counts coverage, not geographic accuracy. New partial responses are cached too.
+Partial cached grids remain usable offline and still trigger an online repair attempt. When a
+refresh fills some hours but loses others, it can recover missing profiles from the earlier reply
+for the same cells. Each reused hourly profile must pass the existing parser on its own; temperature,
+pressure and winds stay together, and changed coordinates, elevation, units or hourly phase prevent
+that cell from being combined. Usable refreshed rows retain priority. The combined response is used
+and cached only when it improves coverage over both replies, with a warning retained on offline reuse.
+Complete refreshed grids keep their original path. A failed or unimproved refresh preserves the
+cached partial response. This counts coverage, not geographic accuracy.
 A window ending after 23:00 UTC requests the following midnight; an offline run needs that covering
 response cached. Complete-grid descriptions count retained hours rather than every downloaded hour.
 

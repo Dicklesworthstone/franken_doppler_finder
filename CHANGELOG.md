@@ -19,6 +19,25 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+### Recover complementary weather hours across cache refreshes
+
+Open-Meteo refreshes can restore local weather from complementary cached observations,
+including cases where neither reply alone covers the recording window. Recovery copies
+whole independently usable hourly profiles, keeps usable fresh rows, and requires matching
+cell geometry, units and hourly phase. The original parser validates the union, which must
+improve coverage over both replies before publication. Complete refreshes remain unchanged;
+failed combinations preserve the existing cache policy. Reused hours retain their warning
+through serialization and offline reuse, without combining fields from different profiles.
+
+Four native component tests pass with the exact production merge/parsing helpers and actual
+shared atmosphere types: two new physical/preservation regressions and two existing grid/time
+controls. They check pressure and surface data, sparse and null rows, independently calculated
+sound speed and winds, strict coverage improvement, fresh-row precedence, incompatible inputs
+and retained warnings. The full data unit-test build was killed in upstream `asupersync 0.6.2`
+before reaching `fdop-data`; the public offline-fetch regression, full workspace gates and
+reference recordings remain unverified. Independent source review and focused format/diff
+checks pass.
+
 ### Resume unattempted acoustic surveys after an empty catalogue comparison
 
 Two accepted acoustic fits can stop ordinary short-window recovery even when one aircraft
