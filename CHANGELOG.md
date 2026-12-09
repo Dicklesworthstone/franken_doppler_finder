@@ -19,6 +19,10 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+### Detect GPS metadata in linked cover-image directories
+
+Whole-file audits now inspect the original JPEG cover packet for GPS information in linked EXIF image directories. A GPS directory triggers review without revealing its values. An unreadable directory also requires review.
+
 ### Redact local AES-encrypted HLS recordings
 
 The exporter accepts local encrypted segments for the recording and replacement soundtrack using the same offline input protocols as the publication audit. SEI removal now reads the selected codec from the top-level stream list when a program container also lists the stream under its program. A synthetic regression exercises interval muting, silent video export, replacement audio and a missing decryption key.

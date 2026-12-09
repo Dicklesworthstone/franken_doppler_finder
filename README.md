@@ -1098,7 +1098,7 @@ The `possible_location_attachments` list identifies embedded files declared as G
 KMZ, FIT, TCX or GeoJSON by filename extension or MIME type. Each entry contains the stream
 index and recognized format. An embedded route file triggers `--fail-on-findings`, including
 on silent video. Attachment names, contents and coordinates stay out of the audit report.
-The `cover_art` list checks JPEG cover images for EXIF location fields exposed by FFprobe.
+The `cover_art` list checks JPEG cover images for EXIF location fields exposed by FFprobe. It also follows linked EXIF image directories in the original JPEG packet, including the thumbnail directory. A nonempty GPS directory triggers review even when the decoder omits its fields.
 It reports only the stream index, codec and status. A recognized GPS tag, an unreadable
 image, or an unsupported cover format such as PNG triggers review. JPEGs with standard
 or extended Adobe XMP also require review because the frame tag check can miss location
