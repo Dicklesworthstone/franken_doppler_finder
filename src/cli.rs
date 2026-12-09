@@ -56,8 +56,8 @@ pub enum Cmd {
         /// Keep only this zero-based channel of the original track as mono, with no downmix.
         #[arg(long, value_name = "N", requires = "original_audio_mode")]
         audio_channel: Option<usize>,
-        /// Strip H.264/HEVC SEI (including in-band captions and display metadata) from the copied MP4 video.
-        #[arg(long)]
+        /// Strip H.264/HEVC SEI or Motion JPEG APP1, APP13 and comment segments from the copied video.
+        #[arg(long = "strip-video-metadata", visible_alias = "strip-video-sei")]
         strip_video_sei: bool,
         /// Re-audit the finished audio and publish only if every view completes with no measured flyovers.
         #[arg(long)]
@@ -1257,6 +1257,14 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn mute_accepts_both_video_metadata_option_names() {
+        for flag in ["--strip-video-metadata", "--strip-video-sei"] {
+            let cli = Cli::try_parse_from(["fdop", "mute", "in.mov", flag, "-o", "out.mp4"]).unwrap();
+            assert!(matches!(cli.cmd, Cmd::Mute { strip_video_sei: true, .. }));
+        }
+    }
 
     #[test]
     fn media_analysis_windows_keep_defaults_and_reject_partial_audits() {

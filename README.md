@@ -1258,11 +1258,11 @@ FFmpeg can copy into the container. M4A output requires an audio track and one o
 
 Camera video can carry captions or private user data inside the encoded picture stream
 even after its other tracks and container tags have been removed. For H.264 or HEVC
-video, add `--strip-video-sei` to remove supplemental enhancement information (SEI)
-while copying the pictures. For example:
+video, add `--strip-video-metadata` to remove supplemental enhancement information (SEI)
+while copying the pictures. The original option name `--strip-video-sei` also works.
 
 ```bash
-fdop mute camera.mp4 --strip-video-sei --out silent.mp4
+fdop mute camera.mp4 --strip-video-metadata --out silent.mp4
 ```
 
 The option works with silent, replacement-audio and interval-muted MP4 exports.
@@ -1271,7 +1271,9 @@ change playback on some displays. Before publication the exporter checks the sta
 video packets and the decoder configuration for remaining SEI and requires a decodable
 picture. For HEVC MP4 it also removes SEI arrays from the staged decoder configuration.
 This preserves sample offsets and timestamps even when the camera put metadata in the
-header. Unsupported codecs and unreadable configurations are refused.
+header.
+
+For Motion JPEG video, the same option removes APP1 (EXIF or XMP), APP13 (Photoshop or IPTC), and comments from every copied picture. Before publishing, `mute` scans the staged packets for surviving markers, then decodes both videos and compares every frame's SHA-256 checksum, order and timing relative to the first frame. If frames are lost, the displayed pictures change, or the JPEG stream has separate decoder configuration, the export stops. Other JPEG marker types remain outside this check.
 
 Review the visible pictures, other data embedded in the video and any replacement audio
 before sharing. The usual video-copy mode preserves in-band captions and SEI.

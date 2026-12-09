@@ -265,7 +265,7 @@ pub(crate) fn export(
     }
     let audio_only = validate_destination(out, retain_original_audio)?;
     if checks.strip_video_sei && audio_only {
-        return Err("--strip-video-sei requires an MP4 video destination".into());
+        return Err("--strip-video-metadata requires an MP4 video destination".into());
     }
     let media = local_media(media)?;
     if let Some(source) = audited_source {
@@ -439,7 +439,7 @@ pub(crate) fn export(
         return Err("export verification failed: unexpected streams, chapters or location tags".into());
     }
     if let Some(codec) = video_codec {
-        codec.verify(staged.path())?;
+        codec.verify(staged.path(), &media)?;
     }
     if let Some((info, _, intervals, layout)) = original_audio {
         let audio = &audit.streams[0];
@@ -1258,8 +1258,62 @@ mod tests {
             .arg(&unsupported).status().unwrap().success());
         let refused = dir.path().join("refused.mp4");
         assert!(export(&unsupported, &refused, None, &[], None, None, strip_sei())
-            .unwrap_err().contains("H.264 or HEVC"));
+            .unwrap_err().contains("H.264, HEVC or Motion JPEG"));
         assert!(!refused.exists());
+    }
+
+    #[test]
+    #[ignore = "requires ffmpeg with the Motion JPEG encoder and ffprobe"]
+    fn scrubs_private_jpeg_markers_after_the_first_picture() {
+        let dir = tempfile::tempdir().unwrap();
+        let frame = dir.path().join("frame%02d.jpg");
+        let made = ffmpeg()
+            .args(["-f", "lavfi", "-i", "testsrc2=s=64x48:r=2:d=1.5",
+                "-c:v", "mjpeg", "-threads:v", "1"])
+            .arg(frame)
+            .output().unwrap();
+        assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+        // APP1 XMP and APP13 Photoshop/IPTC can contain locations on any
+        // picture. The JPEG decoder need not expose these values as frame tags.
+        let xmp = b"http://ns.adobe.com/xap/1.0/\0<x:xmpmeta>private-frame-site</x:xmpmeta>";
+        let iptc = b"Photoshop 3.0\0iim-private-city";
+        let comment = b"private-camera-comment";
+        let mut stream = Vec::new();
+        for i in 1..=3 {
+            let jpeg = std::fs::read(dir.path().join(format!("frame{i:02}.jpg"))).unwrap();
+            assert!(jpeg.starts_with(&[0xff, 0xd8]));
+            stream.extend_from_slice(&jpeg[..2]);
+            if i > 1 {
+                for (marker, payload) in [(0xe1, xmp.as_slice()), (0xed, iptc.as_slice()), (0xfe, comment.as_slice())] {
+                    stream.extend([0xff, marker]);
+                    stream.extend(((payload.len() + 2) as u16).to_be_bytes());
+                    stream.extend_from_slice(payload);
+                }
+            }
+            stream.extend_from_slice(&jpeg[2..]);
+        }
+        let raw = dir.path().join("frames.mjpeg");
+        std::fs::write(&raw, stream).unwrap();
+        let media = dir.path().join("camera.mp4");
+        assert!(ffmpeg().args(["-f", "mjpeg", "-r", "2", "-i"]).arg(raw)
+            .args(["-c:v", "copy"]).arg(&media).status().unwrap().success());
+        let old = dir.path().join("ordinary.mp4");
+        export(&media, &old, None, &[], None, None, ExportChecks::default()).unwrap();
+        let clean = dir.path().join("clean.mp4");
+        export(&media, &clean, None, &[], None, None, strip_sei()).unwrap();
+        for marker in [xmp.as_slice(), iptc.as_slice(), comment.as_slice()] {
+            assert!(contains_bytes(&old, marker));
+            assert!(!contains_bytes(&clean, marker));
+        }
+        assert_eq!(decoded_video_hash(&media), decoded_video_hash(&clean));
+        assert_eq!(video_packet_times(&media), video_packet_times(&clean));
+        let codec = crate::video_sei::Codec::Mjpeg;
+        assert!(codec.verify(&old, &media).unwrap_err().contains("APP1"));
+        // Even fully scrubbed pictures must not publish if a later one was lost.
+        let short = dir.path().join("short.mp4");
+        assert!(ffmpeg().arg("-i").arg(&clean).args(["-c:v", "copy", "-frames:v", "1"])
+            .arg(&short).status().unwrap().success());
+        assert!(codec.verify(&short, &media).unwrap_err().contains("pictures or timing"));
     }
 
     #[test]

@@ -19,6 +19,10 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+### Scrub Motion JPEG frames during MP4 export
+
+`fdop mute --strip-video-metadata` strips APP1, APP13 and comments throughout a Motion JPEG video. The exporter checks for surviving markers and verifies decoded picture checksums and relative timestamps before publishing the file. The option also supports the existing H.264 and HEVC SEI removal and accepts the original `--strip-video-sei` spelling.
+
 ### Inspect metadata in Motion JPEG video frames
 
 Whole-file audits now check the original JPEG packets in every Motion JPEG video track for APP1, APP13 and comment segments. Markers on later frames and incomplete inspections both trigger `--fail-on-findings`. The JSON report gives a status for each stream and omits packet contents.

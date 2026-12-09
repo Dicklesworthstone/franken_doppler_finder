@@ -1,4 +1,4 @@
-//! Strip supplemental enhancement information from the selected coded video stream.
+//! Strip SEI or private JPEG marker segments from the selected coded video stream.
 
 use std::{
     io::Read,
@@ -12,6 +12,7 @@ mod hevc_config;
 pub(crate) enum Codec {
     H264,
     Hevc,
+    Mjpeg,
 }
 
 impl Codec {
@@ -33,7 +34,7 @@ impl Codec {
                 "-select_streams",
                 "V:0",
                 "-show_entries",
-                "stream=codec_name",
+                "stream=codec_name,extradata_size",
                 "-of",
                 "json",
             ])
@@ -53,7 +54,12 @@ impl Codec {
         match document["streams"][0]["codec_name"].as_str() {
             Some("h264") => Ok(Self::H264),
             Some("hevc") => Ok(Self::Hevc),
-            _ => Err("--strip-video-sei requires a primary H.264 or HEVC video stream".into()),
+            // Opaque JPEG decoder configuration can contain data outside the
+            // coded pictures. We only know how to clean self-contained packets.
+            Some("mjpeg") if document["streams"][0]["extradata_size"].is_null()
+                || document["streams"][0]["extradata_size"].as_u64() == Some(0) => Ok(Self::Mjpeg),
+            Some("mjpeg") => Err("cannot verify Motion JPEG with separate decoder configuration".into()),
+            _ => Err("video metadata stripping requires H.264, HEVC or Motion JPEG video".into()),
         }
     }
 
@@ -61,16 +67,19 @@ impl Codec {
         match self {
             Self::H264 => "filter_units=remove_types=6",
             Self::Hevc => "filter_units=remove_types=39|40",
+            // APP1 (EXIF/XMP), APP13 (Photoshop/IPTC) and COM (comments).
+            Self::Mjpeg => "filter_units=remove_types=225|237|254",
         }
     }
 
-    pub(crate) fn verify(self, path: &Path) -> Result<(), String> {
+    pub(crate) fn verify(self, path: &Path, source: &Path) -> Result<(), String> {
         // Inspect Annex B packets *and* the decoder configuration. filter_units
         // may preserve SEI arrays in an MP4's hvcC even after stripping packets.
         // dump_extra also exposes these arrays when the clip has no key packet.
         let (convert, mux) = match self {
             Self::H264 => ("h264_mp4toannexb,dump_extra=freq=all", "h264"),
             Self::Hevc => ("hevc_mp4toannexb,dump_extra=freq=all", "hevc"),
+            Self::Mjpeg => return verify_mjpeg(source, path),
         };
         let mut child = Command::new("ffmpeg")
             .args([
@@ -142,6 +151,7 @@ impl Codec {
             for &byte in &buffer[..n] {
                 if header {
                     let (sei, coded) = match self {
+                        Self::Mjpeg => return Err("expected an Annex B video stream".into()),
                         Self::H264 => (byte & 31 == 6, matches!(byte & 31, 1..=5)),
                         Self::Hevc => (
                             matches!((byte >> 1) & 63, 39 | 40),
@@ -176,9 +186,91 @@ impl Codec {
     }
 }
 
+/// Hash every decoded frame independently, including size, order and timing
+/// relative to the first picture. Keep the frame records off the heap for long
+/// recordings. A filter that drops a field or a picture must fail publication.
+fn jpeg_frame_hashes(path: &Path) -> Result<std::io::BufReader<std::fs::File>, String> {
+    use std::io::Seek;
+    let mut hashes = tempfile::tempfile().map_err(|e| format!("staging picture checksums: {e}"))?;
+    let writer = hashes.try_clone().map_err(|e| e.to_string())?;
+    let mut child = Command::new("ffmpeg")
+        .env("AV_LOG_FORCE_NOCOLOR", "1")
+        .args([
+            "-nostdin", "-v", "repeat+level+warning", "-xerror", "-err_detect", "explode",
+            "-abort_on", "empty_output_stream", "-protocol_whitelist",
+            fdop_core::audio::OFFLINE_INPUT_PROTOCOLS, "-i",
+        ])
+        .arg(path)
+        .args([
+            "-map", "0:V:0", "-vf", "setpts=PTS-STARTPTS", "-fps_mode", "passthrough",
+            "-enc_time_base", "1:1000000", "-threads:v", "1",
+            "-f", "framehash", "-hash", "sha256", "-",
+        ])
+        .stdout(writer)
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("checking Motion JPEG pictures: {e}"))?;
+    let stderr = child.stderr.take().expect("piped FFmpeg diagnostics");
+    let errors = fdop_core::audio::read_publication_errors(stderr);
+    if errors.is_err() {
+        let _ = child.kill();
+    }
+    let status = child.wait().map_err(|e| format!("waiting for picture checksums: {e}"))?;
+    let errors = errors.map_err(|e| format!("reading decoder diagnostics: {e}"))?;
+    if !status.success() || !errors.is_empty() {
+        return Err(format!("cannot decode every Motion JPEG picture ({status}): {errors}"));
+    }
+    hashes.rewind().map_err(|e| e.to_string())?;
+    Ok(std::io::BufReader::new(hashes))
+}
+
+fn verify_mjpeg(source: &Path, path: &Path) -> Result<(), String> {
+    if !matches!(Codec::probe(path)?, Codec::Mjpeg) {
+        return Err("expected self-contained Motion JPEG output".into());
+    }
+    // Inspect the staged packets independently of FFmpeg's marker filter.
+    if crate::jpeg_metadata::inspect_mjpeg_file(path, "0:V:0", true)? {
+        return Err("staged Motion JPEG video still carries APP1, APP13 or comment metadata".into());
+    }
+
+    compare_frame_hashes(jpeg_frame_hashes(source)?, jpeg_frame_hashes(path)?)
+}
+
+fn compare_frame_hashes(
+    before: impl std::io::BufRead,
+    after: impl std::io::BufRead,
+) -> Result<(), String> {
+    let mut before = before.lines();
+    let mut after = after.lines();
+    let mut saw_picture = false;
+    loop {
+        let expected = before.next().transpose().map_err(|e| e.to_string())?;
+        let actual = after.next().transpose().map_err(|e| e.to_string())?;
+        if expected != actual {
+            return Err("cleaning Motion JPEG changed its decoded pictures or timing".into());
+        }
+        let Some(record) = expected else {
+            break;
+        };
+        // framehash numbers the sole mapped video stream zero.
+        saw_picture |= record.starts_with("0,");
+    }
+    if !saw_picture {
+        return Err("Motion JPEG verification produced no picture checksums".into());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn equal_empty_or_header_only_manifests_cannot_verify_pictures() {
+        for empty in [&b""[..], &b"#format: frame checksums\n#hash: SHA256\n"[..]] {
+            assert!(compare_frame_hashes(empty, empty).is_err());
+        }
+    }
 
     #[test]
     fn checks_suffix_sei_across_read_boundaries_and_requires_coded_pictures() {
