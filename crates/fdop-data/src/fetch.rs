@@ -17,7 +17,7 @@ use crate::adsblol::{
 };
 use crate::build::{build_day_store, merge_regional_stores, merge_stores};
 use crate::ingest::{
-    DayContext, IngestProgress, IngestSpec, IngestStats, RawAircraft, ingest_day_reader,
+    DayContext, IngestProgress, IngestSpec, IngestStats, RawAircraft, ingest_release_day_reader,
 };
 use fdop_types::BBox;
 use fdop_types::engine::EngineClass;
@@ -1632,7 +1632,7 @@ fn fetch_window_with_discovery(
             let reader = crate::stream::BigStreamReader::open_sized(
                 rel.parts.iter().map(|p| (p.url.clone(), p.size)).collect(),
             );
-            ingest_day_reader(reader, rel.feed.label(), sp, progress, context)
+            ingest_release_day_reader(reader, rel, sp, progress, context)
         },
         staging,
     )
@@ -2433,7 +2433,7 @@ fn fetch_window_with_sources(
 mod tests {
     use super::*;
     use crate::build::build_store;
-    use crate::ingest::ingest_reader;
+    use crate::ingest::{ingest_day_reader, ingest_reader};
 
     #[test]
     fn turning_flights_outside_the_endpoint_rectangle_survive_ingest_and_offline_cache() {
@@ -5005,11 +5005,13 @@ mod tests {
     #[test]
     fn release_part_lengths_are_verified_before_cache_publication() {
         use crate::adsblol::{AssetPart, ReleaseDiscovery};
-        use crate::ingest::tests::{gz, pc12_json, tar_of};
+        use crate::ingest::tests::pc12_json;
         use std::io::{BufRead, BufReader, Write};
         use std::net::{TcpListener, TcpStream};
 
-        let mut archive = tar_of(&[("trace_full_a1b2c3.json", gz(&pc12_json()))]);
+        let mut archive = local_archive_tar(
+            (2026, 9, 8), Feed::Prod, &[("trace_full_a1b2c3.json", pc12_json())],
+        );
         // A complete tar fits in part one. Even a discrepancy in subsequent zero
         // padding must prevent publication of a checkpoint or processed day.
         archive.resize(2 << 20, 0); // flush the reader's 1 MiB batch before the final part
@@ -5089,6 +5091,77 @@ mod tests {
         }
         drop(TcpStream::connect(addr).unwrap());
         server.join().unwrap();
+    }
+
+    #[test]
+    fn downloaded_release_requires_its_own_day_and_feed_before_offline_reuse() {
+        use crate::adsblol::ReleaseDiscovery;
+        use crate::ingest::tests::{gz, pc12_json, tar_of};
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let f = offline_raw_fixture(Feed::Prod, false);
+        let name = "trace_full_a1b2c3.json";
+        let trace = [(name, pc12_json())];
+        let day = (2026, 9, 8);
+        let mut responses = [
+            local_archive_tar((2026, 9, 7), Feed::Prod, &trace),
+            local_archive_tar(day, Feed::Staging, &trace),
+            tar_of(&[(name, gz(&trace[0].1))]),
+            tar_of(&[("README.txt", format!("GitHub Release: {}\n", f.releases[0].tag).into_bytes()), (name, gz(&trace[0].1))]),
+            local_archive_tar(day, Feed::Prod, &trace),
+        ];
+        // Keep the URL, tag and listed size identical while the publisher corrects
+        // the bytes. Every tar has valid members and the full transport terminator.
+        let size = responses.iter().map(Vec::len).max().unwrap();
+        for response in &mut responses {
+            response.resize(size, 0);
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for body in responses {
+                let (mut sock, _) = listener.accept().unwrap();
+                let mut request = BufReader::new(&sock);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if request.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                write!(sock, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+                sock.write_all(&body).unwrap();
+            }
+        });
+        let mut release = f.releases[0].clone();
+        release.parts[0].url = format!("http://{addr}/archive.tar");
+        release.parts[0].size = size as u64;
+        let opts = FetchOptions { include_mlat: false, ..Default::default() };
+        let fetch = || fetch_window_with_discovery(
+            &f.want, &f.cache, &opts,
+            |_, _, _, _, _, _, _| Ok(ReleaseDiscovery {
+                releases: vec![release.clone()], prod_error: None, mlat_error: None,
+            }),
+            |_, _, _, _, _| Ok(None),
+        );
+        let raw = crate::raw_cache::path(&f.dir, &release, &f.spec);
+        let (_, key) = bbox_key(&f.want.bbox);
+        let processed = f.dir.join(format!("prod_{key}.fdtrk"));
+        for expected in ["GitHub Release", "GitHub Release", "missing its top-level README", "Original Path"] {
+            let error = fetch().unwrap_err();
+            assert!(error.0.contains(expected), "{error}");
+            assert!(!raw.exists() && !processed.exists(), "{error}");
+        }
+        let corrected = fetch().unwrap();
+        server.join().unwrap();
+        assert!(corrected.n_points() > 0 && raw.is_file() && processed.is_file());
+        assert_eq!(corrected.meta.sources, [release.tag]);
+        let offline = fetch_window(
+            &f.want, &f.cache, &FetchOptions { offline: true, ..opts },
+        ).unwrap();
+        assert_same_legs(&offline.legs, &corrected.legs);
+        assert_eq!(offline.meta.stats["cache_hits"], 1);
     }
 
     #[test]

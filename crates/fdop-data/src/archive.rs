@@ -4,7 +4,7 @@
 use crate::DataError;
 use crate::adsblol::{AssetPart, DayRelease, Feed, release_repos, tag_for, valid_archive_parts};
 use crate::ingest::{
-    DayContext, IngestProgress, IngestSpec, IngestStats, RawAircraft, ingest_local_day_reader,
+    DayContext, IngestProgress, IngestSpec, IngestStats, RawAircraft, ingest_release_day_reader,
 };
 use fdop_types::time::parse_date;
 use std::collections::{BTreeMap, BTreeSet};
@@ -34,13 +34,12 @@ impl LocalRelease {
         context: DayContext,
         progress: &(dyn Fn(&IngestProgress) + Sync),
     ) -> Result<(Vec<RawAircraft>, IngestStats), DataError> {
-        let result = ingest_local_day_reader(
+        let result = ingest_release_day_reader(
             BufReader::with_capacity(1024 * 1024, LocalReader::new(self.parts.clone())),
-            self.release.feed.label(),
+            &self.release,
             spec,
             progress,
             context,
-            ArchiveProvenance::new(self.day, &self.release),
         )?;
         if result.1.members == 0 {
             return Err(DataError(format!(
@@ -259,7 +258,7 @@ impl Read for LocalReader {
     }
 }
 
-/// Validated in the existing tar producer, before any local checkpoint is saved.
+/// Checked by the tar reader before a local or downloaded release can be checkpointed.
 pub(crate) struct ArchiveProvenance {
     day: (i64, u32, u32),
     tag: String,
@@ -267,7 +266,7 @@ pub(crate) struct ArchiveProvenance {
 }
 
 impl ArchiveProvenance {
-    fn new(day: (i64, u32, u32), release: &DayRelease) -> Self {
+    pub(crate) fn new(day: (i64, u32, u32), release: &DayRelease) -> Self {
         Self { day, tag: release.tag.clone(), seen: false }
     }
 
@@ -313,7 +312,7 @@ impl ArchiveProvenance {
 
     pub(crate) fn finish(self) -> Result<(), DataError> {
         if self.seen { Ok(()) } else {
-            Err(DataError(format!("local archive {} is missing its top-level README.txt provenance", self.tag)))
+            Err(DataError(format!("archive {} is missing its top-level README.txt provenance", self.tag)))
         }
     }
 }

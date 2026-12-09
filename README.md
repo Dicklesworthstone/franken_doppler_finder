@@ -1299,6 +1299,8 @@ Use matching aircraft flags for offline work: `fetch --include-jets` primes
 `locate --include-jets --offline`, while ordinary `fetch` primes ordinary `locate --offline`.
 The two cache populations are separate; neither silently substitutes for the other.
 
+When downloading a release, `fetch` and `locate` check the UTC day, release tag, source path and originating feed in the tar’s own README before saving a new feed checkpoint. If the server returns a different day or feed under the expected filename and byte count, that download fails. A later run can retry the corrected archive.
+
 To use adsb.lol archives already downloaded to disk:
 
 ```bash

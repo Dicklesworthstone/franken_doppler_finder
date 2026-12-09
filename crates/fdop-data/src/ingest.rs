@@ -873,6 +873,7 @@ pub fn ingest_reader<R: Read + Send>(
     ingest_reader_inner(r, feed, spec, progress, None, None)
 }
 
+#[cfg(test)]
 pub(crate) fn ingest_day_reader<R: Read + Send>(
     r: R,
     feed: &str,
@@ -883,15 +884,17 @@ pub(crate) fn ingest_day_reader<R: Read + Send>(
     ingest_reader_inner(r, feed, spec, progress, Some(context), None)
 }
 
-pub(crate) fn ingest_local_day_reader<R: Read + Send>(
+/// Verify the archive's own day and feed before its reports can enter the release cache.
+pub(crate) fn ingest_release_day_reader<R: Read + Send>(
     r: R,
-    feed: &str,
+    release: &crate::adsblol::DayRelease,
     spec: &IngestSpec,
     progress: &(dyn Fn(&IngestProgress) + Sync),
     context: DayContext,
-    provenance: crate::archive::ArchiveProvenance,
 ) -> Result<(Vec<RawAircraft>, IngestStats), DataError> {
-    ingest_reader_inner(r, feed, spec, progress, Some(context), Some(provenance))
+    let day = fdop_types::time::civil_from_days((context.day_start / 86_400.0).floor() as i64);
+    let provenance = crate::archive::ArchiveProvenance::new(day, release);
+    ingest_reader_inner(r, release.feed.label(), spec, progress, Some(context), Some(provenance))
 }
 
 fn ingest_reader_inner<R: Read + Send>(
