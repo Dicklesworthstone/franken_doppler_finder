@@ -1047,6 +1047,7 @@ fn run_all_audio(d: DetectCli, mut stdout: impl std::io::Write) -> Result<i32, S
     }
     let subtitle_tracks = probe.audit_subtitles()?;
     let cover_art = probe.audit_cover_art()?;
+    let mjpeg_streams = crate::jpeg_metadata::audit(&d.media, &probe.motion_jpeg_streams()?, d.offline);
     // Each decoder reopens the supplied path. Check that path (including any
     // symlink) before issuing a single verdict across those separate reads.
     if revision != crate::mute::SourceRevision::regular_file(&d.media)? {
@@ -1056,6 +1057,7 @@ fn run_all_audio(d: DetectCli, mut stdout: impl std::io::Write) -> Result<i32, S
         || inventory.embedded_xmp_detected
         || subtitle_tracks.iter().any(audio::SubtitleAudit::requires_review)
         || cover_art.iter().any(audio::CoverArtAudit::requires_review)
+        || mjpeg_streams.iter().any(|s| s.status != crate::jpeg_metadata::Status::NoTargetMarkers)
         || !inventory.possible_location_telemetry.is_empty()
         || !inventory.possible_location_attachments.is_empty()
         || tracks.iter().any(|track| !track.measured_ranges.is_empty())
@@ -1071,6 +1073,7 @@ fn run_all_audio(d: DetectCli, mut stdout: impl std::io::Write) -> Result<i32, S
             possible_location_attachments: Vec<audio::LocationAttachment>,
             subtitle_tracks: Vec<audio::SubtitleAudit>,
             cover_art: Vec<audio::CoverArtAudit>,
+            mjpeg_streams: Vec<crate::jpeg_metadata::MjpegAudit>,
             tracks: Vec<TrackRanges>,
             sources: Vec<SourceAudit>,
         }
@@ -1083,6 +1086,7 @@ fn run_all_audio(d: DetectCli, mut stdout: impl std::io::Write) -> Result<i32, S
             possible_location_attachments: inventory.possible_location_attachments,
             subtitle_tracks,
             cover_art,
+            mjpeg_streams,
             tracks,
             sources,
         };
@@ -1110,6 +1114,16 @@ fn run_all_audio(d: DetectCli, mut stdout: impl std::io::Write) -> Result<i32, S
                 audio::SubtitleStatus::Uninspected => "subtitle content could not be fully checked; review required",
             };
             writeln!(stdout, "subtitle stream {} ({}): {finding}", subtitle.stream_index, subtitle.codec)
+                .map_err(|e| e.to_string())?;
+        }
+        for stream in mjpeg_streams {
+            use crate::jpeg_metadata::Status;
+            let finding = match stream.status {
+                Status::MetadataDetected => "embedded APP1, APP13 or comment metadata requires review",
+                Status::Uninspected => "video metadata could not be fully checked",
+                Status::NoTargetMarkers => "no APP1, APP13 or comment metadata found",
+            };
+            writeln!(stdout, "Motion JPEG stream {}: {finding}", stream.stream_index)
                 .map_err(|e| e.to_string())?;
         }
         for cover in cover_art {
@@ -1951,6 +1965,49 @@ mod tests {
                     assert!(!text.contains(private));
                 }
             }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires ffmpeg and ffprobe"]
+    fn publication_audit_checks_later_frames_in_an_alternate_motion_jpeg_track() {
+        use std::process::Command;
+        let root = tempfile::tempdir().unwrap();
+        let picture = Command::new("ffmpeg")
+            .args(["-v", "error", "-f", "lavfi", "-i", "color=s=32x32:r=1",
+                "-frames:v", "1", "-c:v", "mjpeg", "-threads:v", "1", "-flags:v", "+bitexact",
+                "-f", "image2pipe", "pipe:1"])
+            .output().unwrap();
+        assert!(picture.status.success(), "{}", String::from_utf8_lossy(&picture.stderr));
+        assert_eq!(&picture.stdout[..2], &[0xff, 0xd8]);
+        for tagged in [false, true] {
+            let mut frames = picture.stdout.clone();
+            frames.extend([0xff, 0xd8]);
+            if tagged {
+                frames.extend_from_slice(b"\xff\xed\x00\x0eprivate-site");
+            }
+            frames.extend_from_slice(&picture.stdout[2..]);
+            let jpeg = root.path().join(format!("frames-{tagged}.mjpeg"));
+            std::fs::write(&jpeg, frames).unwrap();
+            let media = root.path().join(format!("camera-{tagged}.mkv"));
+            let made = Command::new("ffmpeg")
+                .args(["-v", "error", "-f", "lavfi", "-i", "color=s=32x32:r=1:d=2",
+                    "-f", "mjpeg", "-framerate", "1", "-i"]).arg(jpeg)
+                .args(["-map", "0:v", "-map", "1:v", "-c:v:0", "mpeg4", "-c:v:1", "copy"])
+                .arg(&media).output().unwrap();
+            assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+            let out = root.path().join(format!("audit-{tagged}"));
+            let args = ["fdop", "detect", media.to_str().unwrap(), "--fail-on-findings",
+                "--offline", "--quiet", "--json", "-o", out.to_str().unwrap()];
+            let Cmd::Detect(opts) = Cli::try_parse_from(args).unwrap().cmd else { unreachable!() };
+            let mut stdout = Vec::new();
+            assert_eq!(run_detect(opts, &mut stdout).unwrap(), i32::from(tagged));
+            let report: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+            assert_eq!(report["mjpeg_streams"], serde_json::json!([{
+                "stream_index": 1, "status": if tagged { "metadata_detected" } else { "no_target_markers" }
+            }]));
+            assert_eq!(report["review_required"], tagged);
+            assert!(!String::from_utf8(stdout).unwrap().contains("private-site"));
         }
     }
 

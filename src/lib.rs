@@ -12,6 +12,7 @@ mod analysis_window;
 mod audio_source;
 pub mod cli;
 pub mod doctor;
+mod jpeg_metadata;
 pub mod ledger;
 mod mute;
 pub mod pipeline;

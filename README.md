@@ -1054,8 +1054,7 @@ For a prepublication check of the whole file, run `fdop detect clip.mov --all-au
 To use the audit in a publication script, run `fdop detect clip.mov --fail-on-findings --offline --json`.
 This checks every audio track and channel and still writes the whole report. Exit 1 means at least one measured
 flyover interval, a recognized location tag, a possible GPS telemetry track, GPS captions,
-a recognized route attachment, embedded XMP metadata, GPS metadata in cover art, or an incomplete audio, subtitle
-or cover-art inspection.
+a recognized route attachment, embedded XMP metadata, GPS metadata in cover art, private metadata markers in Motion JPEG frames, or an incomplete audio, subtitle, cover-art or Motion JPEG inspection.
 Exit 2 means the audit failed. Exit 0 means none of these checks flagged the file. Visual landmarks, other
 metadata, and sounds outside the detector’s coverage can still disclose a recording site. The same decision
 is available as `review_required` in whole-file audit JSON, including with ordinary `--all-audio`.
@@ -1098,6 +1097,7 @@ The `possible_location_attachments` list identifies embedded files declared as G
 KMZ, FIT, TCX or GeoJSON by filename extension or MIME type. Each entry contains the stream
 index and recognized format. An embedded route file triggers `--fail-on-findings`, including
 on silent video. Attachment names, contents and coordinates stay out of the audit report.
+For Motion JPEG video, the `mjpeg_streams` list covers every non-cover stream, including alternate tracks on silent recordings. The audit reads the original JPEG packets through the last frame and checks APP1 (EXIF or XMP), APP13 (often Photoshop or IPTC), and JPEG comments. These segments can hold private information. Their presence sets `metadata_detected` even when their contents are benign. An unreadable stream or unchecked decoder configuration requires review. The report contains only the stream index and status.
 The `cover_art` list checks JPEG cover images for EXIF location fields exposed by FFprobe. It also follows linked EXIF image directories in the original JPEG packet, including the thumbnail directory. A nonempty GPS directory triggers review even when the decoder omits its fields.
 It reports only the stream index, codec and status. A recognized GPS tag, an unreadable
 image, or an unsupported cover format such as PNG triggers review. JPEGs with standard

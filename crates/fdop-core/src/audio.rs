@@ -171,6 +171,22 @@ impl<'a> AudioProbe<'a> {
         Ok((probe, inventory))
     }
 
+    /// Non-cover Motion JPEG streams, including alternate camera angles and timed thumbnails.
+    pub fn motion_jpeg_streams(&self) -> Result<Vec<MotionJpegStream>, String> {
+        self.complete["streams"].as_array().ok_or("missing stream inventory")?
+            .iter()
+            .filter(|s| s["codec_type"] == "video" && s["codec_name"] == "mjpeg"
+                && s["disposition"]["attached_pic"].as_u64() != Some(1))
+            .map(|stream| {
+                let config = &stream["extradata_size"];
+                Ok(MotionJpegStream {
+                    stream_index: stream["index"].as_u64().ok_or("Motion JPEG stream lacks an index")?,
+                    has_decoder_configuration: !config.is_null() && config.as_u64() != Some(0),
+                })
+            })
+            .collect()
+    }
+
     /// FFprobe's speaker layout for this audio-stream ordinal, when declared.
     pub fn declared_channel_layout(&self, stream: usize) -> Option<&str> {
         self.complete["streams"].as_array()?.iter()
@@ -261,6 +277,13 @@ pub struct TelemetryTrack {
     /// FFprobe index among all streams in the container.
     pub stream_index: u64,
     pub codec_tag: String,
+}
+
+/// One Motion JPEG packet stream in the complete container inventory.
+pub struct MotionJpegStream {
+    pub stream_index: u64,
+    /// Separate decoder configuration is outside the inspected JPEG packets.
+    pub has_decoder_configuration: bool,
 }
 
 /// A file embedded in the container whose declared format can carry a route.

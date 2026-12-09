@@ -19,6 +19,10 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+### Inspect metadata in Motion JPEG video frames
+
+Whole-file audits now check the original JPEG packets in every Motion JPEG video track for APP1, APP13 and comment segments. Markers on later frames and incomplete inspections both trigger `--fail-on-findings`. The JSON report gives a status for each stream and omits packet contents.
+
 ### Detect GPS metadata in linked cover-image directories
 
 Whole-file audits now inspect the original JPEG cover packet for GPS information in linked EXIF image directories. A GPS directory triggers review without revealing its values. An unreadable directory also requires review.
