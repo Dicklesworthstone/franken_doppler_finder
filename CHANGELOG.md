@@ -19,6 +19,10 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+### Withhold locate results when the input recording changes
+
+`locate` now checks that the selected audio, recovery decodes and clock comparisons belong to the same local recording. It rechecks the source when publishing reports and withholds a completed result if the recording changed during analysis.
+
 ### Scrub Motion JPEG frames during MP4 export
 
 `fdop mute --strip-video-metadata` strips APP1, APP13 and comments throughout a Motion JPEG video. The exporter checks for surviving markers and verifies decoded picture checksums and relative timestamps before publishing the file. The option also supports the existing H.264 and HEVC SEI removal and accepts the original `--strip-video-sei` spelling.

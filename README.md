@@ -1424,6 +1424,8 @@ runs with the same name use numeric suffixes. A completed run publishes `result.
 after writing its Markdown, HTML and candidate CSV. If report creation fails, the CLI
 returns an error and the directory contains partial outputs.
 
+`locate` checks the input recording before probing, after decoding, and as it publishes the report. If the file is edited, replaced, or a symlink switches targets during the run, the command withholds `result.json` and reports an error. The check tracks the local input file. For a playlist, keep its referenced media segments unchanged throughout the run.
+
 | File | Contents |
 |---|---|
 | `report.html` | Single-page report with local figures, candidates and the location estimate. Choose **Load online interactive map** to load Leaflet and request tiles covering the estimated area. A refusal shows its reason without offering a map |

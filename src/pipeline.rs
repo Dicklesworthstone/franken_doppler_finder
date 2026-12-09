@@ -1,6 +1,7 @@
 //! `fdop locate`: media file + dates + coarse US region -> location, radius, map, place.
 
 pub use crate::analysis_window::AnalysisWindow;
+use crate::mute::SourceRevision;
 use fdop_core::curvematch;
 use fdop_core::detect::{self, DetectParams, Detection};
 use fdop_core::measure::{self, MeasureParams, MeasuredEvent};
@@ -1642,6 +1643,7 @@ fn decoy_args(a: &LocateArgs, t0: f64, tol: f64, shift: f64, run_dir: &Path) -> 
 /// Borrow the original observations for decoys; their tracks, atmosphere and speed gates still
 /// belong to each shifted clock. In particular, do not clone the per-event spectrograms.
 struct PreparedRecording<'a> {
+    revision: &'a SourceRevision,
     info: &'a audio::MediaInfo,
     duration_s: f64,
     low_band_warning: Option<&'a str>,
@@ -2337,6 +2339,17 @@ fn judge_decoy_attempts(
     (passes, reason)
 }
 
+/// A probe and several FFmpeg decodes can open this pathname independently.
+fn recording_revision(path: &Path, expected: Option<&SourceRevision>) -> Result<SourceRevision, String> {
+    let current = SourceRevision::regular_file(path)?;
+    if let Some(expected) = expected
+        && current.as_ref() != Some(expected)
+    {
+        return Err(format!("input changed during locate: {}", path.display()));
+    }
+    current.ok_or_else(|| format!("{}: not a file", path.display()))
+}
+
 /// Run the whole pipeline.
 pub fn locate(a: &LocateArgs, log: &Arc<Log>) -> Result<LocateOutcome, String> {
     locate_recorded(a, log, &mut None)
@@ -2393,9 +2406,8 @@ fn locate_with_clock(
                 .into(),
         );
     }
-    if !a.media.is_file() {
-        return Err(format!("{}: not a file", a.media.display()));
-    }
+    let revision = recording_revision(&a.media, recording.map(|r| r.revision))?;
+    let verify_source = || recording_revision(&a.media, Some(&revision)).map(|_| ());
     let (mut info, probe, audio_streams) = match recording {
         Some(r) => (r.info.clone(), None, 0),
         None => {
@@ -2533,6 +2545,8 @@ fn locate_with_clock(
                 .map_or_else(|| "mix".into(), |c| c.to_string()),
         ));
     }
+    // Reject mixed probe/PCM/source trials before writing any run artifacts.
+    verify_source()?;
     let dur = recording.map_or_else(|| x.len() as f64 / a.sr as f64, |r| r.duration_s);
     if a.analysis_window.is_partial() && dur <= 0.0 {
         return Err("the selected analysis window contains no decoded audio".into());
@@ -3017,8 +3031,9 @@ fn locate_with_clock(
             image_skipped_for_window = false;
             let t = Instant::now();
             let selection = audio::AudioSelection { stream: info.audio_stream, channel: info.audio_channel };
-            match audio::decode_probed(probe, a.analysis_window.offset_s, a.analysis_window.duration_s, a.sr, selection)
-                .and_then(|pcm| curvematch::build_image(&pcm, a.sr, &curve_params))
+            let pcm = audio::decode_probed(probe, a.analysis_window.offset_s, a.analysis_window.duration_s, a.sr, selection);
+            verify_source()?;
+            match pcm.and_then(|pcm| curvematch::build_image(&pcm, a.sr, &curve_params))
             {
                 Ok(im) => curve_image = Some(im),
                 Err(e) => warnings.push(format!("curve match skipped: {e}")),
@@ -3098,6 +3113,7 @@ fn locate_with_clock(
             let (centre, tol) = searched_clock_centre(archive.clock);
             let dates = a.analysis_window.shift_clock(start_window(d0, d1, region.utc_offset_h))?;
             let recording = PreparedRecording {
+                revision: &revision,
                 info: &info,
                 duration_s: dur,
                 low_band_warning: low_band.as_deref(),
@@ -3203,21 +3219,22 @@ fn locate_with_clock(
                 log.say(&format!(
                     "the complete trace search found no pair; starting {phase_name} recovery on the selected audio source"
                 ));
+                let started = Instant::now();
+                let pcm = audio::decode_probed(
+                    probe,
+                    a.analysis_window.offset_s,
+                    a.analysis_window.duration_s,
+                    a.sr,
+                    audio::AudioSelection {
+                        stream: info.audio_stream,
+                        channel: info.audio_channel,
+                    },
+                );
+                let elapsed = timings["decode_s"].as_f64().unwrap_or(0.0)
+                    + started.elapsed().as_secs_f64();
+                timings.insert("decode_s".into(), json!(elapsed));
+                verify_source()?;
                 let recovered = (|| -> Result<usize, String> {
-                    let started = Instant::now();
-                    let pcm = audio::decode_probed(
-                        probe,
-                        a.analysis_window.offset_s,
-                        a.analysis_window.duration_s,
-                        a.sr,
-                        audio::AudioSelection {
-                            stream: info.audio_stream,
-                            channel: info.audio_channel,
-                        },
-                    );
-                    let elapsed = timings["decode_s"].as_f64().unwrap_or(0.0)
-                        + started.elapsed().as_secs_f64();
-                    timings.insert("decode_s".into(), json!(elapsed));
                     let pcm = pcm?;
                     if pcm.len() != (dur * a.sr as f64).round() as usize {
                         return Err("the selected audio timeline changed on the recovery decode".into());
@@ -3311,6 +3328,7 @@ fn locate_with_clock(
         }
         break (tracks, atmo, has_wind, sevs, res, assessment);
     };
+    verify_source()?;
     drop(curve_image);
     let curve_verdict = curve.as_ref().and_then(curvematch::verdict);
     let (s_lo, s_hi) = archive.clock;
@@ -4082,7 +4100,7 @@ fn locate_with_clock(
             "analysis_reused": recording.is_some(),
         });
     }
-    publish_report(&run_dir, &report)?;
+    publish_report(&run_dir, &report, verify_source)?;
     log.say(&format!("report: {}", run_dir.join("report.html").display()));
     Ok(LocateOutcome {
         run_dir,
@@ -4094,17 +4112,37 @@ fn locate_with_clock(
 }
 
 /// Publish the machine-readable answer only after all mandatory report formats exist.
-fn publish_report(run_dir: &Path, report: &ReportInput) -> Result<(), String> {
+fn publish_report(
+    run_dir: &Path,
+    report: &ReportInput,
+    verify_source: impl Fn() -> Result<(), String>,
+) -> Result<(), String> {
+    verify_source()?;
+    let staged = tempfile::tempdir_in(run_dir).map_err(|e| format!("staging reports: {e}"))?;
     std::fs::write(
-        run_dir.join("report.md"),
+        staged.path().join("report.md"),
         fdop_geo::report::render_markdown(report),
     )
     .map_err(|e| format!("report.md: {e}"))?;
-    fdop_geo::report::write_candidates_csv(report, &run_dir.join("candidates.csv"))
+    fdop_geo::report::write_candidates_csv(report, &staged.path().join("candidates.csv"))
         .map_err(|e| format!("candidates.csv: {e}"))?;
-    fdop_geo::report::render_html(report, run_dir).map_err(|e| format!("report.html: {e}"))?;
+    fdop_geo::report::render_html(report, staged.path()).map_err(|e| format!("report.html: {e}"))?;
     let partial = run_dir.join("result.json.partial");
     write_json(&partial, report)?;
+    // Keep final report names unpublished if the recording changed during rendering.
+    verify_source()?;
+    let formats = ["report.md", "candidates.csv", "report.html"];
+    for name in formats {
+        std::fs::rename(staged.path().join(name), run_dir.join(name))
+            .map_err(|e| format!("{name}: {e}"))?;
+    }
+    if let Err(error) = verify_source() {
+        for name in formats {
+            std::fs::rename(run_dir.join(name), staged.path().join(name))
+                .map_err(|e| format!("{error}; cannot withdraw {name}: {e}"))?;
+        }
+        return Err(error);
+    }
     std::fs::rename(partial, run_dir.join("result.json")).map_err(|e| format!("result.json: {e}"))
 }
 
@@ -5791,17 +5829,39 @@ mod tests {
         ] {
             let dir = base.join(artifact);
             std::fs::create_dir_all(dir.join(artifact)).unwrap();
-            let error = publish_report(&dir, &ReportInput::default()).unwrap_err();
+            let error = publish_report(&dir, &ReportInput::default(), || Ok(())).unwrap_err();
             assert!(error.contains(artifact), "{error}");
             assert!(!dir.join("result.json").exists());
         }
         let output = reserve_output(None, &base.join("complete")).unwrap();
         let dir = &output.path;
-        publish_report(dir, &ReportInput::default()).unwrap();
+        publish_report(dir, &ReportInput::default(), || Ok(())).unwrap();
         let result: serde_json::Value =
             serde_json::from_slice(&std::fs::read(dir.join("result.json")).unwrap()).unwrap();
         assert!(result["answer"].is_object());
         assert!(!dir.join("result.json.partial").exists());
+    }
+
+    #[test]
+    fn source_change_during_report_publication_withholds_all_completed_formats() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("recording.wav");
+        for (phase, witness) in [("rendering", "result.json.partial"), ("installing", "report.html")] {
+            std::fs::write(&source, b"original recording").unwrap();
+            let expected = recording_revision(&source, None).unwrap();
+            let out = root.path().join(phase);
+            std::fs::create_dir(&out).unwrap();
+            let error = publish_report(&out, &ReportInput::default(), || {
+                if out.join(witness).exists() {
+                    std::fs::write(&source, b"changed").unwrap();
+                }
+                recording_revision(&source, Some(&expected)).map(|_| ())
+            }).unwrap_err();
+            assert!(error.contains("input changed during locate"), "{error}");
+            for name in ["result.json", "report.md", "report.html", "candidates.csv"] {
+                assert!(!out.join(name).exists(), "{phase}: {name}");
+            }
+        }
     }
 
     fn cache_test_day(
@@ -7380,7 +7440,9 @@ mod tests {
                 audio::decode_with_selection(&a.media, 0.0, None, a.sr, a.audio_selection).unwrap();
             let measurements = measure_recording(&pcm, a.sr, &Log::new(true), None).unwrap();
             let low_band = low_band_warning(&pcm, a.sr);
+            let revision = recording_revision(&a.media, None).unwrap();
             let recording = PreparedRecording {
+                revision: &revision,
                 info: &info,
                 duration_s: pcm.len() as f64 / a.sr as f64,
                 low_band_warning: low_band.as_deref(),
@@ -7683,6 +7745,33 @@ mod tests {
                 .iter()
                 .any(|s| s.contains("widening to the full date window"))
         );
+
+        // Swap a valid file of different duration into the input path after
+        // decoding. The first recording's observations must not become a
+        // completed report or successful ledger outcome for the second one.
+        let replacement = root.join("replacement.mka");
+        let generated = std::process::Command::new("ffmpeg")
+            .args(["-nostdin", "-v", "error", "-f", "lavfi", "-i", "sine=r=4000:d=1", "-c:a", "pcm_s16le"])
+            .arg(&replacement).output().unwrap();
+        assert!(generated.status.success(), "{}", String::from_utf8_lossy(&generated.stderr));
+        let previous = root.join("previous.mka");
+        a.curve_match = false;
+        let interrupted = root.join("source-replaced");
+        a.out = Some(interrupted.clone());
+        let replace_after_decode = || {
+            if replacement.exists() {
+                std::fs::rename(&a.media, &previous).unwrap();
+                std::fs::rename(&replacement, &a.media).unwrap();
+            }
+            unix_now()
+        };
+        let error = locate_with_clock(
+            &a, &Log::new(true), &replace_after_decode, false, None, &mut None,
+        ).unwrap_err();
+        assert!(previous.is_file());
+        assert!(error.contains("input changed during locate"), "{error}");
+        assert!(!interrupted.join("result.json").exists());
+
     }
 
     #[test]
