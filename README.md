@@ -1273,7 +1273,7 @@ picture. For HEVC MP4 it also removes SEI arrays from the staged decoder configu
 This preserves sample offsets and timestamps even when the camera put metadata in the
 header.
 
-For Motion JPEG video, the same option removes APP1 (EXIF or XMP), APP13 (Photoshop or IPTC), and comments from every copied picture. Before publishing, `mute` scans the staged packets for surviving markers, then decodes both videos and compares every frame's SHA-256 checksum, order and timing relative to the first frame. If frames are lost, the displayed pictures change, or the JPEG stream has separate decoder configuration, the export stops. Other JPEG marker types remain outside this check.
+For Motion JPEG video, the same option removes APP1 (EXIF or XMP), APP13 (Photoshop or IPTC), and comments from every copied picture. Before publishing, `mute` scans the staged packets for surviving markers, then decodes both videos and compares every frame's SHA-256 checksum, order and timing relative to the first frame. If frames are lost, the displayed pictures change, the verification timestamps repeat or go backwards, or the JPEG stream has separate decoder configuration, the export stops. Other JPEG marker types remain outside this check.
 
 Review the visible pictures, other data embedded in the video and any replacement audio
 before sharing. The usual video-copy mode preserves in-band captions and SEI.

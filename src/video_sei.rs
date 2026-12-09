@@ -242,7 +242,7 @@ fn compare_frame_hashes(
 ) -> Result<(), String> {
     let mut before = before.lines();
     let mut after = after.lines();
-    let mut saw_picture = false;
+    let mut last_pts = None;
     loop {
         let expected = before.next().transpose().map_err(|e| e.to_string())?;
         let actual = after.next().transpose().map_err(|e| e.to_string())?;
@@ -252,10 +252,19 @@ fn compare_frame_hashes(
         let Some(record) = expected else {
             break;
         };
-        // framehash numbers the sole mapped video stream zero.
-        saw_picture |= record.starts_with("0,");
+        // A reinitialized FFmpeg filter graph can reset PTS to zero midstream.
+        // Two such manifests can match despite different picture display times.
+        if let Some(fields) = record.strip_prefix("0,") {
+            let pts = fields.split(',').nth(1)
+                .and_then(|value| value.trim().parse::<i64>().ok())
+                .ok_or("Motion JPEG verification found an unreadable picture timestamp")?;
+            if last_pts.is_some_and(|previous| pts <= previous) {
+                return Err("Motion JPEG verification found duplicate or regressing picture timestamps".into());
+            }
+            last_pts = Some(pts);
+        }
     }
-    if !saw_picture {
+    if last_pts.is_none() {
         return Err("Motion JPEG verification produced no picture checksums".into());
     }
     Ok(())
@@ -269,6 +278,15 @@ mod tests {
     fn equal_empty_or_header_only_manifests_cannot_verify_pictures() {
         for empty in [&b""[..], &b"#format: frame checksums\n#hash: SHA256\n"[..]] {
             assert!(compare_frame_hashes(empty, empty).is_err());
+        }
+    }
+
+    #[test]
+    fn picture_timestamps_must_advance_from_any_start() {
+        let first = "0, 1000000, 1000000, 0, 64, hash1\n";
+        for (second, valid) in [(1500000, true), (1000000, false), (500000, false)] {
+            let both = format!("{first}0, {second}, {second}, 0, 64, hash2\n");
+            assert_eq!(compare_frame_hashes(both.as_bytes(), both.as_bytes()).is_ok(), valid);
         }
     }
 
