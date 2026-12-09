@@ -966,7 +966,7 @@ pub const PUBLISH_LAG_S: f64 = 2.0 * 86_400.0;
 
 /// A cached listing must describe the requested day and the feed it claims to contain.
 pub(crate) fn release_for_day(release: &DayRelease, day: (i64, u32, u32)) -> bool {
-    release.repo == crate::adsblol::repo_for_year(day.0)
+    crate::adsblol::release_repos(day).any(|repo| repo == release.repo)
         && (0..4)
             .any(|n| release.tag == crate::adsblol::tag_for(day.0, day.1, day.2, release.feed, n))
 }
@@ -1969,7 +1969,7 @@ fn fetch_window_with_sources(
         let Some(main) = main else {
             missing.push(format!(
                 "{label} (no prod/staging release in {})",
-                crate::adsblol::repo_for_year(day.0)
+                crate::adsblol::release_repos(day).collect::<Vec<_>>().join(" or ")
             ));
             continue;
         };

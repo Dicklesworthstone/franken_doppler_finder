@@ -84,6 +84,12 @@ pub fn repo_for_year(y: i64) -> String {
     format!("adsblol/globe_history_{y}")
 }
 
+/// December 31 archives have been published in the following year's repository.
+pub(crate) fn release_repos((year, month, day): (i64, u32, u32)) -> impl Iterator<Item = String> {
+    let rollover = (month == 12 && day == 31).then(|| year.checked_add(1)).flatten();
+    rollover.into_iter().chain(std::iter::once(year)).map(repo_for_year)
+}
+
 pub fn tag_for(y: i64, m: u32, d: u32, feed: Feed, n: u32) -> String {
     format!(
         "v{y:04}.{m:02}.{d:02}-planes-readsb-{}-{n}",
@@ -197,20 +203,20 @@ fn lookup_release_tags(
     feed: Feed,
     mut get: impl FnMut(&str) -> Result<Option<serde_json::Value>, DataError>,
 ) -> Result<Option<DayRelease>, DataError> {
-    let repo = repo_for_year(y);
     let mut unusable = Vec::new();
-    for n in 0..4 {
-        let tag = tag_for(y, m, d, feed, n);
-        let url = format!("https://api.github.com/repos/{repo}/releases/tags/{tag}");
-        let Some(json) = get(&url)? else { continue };
-        if let Some(release) = parse_release_json(&json, feed, &repo)
-            && release.tag == tag
-        {
-            return Ok(Some(release));
+    for repo in release_repos((y, m, d)) {
+        for n in 0..4 {
+            let tag = tag_for(y, m, d, feed, n);
+            let url = format!("https://api.github.com/repos/{repo}/releases/tags/{tag}");
+            let Some(json) = get(&url)? else { continue };
+            if let Some(release) = parse_release_json(&json, feed, &repo)
+                && release.tag == tag
+            {
+                return Ok(Some(release));
+            }
+            // Try other revisions and the alternate repository before declaring an upload unusable.
+            unusable.push(format!("{repo}/{tag}"));
         }
-        // A present but incomplete upload may be replaced under the next suffix.
-        // If none is usable, a failed lookup cannot certify this feed's absence.
-        unusable.push(tag);
     }
     if unusable.is_empty() {
         Ok(None)
@@ -363,6 +369,8 @@ struct ListingEntry<T> {
     checked_mlat: Option<bool>, // Some(false) certifies only the main-feed lookup.
     /// The day was past its publication window before this lookup began.
     checked_after_settlement: Option<bool>,
+    /// Older lookups could certify a missing feed after searching only the calendar-year repo.
+    checked_rollover_repos: Option<bool>,
 }
 
 fn encode_checked_listing(
@@ -376,6 +384,7 @@ fn encode_checked_listing(
             release,
             checked_mlat: Some(include_mlat),
             checked_after_settlement: Some(settled),
+            checked_rollover_repos: Some(true),
         })
         .collect();
     serde_json::to_vec_pretty(&entries).map_err(|e| DataError(e.to_string()))
@@ -412,6 +421,12 @@ fn read_listing_for_request(
             return None;
         }
         let has = |feed| entries.iter().any(|entry| entry.release.feed == feed);
+        if day.1 == 12 && day.2 == 31
+            && (!has(Feed::Prod) || (include_mlat && !has(Feed::Mlatonly)))
+            && entries.iter().any(|entry| entry.checked_rollover_repos != Some(true))
+        {
+            return None;
+        }
         if (!has(Feed::Prod) && entries.iter().any(|entry| entry.checked_mlat.is_none()))
             || (include_mlat && !has(Feed::Mlatonly)
                 && entries.iter().any(|entry| entry.checked_mlat != Some(true)))
@@ -1282,6 +1297,57 @@ mod tests {
                 "{key}"
             );
         }
+    }
+
+    #[test]
+    fn december_31_discovers_archives_in_the_publisher_year_and_reuses_them_offline() {
+        let day = (2025, 12, 31);
+        let dir = cache_dir("year-boundary");
+        let found = cached_fetch_releases(day.0, day.1, day.2, &dir, false, true, |feed| {
+            let tag = tag_for(day.0, day.1, day.2, feed, 0);
+            lookup_release_tags(day.0, day.1, day.2, feed, |url| {
+                let repo = "adsblol/globe_history_2026";
+                if url != format!("https://api.github.com/repos/{repo}/releases/tags/{tag}") {
+                    return Ok(None);
+                }
+                let assets = ["aa", "ab"].map(|suffix| {
+                        let name = format!("{tag}.tar.{suffix}");
+                        serde_json::json!({ "name": name, "size": 128, "state": "uploaded",
+                            "browser_download_url": format!("https://github.com/{repo}/releases/download/{tag}/{name}") })
+                    });
+                Ok(Some(serde_json::json!({"tag_name": tag, "assets": assets})))
+            })
+        }).unwrap().strict().unwrap();
+        assert!(releases_complete(&found));
+        assert!(found.iter().all(|r| r.repo == repo_for_year(2026)
+            && crate::fetch::release_for_day(r, day) && r.parts.len() == 2));
+        assert_eq!(find_day_releases_cached(None, day.0, day.1, day.2, &dir, true).unwrap(), found);
+        assert!(!crate::fetch::release_for_day(&found[0], (2025, 12, 30)));
+    }
+
+    #[test]
+    fn year_end_falls_back_to_the_calendar_repo_and_refreshes_old_negative_evidence() {
+        let day = (2025, 12, 31);
+        let tag = tag_for(day.0, day.1, day.2, Feed::Staging, 0);
+        let repo = repo_for_year(day.0);
+        let release = lookup_release_tags(day.0, day.1, day.2, Feed::Staging, |url| {
+            Ok((url == format!("https://api.github.com/repos/{repo}/releases/tags/{tag}")).then(|| {
+                serde_json::json!({"tag_name": tag, "assets": [{"name": format!("{tag}.tar"),
+                    "size": 128, "browser_download_url": format!("https://github.com/{repo}/releases/download/{tag}/{tag}.tar")}]})
+            }))
+        }).unwrap().unwrap();
+        assert_eq!(release.repo, repo);
+        let dir = cache_dir("year-boundary-old-negative");
+        let listing = dir.join("releases.json");
+        let mut legacy = serde_json::to_value(&release).unwrap();
+        legacy["checked_mlat"] = true.into();
+        legacy["checked_after_settlement"] = true.into();
+        std::fs::write(&listing, serde_json::to_vec(&[legacy]).unwrap()).unwrap();
+        assert_eq!(read_cached_listing(&listing, day).unwrap(), [release.clone()]);
+        assert!(read_listing_for_request(&listing, day, Some(true)).is_none());
+        std::fs::write(&listing, encode_checked_listing(std::slice::from_ref(&release), true, true).unwrap()).unwrap();
+        assert_eq!(read_listing_for_request(&listing, day, Some(true)).unwrap(), [release]);
+        assert_eq!(release_repos((2025, 12, 30)).collect::<Vec<_>>(), [repo_for_year(2025)]);
     }
 
     #[test]

@@ -19,6 +19,10 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+### Find December 31 ADS-B archives across the repository rollover
+
+Release discovery now checks the following year’s adsb.lol repository for December 31 and falls back to the calendar-year repository. Day tags, feed selection and UTC cache keys retain the recording date. Offline readers accept either repository for that date. Online discovery refreshes older year-end listings that reported missing feeds after checking only one repository.
+
 ### Withhold locate results when the input recording changes
 
 `locate` now checks that the selected audio, recovery decodes and clock comparisons belong to the same local recording. It rechecks the source when publishing reports and withholds a completed result if the recording changed during analysis.

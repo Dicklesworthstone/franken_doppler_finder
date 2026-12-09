@@ -2,7 +2,7 @@
 //! identify a family; the embedded README confirms its day and feed during ingest.
 
 use crate::DataError;
-use crate::adsblol::{AssetPart, DayRelease, Feed, repo_for_year, tag_for, valid_archive_parts};
+use crate::adsblol::{AssetPart, DayRelease, Feed, release_repos, tag_for, valid_archive_parts};
 use crate::ingest::{
     DayContext, IngestProgress, IngestSpec, IngestStats, RawAircraft, ingest_local_day_reader,
 };
@@ -176,7 +176,7 @@ pub(crate) fn local_releases(
         if !feeds.insert((parsed.day, parsed.feed.tag_word())) {
             return Err(DataError(format!("multiple local release revisions for {}", parsed.tag)));
         }
-        let repo = repo_for_year(parsed.day.0);
+        let repo = release_repos(parsed.day).next().expect("every day has a release repository");
         let mut parts = Vec::with_capacity(files.len());
         let mut assets = Vec::with_capacity(files.len());
         for (name, path) in files {
@@ -361,6 +361,21 @@ mod tests {
     }
 
     fn context() -> DayContext { DayContext::new(T0, 300.0, 3600.0) }
+
+    #[test]
+    fn imported_year_end_archive_names_the_same_asset_as_online_discovery() {
+        let day = (2025, 12, 31);
+        let tag = tag_for(day.0, day.1, day.2, Feed::Prod, 0);
+        let path = directory().join(format!("{tag}.tar"));
+        let readme = format!("This is a database for the day of 2025-12-31 of all aircraft known to adsb.lol.\nGitHub Release: {tag}\nOriginal Path: /var/globe_history/2025/12/31\nPod of origin: planes-readsb-prod-0\n");
+        fs::write(&path, tar_of(&[("./README.txt", readme.into_bytes()),
+            ("./traces/c3/trace_full_a1b2c3.json", gz(&pc12_json()))])).unwrap();
+        let local = local_releases(&[path], &[day], true).unwrap().remove(0);
+        assert!(crate::fetch::release_for_day(&local.release, day));
+        assert_eq!(local.release.repo, "adsblol/globe_history_2026");
+        assert_eq!(local.release.parts[0].url,
+            format!("https://github.com/adsblol/globe_history_2026/releases/download/{tag}/{tag}.tar"));
+    }
 
     #[test]
     fn full_and_split_archives_preserve_the_normal_day_ingest() {

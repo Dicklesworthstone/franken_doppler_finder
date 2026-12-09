@@ -1316,7 +1316,7 @@ Keep the original filenames and README; renamed, ambiguous or incomplete selecte
 families fail before they can certify day coverage.
 
 Dates still refer to the recording's local dates, while release filenames name
-**UTC days**. Supply every UTC day needed by the padded request, usually two for
+**UTC days**. For December 31, `fetch` and `locate` look for the tagged release in the following year’s adsb.lol repository, then the calendar-year repository. The archive keeps its original UTC date in the cache. Earlier calendar-year cache entries remain usable offline. Supply every UTC day needed by the padded request, usually two for
 one local date. Only matching days and enabled feeds are imported. The importer
 selects those days and feeds before checking split parts, copies and revisions,
 so incomplete downloads for other days or a disabled MLAT feed can share the same
