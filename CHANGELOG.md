@@ -19,6 +19,10 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+### Cover burned-in details throughout a video export
+
+`fdop mute --mask-video X,Y,WIDTH,HEIGHT` applies repeatable opaque rectangles in display coordinates and writes a lossless RGB H.264 MP4. It flattens transparency on black, checks every masked pixel, and verifies the complete sequence of decoded pictures and relative timestamps before publication. Masking works with silent video, replacement soundtracks, and retained or edited original audio.
+
 ### Verify a downloaded archive’s identity before caching its data
 
 Downloaded and locally imported release archives now share the same in-stream README checks. A missing, ambiguous or mismatched identity prevents the download from certifying a raw feed or processed day. A subsequent fetch can use corrected bytes at the same URL and size.

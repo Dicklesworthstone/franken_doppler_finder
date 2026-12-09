@@ -234,6 +234,7 @@ type AudioAudit = fn(&audio::AudioProbe<'_>, &[audio::MediaInfo]) -> Result<(), 
 #[derive(Default)]
 pub(crate) struct ExportChecks {
     pub strip_video_sei: bool,
+    pub video_masks: Vec<crate::video_mask::VideoMask>,
     pub audio_audit: Option<AudioAudit>,
     pub keep_audio: bool,
     pub keep_ranges: Vec<SilenceRange>,
@@ -264,6 +265,10 @@ pub(crate) fn export(
         return Err("selecting an audio stream or channel requires an original audio mode".into());
     }
     let audio_only = validate_destination(out, retain_original_audio)?;
+    let masking = !checks.video_masks.is_empty();
+    if masking && audio_only {
+        return Err("--mask-video requires an MP4 video destination".into());
+    }
     if checks.strip_video_sei && audio_only {
         return Err("--strip-video-metadata requires an MP4 video destination".into());
     }
@@ -271,7 +276,10 @@ pub(crate) fn export(
     if let Some(source) = audited_source {
         source.check(&media)?;
     }
-    let video_codec = checks.strip_video_sei.then(|| crate::video_sei::Codec::probe(&media)).transpose()?;
+    // Mask verification decodes the same source again to compare displayed pictures.
+    let mask_source = masking.then(|| SourceRevision::read(&media)).transpose()?;
+    let video_codec = (checks.strip_video_sei && !masking)
+        .then(|| crate::video_sei::Codec::probe(&media)).transpose()?;
     let soundtrack = soundtrack.map(local_media).transpose()?;
     if let Some(track) = &soundtrack {
         if *track == media {
@@ -348,9 +356,14 @@ pub(crate) fn export(
     if audio_only {
         cmd.arg("-vn");
     } else {
-        cmd.args(["-map", "0:V:0", "-c:v", "copy"]);
-        if let Some(codec) = video_codec {
-            cmd.args(["-bsf:v", codec.strip_filter()]);
+        cmd.args(["-map", "0:V:0"]);
+        if masking {
+            crate::video_mask::configure(&mut cmd, &checks.video_masks)?;
+        } else {
+            cmd.args(["-c:v", "copy"]);
+            if let Some(codec) = video_codec {
+                cmd.args(["-bsf:v", codec.strip_filter()]);
+            }
         }
     }
     if soundtrack.is_some() {
@@ -438,7 +451,9 @@ pub(crate) fn export(
     if !expected_layout || audit.location_tag_detected {
         return Err("export verification failed: unexpected streams, chapters or location tags".into());
     }
-    if let Some(codec) = video_codec {
+    if masking {
+        crate::video_mask::verify(staged.path(), &media, &checks.video_masks)?;
+    } else if let Some(codec) = video_codec {
         codec.verify(staged.path(), &media)?;
     }
     if let Some((info, _, intervals, layout)) = original_audio {
@@ -460,7 +475,7 @@ pub(crate) fn export(
     if let Some(check) = checks.audio_audit {
         check(&staged_probe, &audit.streams)?;
     }
-    if let Some(source) = audited_source {
+    if let Some(source) = audited_source.or(mask_source.as_ref()) {
         source.check(&media)?;
     }
     staged
@@ -1199,6 +1214,31 @@ mod tests {
         assert!(!dest.exists());
         apply("0..1").unwrap();
         assert!(audio::probe_audio_inventory(&dest).unwrap().single_audio_without_chapters);
+    }
+
+    #[test]
+    #[ignore = "requires ffmpeg with libx264rgb and ffprobe"]
+    fn masks_display_pixels_and_retains_edited_audio_in_the_published_mp4() {
+        let root = tempfile::tempdir().unwrap();
+        let media = root.path().join("camera.mkv");
+        let made = ffmpeg().args(["-f", "lavfi", "-i", "testsrc=size=64x48:rate=4:duration=2",
+            "-f", "lavfi", "-i", "sine=sample_rate=8000:duration=2", "-c:v", "ffv1",
+            "-c:a", "pcm_s16le"]).arg(&media).output().unwrap();
+        assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+        let mask = |value: &str| ExportChecks {
+            video_masks: vec![value.parse().unwrap()], ..Default::default()
+        };
+        let out = root.path().join("masked.mp4");
+        let cuts = ["0.25..0.75".parse().unwrap()];
+        export(&media, &out, None, &cuts, None, None, mask("3,5,11,13")).unwrap();
+        let (probe, audit) = audio::AudioProbe::for_offline_audit(&out).unwrap();
+        assert!(audit.video_with_soundtrack_without_chapters);
+        verify_silence(&out, &[(2000, 6000)], false, &probe, &audit.streams[0]).unwrap();
+
+        let refused = root.path().join("outside.mp4");
+        assert!(export(&media, &refused, None, &[], None, None, mask("60,5,11,13"))
+            .unwrap_err().contains("outside"));
+        assert!(!refused.exists());
     }
 
     fn strip_sei() -> ExportChecks {

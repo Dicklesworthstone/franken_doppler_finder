@@ -1244,8 +1244,8 @@ playback clock, including packet gaps and a delayed audio start in the movie.
 An interval past the end of the selected audio is an error.
 Use range mode with a stable audio format on that track.
 
-`mute` works offline with FFmpeg and FFprobe. Local HLS recordings and replacement soundtracks can use AES-encrypted segments when FFmpeg can read the key and segments offline. Its HLS filename restrictions still apply. Keep the playlist, key and segment files unchanged throughout the export. It copies the first video stream that is not
-cover art into a new MP4, without re-encoding. It drops additional video streams, subtitles, data tracks, attachments and chapters, and disables copying container
+`mute` works offline with FFmpeg and FFprobe. Local HLS recordings and replacement soundtracks can use AES-encrypted segments when FFmpeg can read the key and segments offline. Its HLS filename restrictions still apply. Keep the playlist, key and segment files unchanged throughout the export. By default it copies the first video stream that is not
+cover art into a new MP4. It drops additional video streams, subtitles, data tracks, attachments and chapters, and disables copying container
 and stream metadata. The silent and replacement modes drop every original audio track. With `--soundtrack`, FFmpeg encodes the replacement as AAC, starting
 its first sample at the beginning of the export. A short track is padded with silence and
 a long one ends with the video. FFprobe verifies the completed file has one non-cover video
@@ -1253,8 +1253,16 @@ track, the requested number of audio tracks (zero or one), zero chapters, no oth
 and no recognized location tags. An occupied output path is an error.
 If FFmpeg reports a decoding error or says it skipped an unreadable HLS segment while producing the export, `mute` withholds the destination. This covers the input recording and any replacement soundtrack read during the export, including cases where FFmpeg exits successfully.
 The destination directory must already exist. MP4 output requires a video stream that
-FFmpeg can copy into the container. M4A output requires an audio track and one of
+FFmpeg can copy into the container, or decode for `--mask-video`. M4A output requires an audio track and one of
 `--keep-audio`, `--keep-range`, `--silence-range` or `--silence-detected`.
+
+To cover a GPS overlay, an address, or another stationary detail burned into the picture, use `--mask-video X,Y,WIDTH,HEIGHT`. The origin is the upper-left of the decoded picture after rotation, before a player resizes it. Every rectangle must fit completely inside the picture. Repeat the option to cover several areas. For example, this covers a 320-by-52-pixel overlay beginning at pixel (12, 18) and retains the first audio track:
+
+```bash
+fdop mute camera.mov --mask-video 12,18,320,52 --keep-audio --out masked.mp4
+```
+
+Masking writes an opaque 8-bit RGB picture with solid black rectangles. It composites transparency on black and encodes the result as lossless RGB H.264 using FFmpeg’s `libx264rgb`. Files can be larger than the source, and the player needs H.264 4:4:4 support. Review color on high-bit-depth and HDR recordings. The export strips H.264 SEI. Before publication, it checks every pixel in the rectangles for black and compares every decoded output frame and its relative timestamp with the masked source. A fixed rectangle covers the same pixels throughout the video. Select its bounds to include the detail for the entire clip.
 
 Camera video can carry captions or private user data inside the encoded picture stream
 even after its other tracks and container tags have been removed. For H.264 or HEVC
@@ -6948,7 +6956,7 @@ If you can publish the video without sound, `fdop mute your_file.mp4 --out silen
 removes all audio tracks, including commentary and alternate microphones. It verifies
 the new file before reporting success. To keep music or narration, add
 `--soundtrack narration.wav` using audio recorded away from the sensitive site.
-Review the visual content separately.
+Use `--mask-video X,Y,WIDTH,HEIGHT` for a fixed overlay burned into the picture, and review the visual content before sharing.
 
 1. **Audit it:** `fdop detect your_file.mp4 --all-audio`. Check the independent aircraft pass count,
    location-tag warning and possible telemetry tracks. Two

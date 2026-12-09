@@ -189,7 +189,7 @@ impl Codec {
 /// Hash every decoded frame independently, including size, order and timing
 /// relative to the first picture. Keep the frame records off the heap for long
 /// recordings. A filter that drops a field or a picture must fail publication.
-fn jpeg_frame_hashes(path: &Path) -> Result<std::io::BufReader<std::fs::File>, String> {
+pub(crate) fn decoded_frame_hashes(path: &Path, filter: &str) -> Result<std::io::BufReader<std::fs::File>, String> {
     use std::io::Seek;
     let mut hashes = tempfile::tempfile().map_err(|e| format!("staging picture checksums: {e}"))?;
     let writer = hashes.try_clone().map_err(|e| e.to_string())?;
@@ -202,14 +202,14 @@ fn jpeg_frame_hashes(path: &Path) -> Result<std::io::BufReader<std::fs::File>, S
         ])
         .arg(path)
         .args([
-            "-map", "0:V:0", "-vf", "setpts=PTS-STARTPTS", "-fps_mode", "passthrough",
+            "-map", "0:V:0", "-vf", filter, "-fps_mode", "passthrough",
             "-enc_time_base", "1:1000000", "-threads:v", "1",
             "-f", "framehash", "-hash", "sha256", "-",
         ])
         .stdout(writer)
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("checking Motion JPEG pictures: {e}"))?;
+        .map_err(|e| format!("checking decoded pictures: {e}"))?;
     let stderr = child.stderr.take().expect("piped FFmpeg diagnostics");
     let errors = fdop_core::audio::read_publication_errors(stderr);
     if errors.is_err() {
@@ -218,7 +218,7 @@ fn jpeg_frame_hashes(path: &Path) -> Result<std::io::BufReader<std::fs::File>, S
     let status = child.wait().map_err(|e| format!("waiting for picture checksums: {e}"))?;
     let errors = errors.map_err(|e| format!("reading decoder diagnostics: {e}"))?;
     if !status.success() || !errors.is_empty() {
-        return Err(format!("cannot decode every Motion JPEG picture ({status}): {errors}"));
+        return Err(format!("cannot decode every picture ({status}): {errors}"));
     }
     hashes.rewind().map_err(|e| e.to_string())?;
     Ok(std::io::BufReader::new(hashes))
@@ -233,10 +233,11 @@ fn verify_mjpeg(source: &Path, path: &Path) -> Result<(), String> {
         return Err("staged Motion JPEG video still carries APP1, APP13 or comment metadata".into());
     }
 
-    compare_frame_hashes(jpeg_frame_hashes(source)?, jpeg_frame_hashes(path)?)
+    let filter = "setpts=PTS-STARTPTS";
+    compare_frame_hashes(decoded_frame_hashes(source, filter)?, decoded_frame_hashes(path, filter)?)
 }
 
-fn compare_frame_hashes(
+pub(crate) fn compare_frame_hashes(
     before: impl std::io::BufRead,
     after: impl std::io::BufRead,
 ) -> Result<(), String> {
@@ -247,7 +248,7 @@ fn compare_frame_hashes(
         let expected = before.next().transpose().map_err(|e| e.to_string())?;
         let actual = after.next().transpose().map_err(|e| e.to_string())?;
         if expected != actual {
-            return Err("cleaning Motion JPEG changed its decoded pictures or timing".into());
+            return Err("video export changed its decoded pictures or timing".into());
         }
         let Some(record) = expected else {
             break;
@@ -257,15 +258,15 @@ fn compare_frame_hashes(
         if let Some(fields) = record.strip_prefix("0,") {
             let pts = fields.split(',').nth(1)
                 .and_then(|value| value.trim().parse::<i64>().ok())
-                .ok_or("Motion JPEG verification found an unreadable picture timestamp")?;
+                .ok_or("video verification found an unreadable picture timestamp")?;
             if last_pts.is_some_and(|previous| pts <= previous) {
-                return Err("Motion JPEG verification found duplicate or regressing picture timestamps".into());
+                return Err("video verification found duplicate or regressing picture timestamps".into());
             }
             last_pts = Some(pts);
         }
     }
     if last_pts.is_none() {
-        return Err("Motion JPEG verification produced no picture checksums".into());
+        return Err("video verification produced no picture checksums".into());
     }
     Ok(())
 }

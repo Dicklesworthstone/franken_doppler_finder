@@ -56,6 +56,9 @@ pub enum Cmd {
         /// Keep only this zero-based channel of the original track as mono, with no downmix.
         #[arg(long, value_name = "N", requires = "original_audio_mode")]
         audio_channel: Option<usize>,
+        /// Cover a rectangle in every displayed video frame with solid black pixels (repeatable).
+        #[arg(long, value_name = "X,Y,WIDTH,HEIGHT")]
+        mask_video: Vec<crate::video_mask::VideoMask>,
         /// Strip H.264/HEVC SEI or Motion JPEG APP1, APP13 and comment segments from the copied video.
         #[arg(long = "strip-video-metadata", visible_alias = "strip-video-sei")]
         strip_video_sei: bool,
@@ -479,6 +482,7 @@ fn run(cli: Cli) -> Result<i32, String> {
             silence_detected,
             check_audio,
             strip_video_sei,
+            mask_video,
             audio_stream,
             audio_channel,
             out,
@@ -504,6 +508,7 @@ fn run(cli: Cli) -> Result<i32, String> {
                     keep_ranges: keep_range,
                     audio_channel,
                     strip_video_sei,
+                    video_masks: mask_video,
                     audio_audit: check_audio.then_some(check_exported_audio),
                 })?;
             if check_audio {
@@ -1257,6 +1262,14 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn mute_accepts_repeated_display_masks_with_audio_edits() {
+        let cli = Cli::try_parse_from(["fdop", "mute", "in.mov", "--mask-video", "3,5,11,13",
+            "--mask-video", "20,2,2,9", "--silence-range", "1..2", "-o", "out.mp4"]).unwrap();
+        assert!(matches!(cli.cmd, Cmd::Mute { mask_video, silence_range, .. }
+            if mask_video.len() == 2 && silence_range.len() == 1));
+    }
 
     #[test]
     fn mute_accepts_both_video_metadata_option_names() {
