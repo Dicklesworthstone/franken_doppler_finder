@@ -19,6 +19,10 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+### Recover days whose MLAT archive appears before the main feed
+
+An online fetch now retries main-feed discovery when an earlier lookup recorded only MLAT. This also covers listings written after the expected publication window. Offline reads preserve the available MLAT release and can combine it with a separately cached main feed.
+
 ### Cover burned-in details throughout a video export
 
 `fdop mute --mask-video X,Y,WIDTH,HEIGHT` applies repeatable opaque rectangles in display coordinates and writes a lossless RGB H.264 MP4. It flattens transparency on black, checks every masked pixel, and verifies the complete sequence of decoded pictures and relative timestamps before publication. Masking works with silent video, replacement soundtracks, and retained or edited original audio.

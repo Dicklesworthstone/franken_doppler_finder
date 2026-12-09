@@ -421,6 +421,11 @@ fn read_listing_for_request(
             return None;
         }
         let has = |feed| entries.iter().any(|entry| entry.release.feed == feed);
+        // An MLAT release can arrive before either main feed, even days after
+        // settlement. Without a main feed the day cannot serve a fetch.
+        if !has(Feed::Prod) && !has(Feed::Staging) {
+            return None;
+        }
         if day.1 == 12 && day.2 == 31
             && (!has(Feed::Prod) || (include_mlat && !has(Feed::Mlatonly)))
             && entries.iter().any(|entry| entry.checked_rollover_repos != Some(true))
@@ -1157,6 +1162,36 @@ mod tests {
         for checked_at in [settled - 1.0, settled] {
             write_listing(&path, &releases, checked_at);
             assert!(read_listing_for_request(&path, (2026, 9, 8), Some(true)).is_none());
+        }
+    }
+
+    #[test]
+    fn settled_optional_only_listing_recovers_a_late_main_feed() {
+        let day = (2026, 9, 8);
+        for include_mlat in [false, true] {
+            let dir = cache_dir("mlat-before-main");
+            let mlat = cached_release(Feed::Mlatonly);
+            let prod = cached_release(Feed::Prod);
+            // Exercise the writer as well: the first online lookup genuinely
+            // found only the optional release, after the usual publication lag.
+            let early = cached_fetch_releases(day.0, day.1, day.2, &dir, false, true, |feed| {
+                Ok((feed == Feed::Mlatonly).then(|| mlat.clone()))
+            }).unwrap();
+            assert_eq!(early.releases, [mlat.clone()]);
+            let settled = fdop_types::time::unix_from_utc(2026, 9, 12, 0, 0, 0.0);
+            write_listing(&dir.join("releases.json"), &early.releases, settled);
+            assert_eq!(find_day_releases_cached(None, day.0, day.1, day.2, &dir, true).unwrap(), [mlat.clone()]);
+            let mut calls = Vec::new();
+            let later = cached_fetch_releases(day.0, day.1, day.2, &dir, false, include_mlat, |feed| {
+                calls.push(feed);
+                Ok(Some(cached_release(feed)))
+            }).unwrap();
+            let expected = if include_mlat { vec![prod.clone(), mlat.clone()] } else { vec![prod.clone()] };
+            assert_eq!(later.releases, expected);
+            assert_eq!(calls, if include_mlat { vec![Feed::Prod, Feed::Mlatonly] } else { vec![Feed::Prod] });
+            // A main-only refresh can supplement the old positive MLAT listing offline.
+            let offline = cached_fetch_releases(day.0, day.1, day.2, &dir, true, true, |_| panic!("offline lookup")).unwrap();
+            assert_eq!(offline.releases, [prod, mlat]);
         }
     }
 

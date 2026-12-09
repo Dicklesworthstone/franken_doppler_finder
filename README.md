@@ -1341,7 +1341,7 @@ Imports retain the full padded UTC day and the original filtered raw feed report
 then use the ordinary altitude, cross-feed and midnight reconciliation. A later
 `locate --offline` can use them without the original archives or a cached release
 listing. A separate MLAT-only import can upgrade a main-feed cache when its complete
-raw main feed is available; MLAT alone never certifies a day. Complete processed
+raw main feed is available; MLAT alone never certifies a day. If MLAT is the first release published, online requests check again for a main feed, even after the usual publication delay. Offline requests can reuse that MLAT listing alongside an independently cached main feed. Complete processed
 cache hits are reused, with progress explaining that their local archives were
 not read. If a previous import recorded unreadable aircraft traces, supplying a corrected archive retries the damaged feed, even when its filename and byte count match the previous copy. The repaired day is published after all its required feeds parse successfully. A failed repair leaves the existing day catalogue available.
 Within the same feed set, a fully parsed, release-identified covering cache or verified union of regional caches takes precedence over an exact cache hit with recorded trace parse errors. When only partially parsed data is available, the usable tracks and the missing-member warning remain available. The same `--pad-km` and `--include-jets` considerations above apply.
