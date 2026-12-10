@@ -1622,8 +1622,11 @@ trace failed are skipped while the fetcher looks for another usable copy. This c
 older false-empty caches whose saved counts incorrectly recorded successful parsing.
 
 A processed day with recorded trace parse failures also checks for a fully parsed local repair
-before reuse. Complete raw checkpoints for every exact original release can rebuild the day
-and restore omitted aircraft, including offline. Recovery keeps the existing time, region,
+before reuse. Complete raw checkpoints for every original feed can rebuild the day
+and restore omitted aircraft, including offline. Exact original releases keep priority;
+an offline repair can also reuse a complete, validated replacement release for the same
+UTC day and feed. Every required feed, including MLAT when present, must be fully parsed
+before the processed day is replaced. Recovery keeps the existing time, region,
 aircraft-policy, altitude and feed checks. An unavailable or incompatible repair leaves the
 usable catalogue and its incomplete-data warning in place. If publishing an optional repair
 fails, the existing catalogue remains usable and the report explains the failure.
@@ -1636,13 +1639,13 @@ feed gets one repair attempt in that request. A failed or still-incomplete repla
 keeps the previous usable raw reports; the processed day is replaced only after every
 original required feed parses completely. Completed individual raw repairs remain reusable
 if another feed fails, while the old day catalogue and its missing-member warning stay
-available. Healthy cache hits and offline reuse keep their existing behavior.
+available. Healthy cache hits keep their existing behavior.
 
 A different advertised release can replace an incomplete original feed only for the same
 feed and UTC day. A complete original raw checkpoint keeps priority, avoiding an unrelated
 download when another feed needs repair. A changed-tag download must parse completely
 before it can replace older raw reports. The repaired day records the actual selected
-release tags. Completed replacements remain reusable during a later online lookup outage;
+release tags. Completed replacements remain reusable offline and during a later online lookup outage;
 local identities authorize reuse only. They never authorize another archive download.
 
 Completed raw feed checkpoints live under `adsb/<YYYY-MM-DD>/raw/` as

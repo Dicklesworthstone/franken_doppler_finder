@@ -19,6 +19,14 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+### Recover complete replacement aircraft feeds offline
+
+An offline search can now repair an incomplete processed ADS-B day from already completed
+replacement raw archives for the same UTC day and feed. Complete original releases keep
+priority, every required feed must parse fully, and local identities never authorize a
+download. Failed or incompatible repairs preserve the usable old catalogue and its warning.
+The repaired day records the release identities actually used.
+
 ### Recover days whose MLAT archive appears before the main feed
 
 An online fetch now retries main-feed discovery when an earlier lookup recorded only MLAT. This also covers listings written after the expected publication window. Offline reads preserve the available MLAT release and can combine it with a separately cached main feed.
