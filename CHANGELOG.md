@@ -19,6 +19,15 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+### Keep alternative confirming flights eligible after a failed reassignment
+
+An unmatched independent event can now try the next qualifying occupied flight when its
+best match belongs to an event that cannot move. Recovery qualifies occupied passes once,
+tries them in fit order, and accepts only a complete reassignment that adds an event while
+preserving both fit score and calibrated evidence. The locating pair, observer, clock,
+physical gates and confirmation admission remain fixed. The ordinary best-match scan
+retains its previous selection and tie behavior.
+
 ### Recover complete replacement aircraft feeds offline
 
 An offline search can now repair an incomplete processed ADS-B day from already completed

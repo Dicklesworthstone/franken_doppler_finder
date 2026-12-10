@@ -1385,7 +1385,11 @@ fn recover_parsed_day(
                 &[],
                 opts,
                 notes,
-                |_, _, _, _| Err(DataError::new("offline trace repair cannot download a release")),
+                |_, _, _, _| {
+                    Err(DataError::new(
+                        "offline trace repair cannot download a release",
+                    ))
+                },
             );
         }
         _ => return None,
@@ -3518,7 +3522,8 @@ mod tests {
             };
             let got = fetch_window(&want, &cache, &opts).unwrap();
             let expected = merge_stores(
-                vec![if ordinary_mlat { original } else { expected }], DAY_JOIN_GAP_S,
+                vec![if ordinary_mlat { original } else { expected }],
+                DAY_JOIN_GAP_S,
             )
             .into_filtered(&want.bbox, want.t_start, want.t_end);
             assert_same_legs(&got.legs, &expected.legs);
@@ -3537,14 +3542,15 @@ mod tests {
             if ordinary_mlat {
                 assert_eq!(std::fs::read(&path).unwrap(), before);
             } else {
-                assert_eq!(TrackStore::load(&path).unwrap().meta.stats["parse_errors"], 0);
-                assert!(
-                    got.meta.stats["notes"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .any(|n| n.as_str().unwrap().contains("replacement release identities"))
+                assert_eq!(
+                    TrackStore::load(&path).unwrap().meta.stats["parse_errors"],
+                    0
                 );
+                assert!(got.meta.stats["notes"].as_array().unwrap().iter().any(|n| {
+                    n.as_str()
+                        .unwrap()
+                        .contains("replacement release identities")
+                }));
             }
             for (path, bytes) in raw_before {
                 assert_eq!(std::fs::read(path).unwrap(), bytes);

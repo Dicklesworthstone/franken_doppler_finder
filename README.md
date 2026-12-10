@@ -2224,7 +2224,10 @@ Design notes:
 - **Alternative flight assignments can recover another measured aircraft.** A broad optional
   event can take the only flight available to a narrower event even though the broad event
   fits another flight. Confirmation can reassign that optional match and add the missing
-  event at the same observer and recording clock. Both new matches must pass every existing
+  event at the same observer and recording clock. If the best occupied pass cannot be
+  reassigned, other qualifying occupied passes remain eligible, in fit order. Those
+  alternatives are qualified in one scan, and each physical pass is tried once per event.
+  Both new matches must pass every existing
   physical and independent-clock gate; locating pair assignments remain fixed, and a physical
   pass cannot be counted twice. The complete reassignment must preserve or improve both fit
   score and calibrated evidence, including unheard-pass costs. Every eligible candidate within
