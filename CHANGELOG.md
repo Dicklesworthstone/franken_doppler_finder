@@ -19,6 +19,15 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+### Recover an unused primary after a sibling supplies its family's event
+
+If survey refinement loses a primary's ridge and an accepted sibling supplies the family
+measurement, the primary can now participate in the existing independent-event recovery.
+Its original detected curve retains the normal retry and measurement gates. The accepted
+sibling and original observations remain unchanged, and observed-motion grouping still
+counts harmonics of one aircraft once. Score ordering, expanded-measurement provenance,
+recovery triggers and independent-event limits are unchanged.
+
 ### Reuse aircraft passes freed by an invalid recording clock
 
 Clock pruning can remove an optional match after that match kept another event from using

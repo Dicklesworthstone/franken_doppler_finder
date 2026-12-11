@@ -2681,6 +2681,12 @@ Design notes:
   retain their existing path. A recovered original seed is marked `reseeded` with a fit warning.
   The recovered detection retains its `harmonic_of` link and always counts as measured past the
   old line, including when the primary had a strong survey score.
+  When a refined sibling succeeds before the primary's original-seed retry, that unused
+  primary remains eligible for the existing independent-event recovery. Its result is
+  appended without replacing the accepted sibling, and the ordinary observed-motion
+  grouping decides whether it supplies a second aircraft. Another harmonic of the same
+  aircraft still counts once. The existing score floor, recovery triggers, measurement
+  gates and independent-event limits continue to apply.
   If fewer than two independent aircraft remain, an unused sibling of a complete refused
   primary can also be measured as a separate event. It must have distinct two-sided observed
   motion from every complete refused member of that family. The primary remains refused;

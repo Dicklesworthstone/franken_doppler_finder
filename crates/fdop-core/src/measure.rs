@@ -544,13 +544,15 @@ pub fn measure_family(
     first
 }
 
-/// Detected siblings that have not yet been measured independently, from families with an
-/// accepted aircraft measurement, or a complete ridge refused by the aircraft/fit gates.
+/// Detected family members that have not yet been returned as independent measurements,
+/// from families with an accepted aircraft measurement, or a complete ridge refused by
+/// the aircraft/fit gates. A primary displaced by an accepted sibling remains eligible:
+/// its refinement may have lost a different aircraft that its original seed can recover.
 /// Survey grouping uses coarse curve bins: different moving sources with near-integer
 /// tone ratios can share that group even when their observed ridges differ.
 /// Callers missing an independent aircraft may measure these strongest first, then apply the
-/// ordinary observed-trace grouping and shared event limit. A recovered primary's selected
-/// sibling is already measured and must not be tried twice.
+/// ordinary observed-trace grouping and shared event limit. Each returned detection,
+/// including a recovered primary's selected sibling, must not be tried twice.
 pub fn unmeasured_family_siblings<'a>(
     detections: &'a [Detection],
     measured: &[MeasuredEvent],
@@ -569,15 +571,19 @@ pub fn unmeasured_family_siblings<'a>(
         .filter(|d| {
             d.score >= min_score
                 && !measured_ids.contains(&d.id)
-                && d.harmonic_of
-                    .is_some_and(|parent| measured_families.contains(&parent))
+                && match d.harmonic_of {
+                    Some(parent) => measured_families.contains(&parent),
+                    None => measured.iter().any(|m| {
+                        m.is_aircraft_like() && m.detection.harmonic_of == Some(d.id)
+                    }),
+                }
         })
         .collect();
     siblings.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.id.cmp(&b.id)));
     siblings
 }
 
-/// Measure a previously unused family sibling without replacing the family's original result.
+/// Measure a previously unused family member without replacing the family's original result.
 /// A full ridge that failed aircraft/fit gates must not acquire a better grade just by changing
 /// harmonic. Require distinct observed motion from each such refused member; missing overlap
 /// is not independence. A primary that lost its ridge retains the ordinary family retry policy.
@@ -2559,6 +2565,47 @@ mod tests {
         assert_eq!(crate::search::independent_measured_events(&events, 0.0).len(), 2);
     }
 
+    fn original_seed_scene(
+        seed: &Detection,
+        present: bool,
+        harmonic_v: Option<f64>,
+        offset: f64,
+        amplitude: f64,
+        gap: f64,
+    ) -> Vec<f32> {
+        let (sr, c) = (4000u32, 343.0);
+        let (mut noise, mut phases) = (789u64, [0.0f64; 3]);
+        (0..sr as usize * 90)
+            .map(|i| {
+                noise ^= noise << 13;
+                noise ^= noise >> 7;
+                noise ^= noise << 17;
+                let t = i as f64 / sr as f64;
+                let mut value = 0.3 * (2.0 * noise as f64 / u64::MAX as f64 - 1.0);
+                for (k, f0) in [seed.f0, seed.f0 + offset, 0.5 * seed.f0]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let v = if k == 2 {
+                        harmonic_v.unwrap_or(seed.v)
+                    } else {
+                        seed.v
+                    };
+                    phases[k] += std::f64::consts::TAU
+                        * cv_curve(t, f0, v, seed.d, seed.t0r - seed.d / c, c)
+                        / sr as f64;
+                    if (k == 0 && present)
+                        || (k == 1 && (t - seed.t0r).abs() >= gap)
+                        || (k == 2 && harmonic_v.is_some())
+                    {
+                        value += [0.10, amplitude, 0.06][k] * phases[k].sin();
+                    }
+                }
+                value as f32
+            })
+            .collect()
+    }
+
     #[test]
     fn original_seed_recovers_a_complete_aircraft_after_survey_refinement_loses_its_ridge() {
         let (sr, c) = (4000u32, 343.0);
@@ -2583,28 +2630,14 @@ mod tests {
             (false, false, 6.0, 0.30, 10.0),
             (true, true, 6.0, 0.30, 10.0),
         ] {
-            let (mut noise, mut phases) = (789u64, [0.0f64; 3]);
-            let x: Vec<f32> = (0..sr as usize * 90)
-                .map(|i| {
-                    noise ^= noise << 13;
-                    noise ^= noise >> 7;
-                    noise ^= noise << 17;
-                    let t = i as f64 / sr as f64;
-                    let mut value = 0.3 * (2.0 * noise as f64 / u64::MAX as f64 - 1.0);
-                    for (k, f0) in [seed.f0, seed.f0 + offset, 0.5 * seed.f0].into_iter().enumerate() {
-                        phases[k] += std::f64::consts::TAU
-                            * cv_curve(t, f0, seed.v, seed.d, seed.t0r - seed.d / c, c)
-                            / sr as f64;
-                        if (k == 0 && present)
-                            || (k == 1 && (t - seed.t0r).abs() >= gap)
-                            || (k == 2 && harmonic)
-                        {
-                            value += [0.10, amplitude, 0.06][k] * phases[k].sin();
-                        }
-                    }
-                    value as f32
-                })
-                .collect();
+            let x = original_seed_scene(
+                &seed,
+                present,
+                harmonic.then_some(seed.v),
+                offset,
+                amplitude,
+                gap,
+            );
             let (_, linear) = survey(&x, sr, &DetectParams::default()).unwrap();
             let refined = refine(&linear, &seed, c);
             let original = measure(&x, sr, &seed, "e1", &p);
@@ -2674,6 +2707,96 @@ mod tests {
     }
 
     #[test]
+    fn displaced_primary_recovers_a_distinct_aircraft_after_harmonic_selection() {
+        let (sr, c) = (4000u32, 343.0);
+        let primary = Detection {
+            id: 41,
+            t0r: 45.0,
+            f0: 300.0,
+            v: 90.0,
+            d: 900.0,
+            score: 8.0,
+            score_approach: 8.0,
+            score_recede: 8.0,
+            half_s: 30.0,
+            harmonic_of: None,
+            harmonics: Vec::new(),
+            from_contrast: false,
+        };
+        let sibling = Detection {
+            id: 7,
+            f0: 0.5 * primary.f0,
+            harmonic_of: Some(primary.id),
+            ..primary.clone()
+        };
+        let detections = [sibling.clone(), primary.clone()];
+        let dp = DetectParams::default();
+        let mp = MeasureParams::default();
+        for sibling_v in [100.0, primary.v] {
+            // A louder nearby partial curve draws refinement off the complete primary.
+            // The lower tone is either another aircraft or the same pass's harmonic.
+            let x = original_seed_scene(&primary, true, Some(sibling_v), 6.0, 0.30, 10.0);
+            let (_, linear) = survey(&x, sr, &dp).unwrap();
+            let first = measure(&x, sr, &refine(&linear, &primary, c), "e1", &mp);
+            assert!(!first.is_aircraft_like() && lost_ridge(&first, &mp));
+            let original = measure(&x, sr, &primary, "e2", &mp);
+            assert!(original.is_aircraft_like(), "{:?}", original.quality);
+            let selected = measure_family(
+                &x, sr, &linear, &primary, &detections, "e1", &mp,
+            );
+            assert!(selected.is_aircraft_like(), "{:?}", selected.quality);
+            assert_eq!(selected.detection.id, sibling.id);
+            assert!((selected.fit.as_ref().unwrap().best.v - sibling_v).abs() < 4.0);
+            let different = sibling_v != primary.v;
+            assert_eq!(
+                crate::search::distinct_measured_motion(&selected, &original),
+                different,
+                "independence must come from the observed PCM ridges",
+            );
+            let before = serde_json::to_value(&selected).unwrap();
+            // A displaced primary requires an accepted member of its own family;
+            // complete refusals and unrelated families do not make it eligible.
+            let mut refused = selected.clone();
+            refused.quality.ok = false;
+            assert!(!lost_ridge(&refused, &mp));
+            assert!(
+                unmeasured_family_siblings(&detections, &[refused], dp.thr_silence_db, &mp)
+                    .is_empty()
+            );
+            let mut unrelated = selected.clone();
+            unrelated.detection.harmonic_of = Some(primary.id + 1);
+            assert!(
+                unmeasured_family_siblings(&detections, &[unrelated], dp.thr_silence_db, &mp)
+                    .is_empty()
+            );
+            let mut events = vec![selected];
+            let members =
+                unmeasured_family_siblings(&detections, &events, dp.thr_silence_db, &mp);
+            assert_eq!(members.iter().map(|d| d.id).collect::<Vec<_>>(), [primary.id]);
+            let recovered = measure_independent_sibling(
+                &x, sr, &linear, members[0], &events, "e2", &mp,
+            );
+            assert!(recovered.is_aircraft_like() && recovered.quality.reseeded);
+            assert_eq!(recovered.detection.id, primary.id);
+            assert_eq!(recovered.trace.t, original.trace.t);
+            assert_eq!(recovered.trace.f, original.trace.f);
+            assert_eq!(recovered.trace.snr, original.trace.snr);
+            events.push(recovered);
+            assert_eq!(serde_json::to_value(&events[0]).unwrap(), before);
+            assert_eq!(
+                crate::search::independent_measured_events(&events, 0.0).len(),
+                if different { 2 } else { 1 },
+                "a displaced primary adds an aircraft only with distinct measured motion",
+            );
+            assert!(
+                unmeasured_family_siblings(&detections, &events, dp.thr_silence_db, &mp)
+                    .is_empty(),
+                "a returned primary must not be offered again",
+            );
+        }
+    }
+
+    #[test]
     fn harmonic_sibling_recovers_a_refused_primary_as_one_aircraft_event() {
         let (x, detections) = harmonic_family_scene(true, true);
         let dp = DetectParams::default();
@@ -2712,7 +2835,14 @@ mod tests {
             crate::search::independent_measured_events(&events, 0.0).len(),
             2
         );
-        assert!(unmeasured_family_siblings(&detections, &events, dp.thr_silence_db, &mp).is_empty());
+        assert_eq!(
+            unmeasured_family_siblings(&detections, &events, dp.thr_silence_db, &mp)
+                .iter()
+                .map(|d| d.id)
+                .collect::<Vec<_>>(),
+            [primary.id],
+            "a sibling-selected family leaves its unused primary eligible",
+        );
         for (event, truth) in events.iter().zip([&detections[0], &detections[1]]) {
             assert!(event.is_aircraft_like(), "{:?}", event.quality);
             let b = event.fit.as_ref().unwrap().best;
