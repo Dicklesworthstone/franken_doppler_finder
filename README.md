@@ -2392,7 +2392,12 @@ Design notes:
   trace support keeps them grouped.
 - **Hidden curves get a residual scan before weak detections can mask them.** The first template-bank
   pass accepts strong events. One additional pass searches their remaining evidence, retaining the
-  original coverage counts and score normalization. Weak-only recordings keep their ordinary scan.
+  original coverage counts and score normalization. Weak-only recordings keep their ordinary scan,
+  then get one final primary-bank retry after every existing detection stage. A second weak curve
+  can then win cells previously dominated by the first curve's template. Earlier candidates keep
+  priority; the retry retains live ridge ownership, coverage denominators and the remaining
+  proposal/detection allowances. Its new scores must stay below the strong line, preserving the
+  existing measurement-line gate even when later refinement strengthens a curve.
   Both passes share the existing candidate allowance and detection cap. This lets different curves
   with the same tone and CPA reach measurement; their initial cell winner no longer has the only chance.
 - **A pass heard near the start or end gets a short template.** A short transition (1.25 d/v at most
@@ -3132,6 +3137,24 @@ second weather wait; a larger footprint can require another archive download.
 ---
 
 ## Testing
+
+### Recover a second weak aircraft from residual evidence
+
+`weak_primary_residual_recovers_a_distinct_pass_within_existing_limits` uses analytic images
+of two physical Doppler curves with the same tone and closest-approach time but different
+ranges. The original template ranking accepts one curve; the new final residual retry must
+recover the other at the unchanged weak threshold. It checks original candidate preservation,
+one remaining proposal, exhausted proposals, a full detection cap and repeated ownership.
+`weak_primary_residual_preserves_single_sources_and_weak_provenance` covers individual
+sources, silence and negative owned evidence that could otherwise promote a residual score
+above the strong line. `weak_primary_residual_preserves_the_complete_established_stage_sequence`
+compares the same input with and without this final retry, including a stronger contrast image
+and a full detection cap; all established candidate fields and ordering must remain identical.
+Earlier stage-comparison tests isolate those stages before the final weak retry and retain
+their original assertions. All three new tests are added but native execution remains pending. Independent
+scalar scoring/masking checks, Rust syntax parsing and diff checks pass; they do not establish
+passing Rust tests, PCM measurement accuracy or real-recording performance. The release selftest,
+reference configurations, wrong dates and field recordings have not been replayed.
 
 ### Resume unused surveys and retain raw-frequency calibration
 

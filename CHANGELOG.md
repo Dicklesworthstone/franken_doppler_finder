@@ -19,6 +19,22 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+### Recover weak aircraft hidden by another weak curve
+
+When the primary detector has no strong candidate but accepts a weak curve, one final
+primary-bank pass re-ranks the evidence left by every established detection stage. This
+can recover a second independent weak curve hidden by the first template winner. Earlier
+candidates keep priority; live ownership, coverage normalization and the remaining proposal
+budget and detection cap stay in force. New candidates must remain below the strong line,
+preserving the existing weak-event grading rule through refinement.
+
+Three analytic-image regressions cover recovery, budgets, caps, repeated masks, individual
+sources, silence, weak provenance and preservation of the complete established stage sequence.
+Earlier stage-isolation tests retain their original assertions with this final retry disabled
+on both sides. Independent scalar scoring/masking controls, Rust syntax
+parsing and diff checks pass. Native Rust tests, full workspace checks, release selftest and
+reference/field replays remain pending; no measured field-accuracy or speedup claim is made.
+
 ### Keep alternative confirming flights eligible after a failed reassignment
 
 An unmatched independent event can now try the next qualifying occupied flight when its

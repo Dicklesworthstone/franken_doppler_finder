@@ -711,17 +711,18 @@ pub fn detect_counted_with_budget(
     ls: &LogSpec,
     p: &DetectParams,
 ) -> (Vec<Detection>, usize, usize) {
-    detect_with_budget_impl(ls, p, true, true)
+    detect_with_budget_impl(ls, p, true, true, true)
 }
 
-// Keep the complete original stage sequence available for output-equivalence tests.
+// Keep the stage sequence before fast-contrast and weak-primary recovery available
+// for tests that isolate an earlier stage's ordering, provenance and shared limits.
 #[cfg(test)]
 fn detect_counted_impl(
     ls: &LogSpec,
     p: &DetectParams,
     recover_contrast_edges: bool,
 ) -> (Vec<Detection>, usize) {
-    let (detections, cut, _) = detect_with_budget_impl(ls, p, recover_contrast_edges, false);
+    let (detections, cut, _) = detect_with_budget_impl(ls, p, recover_contrast_edges, false, false);
     (detections, cut)
 }
 
@@ -730,6 +731,7 @@ fn detect_with_budget_impl(
     p: &DetectParams,
     recover_contrast_edges: bool,
     recover_fast_contrast: bool,
+    recover_weak_primary: bool,
 ) -> (Vec<Detection>, usize, usize) {
     let (nt, nr) = (ls.nt(), ls.nr());
     if nt < 8 || nr < 8 {
@@ -744,12 +746,13 @@ fn detect_with_budget_impl(
     let mut known = vec![false; nr * nt];
     let mut out: Vec<Detection> = Vec::new();
     let mut remaining_candidates = 400_000usize;
+    let mut weak_primary = false;
     for pass in 0..2 {
         let (bs, bi) = score_bank(ls, &tmpls, &lp, &[(0, nt)]);
         // Weak detections excuse unheard passes; they must not erase a measurable curve
         // before its template gets a chance to win. Accept strong curves first, then search
         // their residual for both strong and weak curves. A weak-only recording keeps the
-        // ordinary single scan at the silence threshold.
+        // ordinary single scan here; its residual retry follows every established stage.
         let strong_pass = pass == 0 && bs.iter().any(|&s| s as f64 >= p.thr_db);
         let threshold = if strong_pass {
             p.thr_db.max(p.thr_silence_db)
@@ -772,6 +775,9 @@ fn detect_with_budget_impl(
             &mut known,
             &mut out,
         );
+        if pass == 0 {
+            weak_primary = !strong_pass && !out.is_empty();
+        }
         if !strong_pass
             || out.is_empty()
             || out.len() >= p.max_detections * 3
@@ -999,11 +1005,77 @@ fn detect_with_budget_impl(
         cut +=
             append_fast_contrast_candidates(ls, p, &mut known, &mut out, &mut remaining_candidates);
     }
+    if recover_weak_primary && weak_primary {
+        cut += append_weak_primary_candidates(
+            ls,
+            p,
+            &tmpls,
+            &mut lp,
+            &mut known,
+            &mut out,
+            &mut remaining_candidates,
+        );
+    }
     for (i, d) in out.iter_mut().enumerate() {
         d.id = i;
     }
     group_harmonics(&mut out, p);
     (out, cut, remaining_candidates)
+}
+
+/// Weak curves can hide one another from the cell's single winning template too.
+/// Re-rank their residual once, after every established stage has kept its priority.
+/// Only still-weak candidates may enter here: zeroing negative owned cells can raise
+/// a score, but this retry must retain the existing weak-measurement provenance.
+fn append_weak_primary_candidates(
+    ls: &LogSpec,
+    p: &DetectParams,
+    templates: &[Template],
+    residual: &mut [f32],
+    known: &mut [bool],
+    out: &mut Vec<Detection>,
+    remaining_candidates: &mut usize,
+) -> usize {
+    if out.is_empty() || out.len() >= p.max_detections || *remaining_candidates == 0 {
+        return 0;
+    }
+    residual.copy_from_slice(&ls.data);
+    zero_known(residual, known);
+    let (bs, bi) = score_bank(ls, templates, residual, &[(0, ls.nt())]);
+    let mut candidates: Vec<_> = (0..ls.nr() * ls.nt())
+        .filter(|&k| bs[k] as f64 >= p.thr_silence_db)
+        .collect();
+    candidates.sort_by(|&a, &b| bs[b].total_cmp(&bs[a]));
+    candidates.truncate(*remaining_candidates);
+    *remaining_candidates -= candidates.len();
+    let before = out.len();
+    let room = p.max_detections - before;
+    for k in candidates {
+        if out.len() >= p.max_detections * 3 {
+            break;
+        }
+        let (approach, recede) =
+            residual_halves(ls, k / ls.nt(), k % ls.nt(), &templates[bi[k] as usize], known);
+        if (approach.min(recede) as f64) >= p.thr_db {
+            continue;
+        }
+        accept_candidates(
+            ls,
+            p,
+            templates,
+            (&bs, &bi),
+            &[k],
+            p.thr_silence_db,
+            known,
+            out,
+        );
+    }
+    let mut added = out.split_off(before);
+    added.sort_by(|a, b| b.score.total_cmp(&a.score));
+    let cut = added.len().saturating_sub(room);
+    added.truncate(room);
+    out.extend(added);
+    cut
 }
 
 /// A broadband swell can hide a fast pass from the original survey while leaving its
@@ -2257,6 +2329,237 @@ pub(crate) const FAST_PASSES: [(f64, f64, f64, f64); 3] = [
 mod tests {
     use super::*;
 
+    /// Analytic evidence for two physical passes sharing a tone and received CPA.
+    /// The reduced bank isolates template competition; the ordinary detection
+    /// lines, path lengths, coverage, suppression and ownership rules stay fixed.
+    fn weak_overlapping_image(amplitudes: [f64; 2]) -> (DetectParams, LogSpec) {
+        let p = DetectParams {
+            fmin: 70.0,
+            fmax: 200.0,
+            v_grid: vec![120.0],
+            d_grid: vec![1000.0, 7000.0],
+            edge_half_s: 0.0,
+            fast_templates: false,
+            ..Default::default()
+        };
+        let t: Vec<_> = (0..360).map(|i| i as f64 + 0.5).collect();
+        let nr = ((p.fmax / p.fmin).log2() * p.bins_per_octave as f64).floor() as usize + 1;
+        let freqs: Vec<_> = (0..nr)
+            .map(|r| p.fmin * 2.0f64.powf(r as f64 / p.bins_per_octave as f64))
+            .collect();
+        let mut data = vec![0.0f32; nr * t.len()];
+        for (&d, amplitude) in p.d_grid.iter().zip(amplitudes) {
+            for (i, &heard) in t.iter().enumerate() {
+                let received =
+                    crate::physics::cv_curve(heard, 118.0, 120.0, d, 180.0 - d / p.c, p.c);
+                let row = (received / p.fmin).log2() * p.bins_per_octave as f64;
+                for r in 0..nr {
+                    data[r * t.len() + i] +=
+                        (amplitude * (-0.5 * ((r as f64 - row) / 0.5).powi(2)).exp()) as f32;
+                }
+            }
+        }
+        let mut ls = LogSpec {
+            t,
+            freqs,
+            data,
+            bins_per_octave: p.bins_per_octave,
+            hop_s: 1.0,
+            scale: 1.0,
+            gain: 1.0,
+            contrast: None,
+        };
+        let templates = build_templates(&p, ls.hop_s);
+        let (scores, _) = score_bank(&ls, &templates, &ls.data, &[(0, ls.nt())]);
+        let maximum = scores.into_iter().fold(f32::NEG_INFINITY, f32::max);
+        if maximum > 0.0 {
+            // Keep all cell winners below the unchanged strong line, with enough
+            // residual evidence for the separate close pass to reach measurement.
+            for value in &mut ls.data {
+                *value *= 4.4 / maximum;
+            }
+        }
+        (p, ls)
+    }
+
+    #[test]
+    fn weak_primary_residual_recovers_a_distinct_pass_within_existing_limits() {
+        let (p, ls) = weak_overlapping_image([3.0, 1.0]);
+        let templates = build_templates(&p, ls.hop_s);
+        let (bs, bi) = score_bank(&ls, &templates, &ls.data, &[(0, ls.nt())]);
+        assert!(bs.iter().all(|&score| (score as f64) < p.thr_db));
+        let mut candidates: Vec<_> = (0..ls.data.len())
+            .filter(|&k| bs[k] as f64 >= p.thr_silence_db)
+            .collect();
+        candidates.sort_by(|&a, &b| bs[b].total_cmp(&bs[a]));
+        let mut known = vec![false; ls.data.len()];
+        let mut original = Vec::new();
+        accept_candidates(
+            &ls,
+            &p,
+            &templates,
+            (&bs, &bi),
+            &candidates,
+            p.thr_silence_db,
+            &mut known,
+            &mut original,
+        );
+        assert_eq!(original.len(), 1, "{original:?}");
+        assert_eq!(original[0].d, 7000.0);
+        let budget = 400_000 - candidates.len();
+        let mut residual = ls.data.clone();
+        for (cap, allowance, expected) in [
+            (p.max_detections, 0, 1),
+            (1, budget, 1),
+            (p.max_detections, 1, 2),
+            (p.max_detections, budget, 2),
+        ] {
+            let limited = DetectParams {
+                max_detections: cap,
+                ..p.clone()
+            };
+            let mut owned = known.clone();
+            let mut found = original.clone();
+            let mut remaining = allowance;
+            let cut = append_weak_primary_candidates(
+                &ls,
+                &limited,
+                &templates,
+                &mut residual,
+                &mut owned,
+                &mut found,
+                &mut remaining,
+            );
+            assert_eq!(cut, 0);
+            assert_eq!(
+                found.len(),
+                expected,
+                "cap={cap}, allowance={allowance}: {found:?}"
+            );
+            assert_eq!(
+                serde_json::to_value(&found[..1]).unwrap(),
+                serde_json::to_value(&original).unwrap()
+            );
+            if expected == 1 {
+                assert_eq!(remaining, allowance);
+                assert_eq!(owned, known);
+            } else {
+                let recovered = &found[1];
+                assert_eq!(recovered.d, 1000.0);
+                assert_eq!(recovered.v, 120.0);
+                assert!((recovered.f0 - 118.0).abs() < 0.3);
+                assert!((recovered.t0r - 180.0).abs() <= 0.5);
+                assert!((p.thr_silence_db..p.thr_db).contains(&recovered.score));
+                assert!(!recovered.from_contrast);
+                assert!(remaining < allowance);
+                let previous = serde_json::to_value(&found).unwrap();
+                let mut repeat_budget = budget;
+                assert_eq!(
+                    append_weak_primary_candidates(
+                        &ls,
+                        &p,
+                        &templates,
+                        &mut residual,
+                        &mut owned,
+                        &mut found,
+                        &mut repeat_budget,
+                    ),
+                    0
+                );
+                assert_eq!(serde_json::to_value(&found).unwrap(), previous);
+            }
+        }
+        let (found, cut, remaining) = detect_counted_with_budget(&ls, &p);
+        assert_eq!(cut, 0);
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert_eq!(
+            found.iter().map(|d| d.d).collect::<Vec<_>>(),
+            [7000.0, 1000.0]
+        );
+        assert!(
+            found
+                .iter()
+                .all(|d| d.harmonic_of.is_none() && d.score < p.thr_db)
+        );
+        assert!(remaining < budget);
+    }
+
+    #[test]
+    fn weak_primary_residual_preserves_single_sources_and_weak_provenance() {
+        for (amplitudes, expected) in [([3.0, 0.0], 1), ([0.0, 1.0], 1), ([0.0, 0.0], 0)] {
+            let (p, ls) = weak_overlapping_image(amplitudes);
+            let (found, cut, _) = detect_counted_with_budget(&ls, &p);
+            assert_eq!(found.len(), expected, "{amplitudes:?}: {found:?}");
+            assert_eq!(cut, 0);
+        }
+        let (p, mut ls) = weak_overlapping_image([3.0, 1.0]);
+        let original = detect(&ls, &p);
+        let templates = build_templates(&p, ls.hop_s);
+        let mut known = vec![false; ls.data.len()];
+        mark_detection_ridge(&ls, &p, &original[0], &mut known);
+        // Owned cells may have negative evidence in a real normalized image.
+        // Masking them must not promote the weak retry across the strong line.
+        for (value, &owned) in ls.data.iter_mut().zip(&known) {
+            *value = if owned { -10.0 } else { 2.0 * *value };
+        }
+        let mut found = vec![original[0].clone()];
+        let mut residual = ls.data.clone();
+        let mut budget = 400_000;
+        append_weak_primary_candidates(
+            &ls,
+            &p,
+            &templates,
+            &mut residual,
+            &mut known,
+            &mut found,
+            &mut budget,
+        );
+        assert!(found.iter().all(|d| d.score < p.thr_db), "{found:?}");
+    }
+
+    #[test]
+    fn weak_primary_residual_preserves_the_complete_established_stage_sequence() {
+        for contrast in [false, true] {
+            let (p, mut ls) = weak_overlapping_image([3.0, 1.0]);
+            if contrast {
+                // An established contrast stage can already own the close pass.
+                // It keeps that stronger detection before the new weak retry runs.
+                ls.contrast = Some(ls.data.iter().map(|&value| 2.0 * value).collect());
+            }
+            let (before, before_cut, before_remaining) =
+                detect_with_budget_impl(&ls, &p, true, true, false);
+            let (after, cut, remaining) = detect_counted_with_budget(&ls, &p);
+            assert_eq!(before.len(), if contrast { 2 } else { 1 }, "{before:?}");
+            assert_eq!(after.len(), 2, "{after:?}");
+            assert_eq!(
+                serde_json::to_value(&after[..before.len()]).unwrap(),
+                serde_json::to_value(&before).unwrap()
+            );
+            assert_eq!(cut, before_cut);
+            assert!(remaining <= before_remaining);
+            if contrast {
+                assert!(before[1].from_contrast && before[1].score >= p.thr_db);
+            } else {
+                assert!(!after[1].from_contrast && after[1].score < p.thr_db);
+            }
+
+            let capped = DetectParams {
+                max_detections: before.len(),
+                ..p
+            };
+            let (before, before_cut, before_remaining) =
+                detect_with_budget_impl(&ls, &capped, true, true, false);
+            let (after, cut, remaining) = detect_counted_with_budget(&ls, &capped);
+            assert_eq!(before.len(), capped.max_detections);
+            assert_eq!(
+                serde_json::to_value(&after).unwrap(),
+                serde_json::to_value(&before).unwrap()
+            );
+            assert_eq!(cut, before_cut);
+            assert_eq!(remaining, before_remaining);
+        }
+    }
+
     #[test]
     fn running_frequency_background_matches_independent_medians() {
         // Include repeated values, signed zeros, shrinking edge windows and one-row images.
@@ -2365,8 +2668,9 @@ mod tests {
         {
             *a += b;
         }
-        let (before, before_cut, before_remaining) = detect_with_budget_impl(&ls, &p, true, false);
-        let (after, cut, remaining) = detect_counted_with_budget(&ls, &p);
+        let (before, before_cut, before_remaining) =
+            detect_with_budget_impl(&ls, &p, true, false, false);
+        let (after, cut, remaining) = detect_with_budget_impl(&ls, &p, true, true, false);
         assert!(!before.is_empty());
         assert_eq!(after.len(), before.len() + 1, "{after:?}");
         assert_eq!(
@@ -2381,7 +2685,7 @@ mod tests {
             ..p.clone()
         };
         assert_eq!(
-            serde_json::to_value(detect_counted(&ls, &capped).0).unwrap(),
+            serde_json::to_value(detect_with_budget_impl(&ls, &capped, true, true, false).0).unwrap(),
             serde_json::to_value(&before).unwrap()
         );
 
@@ -2458,8 +2762,8 @@ mod tests {
                     }
                 }
             }
-            let before = detect_with_budget_impl(&ls, &p, true, false).0;
-            let after = detect(&ls, &p);
+            let before = detect_with_budget_impl(&ls, &p, true, false, false).0;
+            let after = detect_with_budget_impl(&ls, &p, true, true, false).0;
             assert_eq!(
                 serde_json::to_value(after).unwrap(),
                 serde_json::to_value(before).unwrap(),
@@ -4290,7 +4594,8 @@ mod tests {
             assert_eq!(continuous.len(), 1, "hop {hop_s}: {continuous:?}");
             assert!(continuous[0].from_contrast);
             assert_eq!(continuous[0].half_s, p.edge_half_s);
-            let (_, _, before_edge) = detect_with_budget_impl(&continuous_image, &p, false, false);
+            let (_, _, before_edge) =
+                detect_with_budget_impl(&continuous_image, &p, false, false, false);
             assert!(
                 remaining < before_edge,
                 "contrast edges did not consume the shared budget"
@@ -4629,7 +4934,7 @@ mod tests {
         };
         for (name, x) in scenes {
             let (ls, _) = survey(&x, 4000, &p).unwrap();
-            let (without, old_cut) = detect_counted(&ls, &off);
+            let (without, old_cut) = detect_counted_impl(&ls, &off, true);
             // Isolate the established fast-image stages from the later contrast addition.
             let (with, cut) = detect_counted_impl(&ls, &p, true);
             assert!(with.len() >= without.len(), "{name}");
@@ -4666,7 +4971,7 @@ mod tests {
                 };
                 assert_eq!(
                     serde_json::to_value(detect_counted_impl(&ls, &capped, true).0).unwrap(),
-                    serde_json::to_value(detect_counted(&ls, &capped_off).0).unwrap(),
+                    serde_json::to_value(detect_counted_impl(&ls, &capped_off, true).0).unwrap(),
                     "{name}: the fast stage displaced a kept detection"
                 );
             }
@@ -5220,8 +5525,9 @@ mod tests {
         ];
         for (name, x) in cases {
             let (ls, _) = survey(&x, 4000, &p).unwrap();
-            let (without, cut_without) = detect_counted(&ls, &no_edge(&p));
-            let (with, cut_with) = detect_counted(&ls, &p);
+            let (without, cut_without, _) =
+                detect_with_budget_impl(&ls, &no_edge(&p), true, true, false);
+            let (with, cut_with, _) = detect_with_budget_impl(&ls, &p, true, true, false);
             let key = |d: &Detection| {
                 [
                     d.t0r,
@@ -5335,8 +5641,9 @@ mod tests {
             if let Some(c) = &ls.contrast {
                 assert_eq!(c.len(), ls.data.len(), "{name}");
             }
-            let (without, cut_without) = detect_counted(&without_contrast(&ls), &p);
-            let (with, cut_with) = detect_counted(&ls, &p);
+            let (without, cut_without, _) =
+                detect_with_budget_impl(&without_contrast(&ls), &p, true, true, false);
+            let (with, cut_with, _) = detect_with_budget_impl(&ls, &p, true, true, false);
             assert!(with.len() >= without.len(), "{name}");
             for (a, b) in without.iter().zip(&with) {
                 assert_eq!(key(a), key(b), "{name}");
