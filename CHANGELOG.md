@@ -19,6 +19,21 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+### Reuse aircraft passes freed by an invalid recording clock
+
+Clock pruning can remove an optional match after that match kept another event from using
+its aircraft pass. Previously selected confirmers still retry first. Originally unmatched
+events can then use only the freed physical visits, and only for candidates already admitted
+to confirmation. Existing geometry, trace, coverage, independent-clock and pass-exclusion
+rules remain in force; retained matches, observer and the final shared clock stay unchanged.
+A successful addition marks a refined candidate's fine-grid assignment as changed.
+
+Three physical regressions cover the blocked event, real confirmation-phase integration,
+relative/Unix clocks, optional replacement priority, fixed points, refined score bookkeeping,
+admission/locating/clock controls and another return by the same aircraft. Independent source
+review, Rust syntax parsing and diff checks pass. Native Rust execution, full workspace gates,
+release selftest and reference/field replays remain pending because the toolchain is unavailable.
+
 ### Recover weak aircraft hidden by another weak curve
 
 When the primary detector has no strong candidate but accepts a weak curve, one final

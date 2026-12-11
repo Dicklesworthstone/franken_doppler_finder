@@ -2234,6 +2234,12 @@ Design notes:
   the existing confirmation budget gets this opportunity before ranking. Each successful swap
   adds an event from the existing list; this is bounded recovery, not a globally optimal assignment
   search. It adds clock-check work, with no measured end-to-end performance or field-accuracy claim.
+  If an optional match instead fails its independent clock, previously selected confirmers
+  keep the first retry. Originally unmatched events can then use the physical pass that pruning
+  freed, with every existing fit and clock check. This applies only to candidates already
+  admitted for confirmation. A different return by the same aircraft is not a freed pass;
+  retained matches, their order, observer and shared clock remain unchanged by this recovery.
+  Adding a match to a refined candidate records that its fine-grid assignment has changed.
 - **Hillside rejections can reach the observer's exact closest approach.** The initial CPA line
   uses terrain beneath the aircraft. A climb or descent over a slope can therefore imply the
   wrong distance or recording start at a candidate observer, even when the real pass fits.
@@ -3137,6 +3143,20 @@ second weather wait; a larger footprint can require another archive download.
 ---
 
 ## Testing
+
+### Recover an aircraft pass freed by clock pruning
+
+`clock_pruning_releases_a_pass_for_an_unmatched_independent_aircraft` starts with a greedy
+match that fails its own clock and blocks another measured event. It checks recovery at local
+and Unix clocks, with and without an alternative for the rejected event, through both the
+recovery helper and the actual confirmation phase. Retained matches, observer and shared clock
+must stay identical; repeated recovery must be stable, and refined assignments are marked changed.
+`freed_pass_recovery_keeps_admission_locating_and_independent_clock_limits` covers rejected
+admission, locating roles, incompatible clocks and the absence of a freed pass.
+`freed_pass_filter_does_not_admit_another_visit_by_the_same_aircraft` uses a circular track
+to distinguish the freed visit from a later valid return. Native execution of these three
+regressions remains pending. Independent source review, complete-file Rust syntax parsing
+and diff checks pass; no native-test, reference/field-accuracy or timing result is claimed.
 
 ### Recover a second weak aircraft from residual evidence
 
