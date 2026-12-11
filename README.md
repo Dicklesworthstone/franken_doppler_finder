@@ -2227,11 +2227,15 @@ Design notes:
   event at the same observer and recording clock. If the best occupied pass cannot be
   reassigned, other qualifying occupied passes remain eligible, in fit order. Those
   alternatives are qualified in one scan, and each physical pass is tried once per event.
-  Both new matches must pass every existing
+  After those one-pass swaps reach their fixed point, a bounded fallback can move two
+  optional owners in a chain ending at an unused physical pass. Qualified occupied choices
+  and each owner's best unused exit are reused within that fixed candidate state; the
+  catalogue is not rescanned for every chain. Every new match must pass every existing
   physical and independent-clock gate; locating pair assignments remain fixed, and a physical
-  pass cannot be counted twice. The complete reassignment must preserve or improve both fit
+  pass cannot be counted twice. A final check uses the newly selected visits, including returning
+  aircraft whose old assignments were distinct. The complete reassignment must preserve or improve both fit
   score and calibrated evidence, including unheard-pass costs. Every eligible candidate within
-  the existing confirmation budget gets this opportunity before ranking. Each successful swap
+  the existing confirmation budget gets this opportunity before ranking. Each accepted reassignment
   adds an event from the existing list; this is bounded recovery, not a globally optimal assignment
   search. It adds clock-check work, with no measured end-to-end performance or field-accuracy claim.
   If an optional match instead fails its independent clock, previously selected confirmers

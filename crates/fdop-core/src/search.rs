@@ -6118,8 +6118,9 @@ fn confirm_candidates(
 
 /// A broad optional event can greedily claim the only pass available to a narrower
 /// event, even though the broad event has another clock-consistent explanation.
-/// Try complete one-pass swaps at this fixed observer and clock, in fit order.
-/// Locating matches never move; both new assignments must pass their own clocks and the candidate must
+/// Try complete one-pass swaps at this fixed observer and clock, in fit order, then
+/// a two-pass displacement only after those swaps reach their fixed point.
+/// Locating matches never move; every new assignment must pass its own clock and the candidate must
 /// improve its explained-event count without losing fit score or calibrated evidence.
 /// Each successful swap adds an existing independent event, so reaching a fixed point
 /// is bounded by that original event list, without admitting another candidate.
@@ -6280,9 +6281,185 @@ fn recover_confirmer_collisions(
             }
         }
         if !added {
-            break;
+            let Some(proposal) = second_confirmer_displacement(
+                cand,
+                evs,
+                p,
+                inp.atmo,
+                tix,
+                &mut geometry,
+                &rescore,
+            ) else {
+                break;
+            };
+            *cand = proposal;
         }
     }
+}
+
+/// Physical-pass proximity is not transitive: two new CPA seeds can each map to
+/// distinct old owners while overlapping one another. Check the final assignment.
+fn distinct_physical_passes(tracks: &[TrackModel], o: &Obs, passes: &[(u32, f64)]) -> bool {
+    passes.iter().enumerate().all(|(k, &(ti, te))| {
+        passes[k + 1..].iter().all(|&(other, other_te)| {
+            ti != other || !same_used_pass(&tracks[ti as usize], o.x, te, other_te)
+        })
+    })
+}
+
+/// An unmatched event can need X while X's owner needs occupied Y and Y's owner
+/// has a free alternative Z. Qualify each owner's occupied choices and free exit
+/// once at this candidate state. A returned proposal adds one event; the caller
+/// then resumes ordinary swaps with fresh caches. The chain never moves a third owner.
+fn second_confirmer_displacement(
+    cand: &Candidate,
+    evs: &[SearchEvent],
+    p: &SearchParams,
+    atmo: &dyn Atmosphere,
+    tix: &TimeIndex,
+    geometry: &mut ConfirmationGeometry<'_>,
+    rescore: &impl Fn(&mut Candidate),
+) -> Option<Candidate> {
+    let (o, tracks) = (geometry.observer, geometry.tracks);
+    let movable: Vec<_> = cand
+        .trk
+        .iter()
+        .zip(&cand.events)
+        .map(|(&(ei, _), m)| {
+            m.role == "confirmer"
+                && m.dt_free
+                    .is_some_and(|dt| dt.is_finite() && dt.abs() <= lock_tol(&evs[ei]))
+        })
+        .collect();
+    if movable.iter().filter(|&&yes| yes).count() < 2 || cand.events.len() == evs.len() {
+        return None;
+    }
+    let used: Vec<_> = cand
+        .trk
+        .iter()
+        .zip(&cand.events)
+        .map(|(&(_, ti), m)| (ti, m.cpa_emission_utc()))
+        .collect();
+    let occupied: Vec<_> = used
+        .iter()
+        .zip(&movable)
+        .filter_map(|(&pass, &yes)| yes.then_some(pass))
+        .collect();
+    let owner = |ti, te| {
+        let mut matches = used.iter().enumerate().filter(|&(_, &(used_ti, used_te))| {
+            used_ti == ti && same_used_pass(&tracks[ti as usize], o.x, te, used_te)
+        });
+        let (k, _) = matches.next()?;
+        (matches.next().is_none() && movable[k]).then_some(k)
+    };
+    let mut original = cand.clone();
+    rescore(&mut original);
+    if !original.score.is_finite() || !original.fit_score.is_finite() {
+        return None;
+    }
+    let mut bridges: Vec<Option<Vec<(EventMatch, u32, usize)>>> = vec![None; cand.events.len()];
+    let mut exits: Vec<Option<Option<(f64, EventMatch, u32)>>> = vec![None; cand.events.len()];
+    for (ei, ev) in evs.iter().enumerate() {
+        if cand.trk.iter().any(|&(used, _)| used == ei) {
+            continue;
+        }
+        let mut choices = Vec::new();
+        visit_confirmers_with_clock_gate(
+            geometry,
+            cand.t_start_utc,
+            ev,
+            tix,
+            p,
+            atmo,
+            &[],
+            true,
+            Some(&occupied),
+            |_| true,
+            |_, matched, ti| {
+                if let Some(k) = owner(ti, matched.cpa_emission_utc()) {
+                    choices.push((matched, ti, k));
+                }
+            },
+        );
+        choices.sort_by(|a, b| a.0.chi.total_cmp(&b.0.chi));
+        let mut tried = vec![false; cand.events.len()];
+        for (matched, ti, first) in choices {
+            if std::mem::replace(&mut tried[first], true) {
+                continue;
+            }
+            if bridges[first].is_none() {
+                let mut alternatives = Vec::new();
+                visit_confirmers_with_clock_gate(
+                    geometry,
+                    cand.t_start_utc,
+                    &evs[cand.trk[first].0],
+                    tix,
+                    p,
+                    atmo,
+                    &[used[first]],
+                    true,
+                    Some(&occupied),
+                    |_| true,
+                    |_, replacement, replacement_ti| {
+                        if let Some(second) = owner(replacement_ti, replacement.cpa_emission_utc())
+                            && second != first
+                        {
+                            alternatives.push((replacement, replacement_ti, second));
+                        }
+                    },
+                );
+                alternatives.sort_by(|a, b| a.0.chi.total_cmp(&b.0.chi));
+                let mut seen = vec![false; cand.events.len()];
+                alternatives.retain(|(_, _, k)| !std::mem::replace(&mut seen[*k], true));
+                bridges[first] = Some(alternatives);
+            }
+            for (bridge, bridge_ti, second) in bridges[first].as_ref().unwrap() {
+                if exits[*second].is_none() {
+                    exits[*second] = Some(best_confirmer_with_clock_gate(
+                        geometry,
+                        cand.t_start_utc,
+                        &evs[cand.trk[*second].0],
+                        tix,
+                        p,
+                        atmo,
+                        &used,
+                        true,
+                    ));
+                }
+                let Some((_, exit, exit_ti)) = exits[*second].as_ref().and_then(Option::as_ref) else {
+                    continue;
+                };
+                let mut proposal = cand.clone();
+                proposal.events[first] = bridge.clone();
+                proposal.trk[first].1 = *bridge_ti;
+                proposal.events[*second] = exit.clone();
+                proposal.trk[*second].1 = *exit_ti;
+                proposal.events.push(matched.clone());
+                proposal.trk.push((ei, ti));
+                let passes: Vec<_> = proposal
+                    .trk
+                    .iter()
+                    .zip(&proposal.events)
+                    .map(|(&(_, ti), m)| (ti, m.cpa_emission_utc()))
+                    .collect();
+                if !distinct_physical_passes(tracks, o, &passes) {
+                    continue;
+                }
+                if proposal.fine_score.is_some() {
+                    proposal.fine_assignment_changed = true;
+                }
+                rescore(&mut proposal);
+                if proposal.score.is_finite()
+                    && proposal.fit_score.is_finite()
+                    && proposal.score >= original.score
+                    && proposal.fit_score >= original.fit_score
+                {
+                    return Some(proposal);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Score named (event id, track key) pairs at one observer point with the full search model
@@ -12100,6 +12277,446 @@ mod tests {
             );
             assert_eq!(serde_json::to_value(&candidate).unwrap(), snapshot);
         }
+    }
+
+    fn confirmer_chain_case(epoch: f64, reverse_tracks: bool) -> (TwoCase, Candidate) {
+        let (mut case, mut candidate) = confirmer_collision_case(epoch, false, false);
+        let dem = FlatElevation(0.0);
+        let atmo = fdop_types::atmo::UniformAtmosphere(fdop_types::atmo::Medium::still(343.0));
+        let enu = Enu::new(case.obs.0, case.obs.1, 0.0);
+        let o = observer(case.obs.0, case.obs.1, &dem);
+        // C can use X or Y, but not Z. The third source has Y's radial motion
+        // on a perpendicular path; Z's catalogue has modest speed/range/time error.
+        case.events[2].v_gate[1] = 86.0;
+        let mut third_source = case.tracks[3].clone();
+        for (pos, vel) in third_source.pos.iter_mut().zip(&mut third_source.vel) {
+            let mut position = enu.from_ecef(*pos);
+            let mut velocity = enu.vec_from_ecef(*vel);
+            position.swap(0, 1);
+            velocity.swap(0, 1);
+            *pos = enu.to_ecef(position);
+            *vel = enu.vec_to_ecef(velocity);
+        }
+        let mut event = synth_event(
+            "E",
+            &third_source,
+            o.x,
+            epoch,
+            155.0,
+            343.0,
+            epoch + 700.0,
+            &Prop::still(343.0),
+        );
+        event.v_gate = [82.0, 90.0];
+        event.d_gate = [5100.0, 5500.0];
+        event.sigma_hz = 0.6;
+        case.events.insert(3, event);
+        let range = 5350.0_f64;
+        let emission = epoch + 700.0 - 3.5 + (5000.0 - range) / 343.0;
+        let mut exit = straight_track(
+            &enu,
+            [
+                -(range * range - 1_000_000.0).sqrt(),
+                0.0,
+                1000.0 + MIC_HEIGHT_M,
+            ],
+            [0.0, 87.0, 0.0],
+            emission,
+            emission - 300.0,
+            emission + 300.0,
+            5.0,
+        );
+        exit.key = "Z".into();
+        case.tracks.push(exit);
+        if reverse_tracks {
+            case.tracks[2..].reverse();
+        }
+        assert_eq!(
+            independent_events(case.events.clone(), case.p.cap_sigma).len(),
+            5
+        );
+        candidate.events.truncate(2);
+        candidate.trk.truncate(2);
+        let tix = TimeIndex::with_atmosphere(&case.tracks, &atmo);
+        for (ei, ev) in case.events.iter().enumerate().skip(2) {
+            let exclude: Vec<_> = candidate
+                .trk
+                .iter()
+                .zip(&candidate.events)
+                .map(|(&(_, ti), m)| (ti, m.cpa_emission_utc()))
+                .collect();
+            if let Some((_, matched, ti)) =
+                best_confirmer(&o, epoch, ev, &case.tracks, &tix, &case.p, &atmo, &exclude)
+            {
+                candidate.events.push(matched);
+                candidate.trk.push((ei, ti));
+            }
+        }
+        lock_prune_with_confirmer_recovery(
+            &mut candidate,
+            &case.events,
+            &case.tracks,
+            &case.p,
+            &atmo,
+            &dem,
+            &tix,
+        );
+        candidate.n_explained = candidate.events.len();
+        assert_eq!(candidate.n_explained, 4);
+        assert_eq!(candidate.events[2].flight, "X");
+        assert_eq!(candidate.events[3].flight, "Y");
+        (case, candidate)
+    }
+
+    // Independently qualify one requested assignment against a one-track catalogue.
+    fn confirmer_chain_match(case: &TwoCase, ei: usize, flight: &str) -> (EventMatch, u32) {
+        let ti = case.tracks.iter().position(|tr| tr.key == flight).unwrap();
+        let tracks = std::slice::from_ref(&case.tracks[ti]);
+        let atmo = fdop_types::atmo::UniformAtmosphere(fdop_types::atmo::Medium::still(343.0));
+        let o = observer(case.obs.0, case.obs.1, &FlatElevation(0.0));
+        let tix = TimeIndex::with_atmosphere(tracks, &atmo);
+        let mut geometry = ConfirmationGeometry::new(&o, tracks);
+        let (_, matched, _) = best_confirmer_with_clock_gate(
+            &mut geometry,
+            case.t_s,
+            &case.events[ei],
+            &tix,
+            &case.p,
+            &atmo,
+            &[],
+            true,
+        )
+        .unwrap();
+        (matched, ti as u32)
+    }
+
+    fn complete_confirmer_chain(case: &TwoCase, candidate: &Candidate) -> Candidate {
+        let mut complete = candidate.clone();
+        complete.events.truncate(2);
+        complete.trk.truncate(2);
+        for (ei, flight) in [(2, "Y"), (3, "Z"), (4, "X")] {
+            let (matched, ti) = confirmer_chain_match(case, ei, flight);
+            complete.events.push(matched);
+            complete.trk.push((ei, ti));
+        }
+        complete.n_explained = complete.events.len();
+        complete.fit_score = fit_score(&complete.events, &case.events, case.p.kappa);
+        complete
+    }
+
+    #[test]
+    fn confirmer_chain_recovers_an_independent_event_after_one_swap_is_exhausted() {
+        let dem = FlatElevation(0.0);
+        let atmo = fdop_types::atmo::UniformAtmosphere(fdop_types::atmo::Medium::still(343.0));
+        for (epoch, reverse_tracks) in [(0.0, false), (1_788_895_000.0, true)] {
+            let (case, mut candidate) = confirmer_chain_case(epoch, reverse_tracks);
+            let o = observer(case.obs.0, case.obs.1, &dem);
+            let tix = TimeIndex::with_atmosphere(&case.tracks, &atmo);
+            let used: Vec<_> = candidate
+                .trk
+                .iter()
+                .zip(&candidate.events)
+                .map(|(&(_, ti), m)| (ti, m.cpa_emission_utc()))
+                .collect();
+            let mut geometry = ConfirmationGeometry::new(&o, &case.tracks);
+            // D can take only X, and C has no unused replacement. No single swap
+            // can add D, although moving C to Y and then E to Z is fully eligible.
+            let mut collisions = Vec::new();
+            visit_confirmers_with_clock_gate(
+                &mut geometry,
+                epoch,
+                &case.events[4],
+                &tix,
+                &case.p,
+                &atmo,
+                &[],
+                true,
+                Some(&used),
+                |_| true,
+                |_, matched, _| collisions.push(matched.flight),
+            );
+            assert_eq!(collisions, vec!["X"]);
+            assert!(
+                best_confirmer_with_clock_gate(
+                    &mut geometry,
+                    epoch,
+                    &case.events[2],
+                    &tix,
+                    &case.p,
+                    &atmo,
+                    &used,
+                    true,
+                )
+                .is_none()
+            );
+            let inputs = SearchInputs {
+                events: case.events.clone(),
+                tracks: &case.tracks,
+                heard_times: case.events.iter().map(|e| e.t_rec).collect(),
+                coarse_dem: &dem,
+                fine_dem: &dem,
+                atmo: &atmo,
+            };
+            let nulls: Vec<_> = case
+                .events
+                .iter()
+                .map(|e| EventNull {
+                    event: e.id.clone(),
+                    gate_nats: 6.0,
+                    ..EventNull::default()
+                })
+                .collect();
+            assert!(
+                unheard_passes(
+                    &candidate,
+                    &o,
+                    &case.tracks,
+                    &tix,
+                    &inputs.heard_times,
+                    &case.p,
+                    &atmo,
+                )
+                .is_empty()
+            );
+            candidate.score = evidence(&mut candidate.events, &nulls, 0);
+            candidate.fit_score = fit_score(&candidate.events, &case.events, case.p.kappa);
+            let before = candidate.clone();
+            let mut complete = complete_confirmer_chain(&case, &candidate);
+            assert!(evidence(&mut complete.events, &nulls, 0) > before.score);
+            assert!(complete.fit_score > before.fit_score);
+            assert!(complete.events[2..].iter().all(|m| m.chi < 2.0
+                && m.coverage >= 0.99
+                && m.dt_free.is_some_and(|dt| dt.abs() <= 0.5)));
+            recover_confirmer_collisions(
+                &mut candidate,
+                &case.events,
+                &inputs,
+                &case.p,
+                &nulls,
+                &tix,
+            );
+            assert_eq!(candidate.n_explained, 5);
+            assert_eq!(candidate.trk, complete.trk);
+            assert_eq!(
+                serde_json::to_value(&candidate.events[..2]).unwrap(),
+                serde_json::to_value(&before.events[..2]).unwrap()
+            );
+            assert_eq!(
+                (candidate.lat, candidate.lon, candidate.t_start_utc),
+                (before.lat, before.lon, before.t_start_utc)
+            );
+            assert!(candidate.score > before.score && candidate.fit_score > before.fit_score);
+            assert!(candidate.events[2..].iter().all(|m| m.core));
+            let passes: Vec<_> = candidate
+                .trk
+                .iter()
+                .zip(&candidate.events)
+                .map(|(&(_, ti), m)| (ti, m.cpa_emission_utc()))
+                .collect();
+            assert!(distinct_physical_passes(&case.tracks, &o, &passes));
+            let snapshot = serde_json::to_value(&candidate).unwrap();
+            recover_confirmer_collisions(
+                &mut candidate,
+                &case.events,
+                &inputs,
+                &case.p,
+                &nulls,
+                &tix,
+            );
+            assert_eq!(serde_json::to_value(&candidate).unwrap(), snapshot);
+            let mut polished = before.clone();
+            polished.fine_score = Some(polished.score);
+            recover_confirmer_collisions(
+                &mut polished,
+                &case.events,
+                &inputs,
+                &case.p,
+                &nulls,
+                &tix,
+            );
+            assert!(polished.fine_assignment_changed && polished.n_explained == 5);
+            let mut pair = before;
+            pair.events.truncate(2);
+            pair.trk.truncate(2);
+            pair.n_explained = 2;
+            pair.confirmation_checked = false;
+            confirm_candidates(
+                std::slice::from_mut(&mut pair),
+                &case.events,
+                &inputs,
+                &case.p,
+                &nulls,
+                &tix,
+                &|_| {},
+            );
+            assert!(pair.confirmation_checked && pair.lock_checked);
+            assert_eq!(pair.trk, candidate.trk);
+        }
+    }
+
+    #[test]
+    fn confirmer_chain_preserves_admission_clocks_passes_and_objectives() {
+        let dem = FlatElevation(0.0);
+        let atmo = fdop_types::atmo::UniformAtmosphere(fdop_types::atmo::Medium::still(343.0));
+        for control in [
+            "not admitted",
+            "locating owner",
+            "occupied exit",
+            "wrong clock",
+            "evidence",
+            "fit",
+        ] {
+            let (mut case, mut candidate) = confirmer_chain_case(0.0, false);
+            match control {
+                "not admitted" => candidate.confirmation_checked = false,
+                "locating owner" => candidate.events[3].role = "pair".into(),
+                "occupied exit" => {
+                    case.events[3].v_gate = [78.0, 85.0];
+                    case.events[3].d_gate = [4800.0, 5300.0];
+                    assert_eq!(confirmer_chain_match(&case, 3, "X").0.flight, "X");
+                }
+                "wrong clock" => {
+                    case.events[3].t_tol = 12.0;
+                    for t in &mut case.tracks.iter_mut().find(|tr| tr.key == "Z").unwrap().t {
+                        *t += 8.0;
+                    }
+                }
+                "fit" => {
+                    // Tighter measured uncertainties keep all three proposed fits inside
+                    // kappa, but their combined fit loss exceeds the added event's gain.
+                    for (ei, flight) in [(2, "X"), (3, "Y")] {
+                        case.events[ei].sigma_hz = 0.18;
+                        candidate.events[ei] = confirmer_chain_match(&case, ei, flight).0;
+                    }
+                }
+                _ => {}
+            }
+            let o = observer(case.obs.0, case.obs.1, &dem);
+            let tix = TimeIndex::with_atmosphere(&case.tracks, &atmo);
+            let inputs = SearchInputs {
+                events: case.events.clone(),
+                tracks: &case.tracks,
+                heard_times: case.events.iter().map(|e| e.t_rec).collect(),
+                coarse_dem: &dem,
+                fine_dem: &dem,
+                atmo: &atmo,
+            };
+            let mut nulls: Vec<_> = case
+                .events
+                .iter()
+                .map(|e| EventNull {
+                    event: e.id.clone(),
+                    gate_nats: 6.0,
+                    ..EventNull::default()
+                })
+                .collect();
+            if control == "evidence" {
+                for null in &mut nulls {
+                    null.gate_nats = 0.0;
+                    null.chi_null = vec![0.02; 30];
+                    null.n_null = 30;
+                    null.chi_null_p05 = 0.02;
+                    null.chi_null_median = 0.02;
+                }
+            }
+            candidate.score = evidence(&mut candidate.events, &nulls, 0);
+            candidate.fit_score = fit_score(&candidate.events, &case.events, case.p.kappa);
+            if control == "evidence" || control == "fit" {
+                let mut complete = complete_confirmer_chain(&case, &candidate);
+                assert!(complete.events[2..].iter().all(|m| m.chi <= case.p.kappa));
+                let score = evidence(&mut complete.events, &nulls, 0);
+                if control == "evidence" {
+                    assert!(score < candidate.score && complete.fit_score > candidate.fit_score);
+                } else {
+                    assert!(score > candidate.score && complete.fit_score < candidate.fit_score);
+                }
+            }
+            if control == "wrong clock" {
+                let used: Vec<_> = candidate
+                    .trk
+                    .iter()
+                    .zip(&candidate.events)
+                    .map(|(&(_, ti), m)| (ti, m.cpa_emission_utc()))
+                    .collect();
+                let mut geometry = ConfirmationGeometry::new(&o, &case.tracks);
+                for require_lock in [false, true] {
+                    let exit = best_confirmer_with_clock_gate(
+                        &mut geometry,
+                        0.0,
+                        &case.events[3],
+                        &tix,
+                        &case.p,
+                        &atmo,
+                        &used,
+                        require_lock,
+                    );
+                    assert_eq!(exit.is_some(), !require_lock);
+                }
+            }
+            let before = serde_json::to_value(&candidate).unwrap();
+            recover_confirmer_collisions(
+                &mut candidate,
+                &case.events,
+                &inputs,
+                &case.p,
+                &nulls,
+                &tix,
+            );
+            assert_eq!(serde_json::to_value(&candidate).unwrap(), before, "{control}");
+        }
+    }
+
+    #[test]
+    fn confirmer_chain_checks_new_return_visits_for_physical_overlap() {
+        let enu = Enu::new(40.8765, -73.5250, 0.0);
+        let o = observer(40.8765, -73.5250, &FlatElevation(0.0));
+        let omega = std::f64::consts::TAU / 20.0;
+        let mut track = straight_track(
+            &enu,
+            [800.0, 0.0, 1000.0 + MIC_HEIGHT_M],
+            [0.0, -200.0 * omega, 0.0],
+            40.0,
+            0.0,
+            140.0,
+            0.5,
+        );
+        for (i, &t) in track.t.iter().enumerate() {
+            let (sin, cos) = (std::f64::consts::PI + omega * (t - 40.0)).sin_cos();
+            track.pos[i] = enu.to_ecef([
+                1000.0 + 200.0 * cos,
+                200.0 * sin,
+                1000.0 + MIC_HEIGHT_M,
+            ]);
+            track.vel[i] = enu.vec_to_ecef([-200.0 * omega * sin, 200.0 * omega * cos, 0.0]);
+        }
+        let visits: Vec<_> = [40.0, 60.0, 80.0, 100.0]
+            .into_iter()
+            .map(|t| {
+                let cpa = track.cpa_nearest_time(o.x, t, 1.0).unwrap();
+                assert!(cpa.interior && (cpa.t_e - t).abs() < 0.1);
+                cpa.t_e
+            })
+            .collect();
+        assert!(same_used_pass(&track, o.x, visits[1], visits[0]));
+        assert!(!same_used_pass(&track, o.x, visits[1], visits[3]));
+        assert!(same_used_pass(&track, o.x, visits[2], visits[3]));
+        assert!(!same_used_pass(&track, o.x, visits[2], visits[0]));
+        let tracks = [track.clone(), track];
+        assert!(distinct_physical_passes(
+            &tracks,
+            &o,
+            &[(0, visits[0]), (0, visits[3])]
+        ));
+        assert!(!distinct_physical_passes(
+            &tracks,
+            &o,
+            &[(0, visits[1]), (0, visits[2])]
+        ));
+        assert!(distinct_physical_passes(
+            &tracks,
+            &o,
+            &[(0, visits[1]), (1, visits[2])]
+        ));
     }
 
     #[test]

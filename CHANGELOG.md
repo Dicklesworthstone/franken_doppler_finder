@@ -19,6 +19,31 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+### Recover aircraft through two competing flight assignments
+
+After the existing one-pass swaps reach their fixed point, confirmation can recover an
+unmatched event through a chain that moves at most two optional owners and ends at an
+unused physical pass. Every moved match must independently pass the existing physical
+and clock gates. Locating matches, observer, recording clock and confirmation admission
+stay fixed, and the complete proposal must preserve both fit score and calibrated evidence,
+including unheard-pass costs. Rejected proposals leave the candidate unchanged.
+
+Qualified occupied choices and each owner's best unused exit are reused within a fixed
+candidate state, avoiding a full catalogue scan per chain. A successful chain adds one
+already measured event, then ordinary recovery resumes. This is bounded assignment
+recovery; it does not claim a globally optimal match or measured field improvement.
+
+Three physical regressions cover complete confirmation integration, independently qualified
+chain assignments, relative and Unix clocks, catalogue order, fixed points and refined-assignment
+bookkeeping. Admission, locating-owner, occupied-exit, wrong-clock and separate fit/evidence
+controls preserve the original candidate. A periodic-track regression checks newly assigned
+visits for physical overlap even when their old owners were distinct.
+
+Independent source review, exact baseline reconstruction, added-whitespace checks and
+supplementary retarded-time arithmetic checks completed. Native Rust parsing, formatting,
+compilation, tests, Clippy, release selftest and reference/field replays remain unrun: the
+required RCH runner was absent and the executor disconnected before this change was applied.
+
 ### Recover aircraft ridges obscured by a louder tracing seed
 
 Model-free measurement previously merged its first, strongest and last observed seed
