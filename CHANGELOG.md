@@ -19,6 +19,26 @@ at that commit, not per-change commits.
 
 ## Unreleased
 
+### Recover aircraft ridges obscured by a louder tracing seed
+
+Model-free measurement previously merged its first, strongest and last observed seed
+traces by per-frame SNR before fitting. A stronger unrelated tone could overwrite a
+usable aircraft ridge in that union. For an initial guide too short to fit, an accepted
+merged recovery still keeps priority; otherwise the same deduplicated seeds are tried
+separately, in their original order,
+at most three times. The spectrum is shared, all fitting and quality gates remain in
+force, and a failed fallback preserves the original result. The existing partial or
+one-sided admission, free-reseed switch and continuous CPA support requirements remain.
+Fitted one-sided guides retain their established reseeding path without individual retries.
+
+Two regressions use an independent retarded-time spectral scene and the actual Rust
+tracer and fitter. They cover recovery, complete accepted-result preservation, hum,
+noise, missing central support and the bounded fit count. An independent Python scalar
+tracing and SciPy fitting probe demonstrated the lost-ridge mechanism before the executor
+disconnected. Source review found no blocker. Native Rust tests, Clippy, release selftest
+and reference/field replays remain unrun: RCH was unavailable and the workspace then went
+offline. This is spectral recovery work, with no new PCM, field-accuracy or timing claim.
+
 ### Recover an unused primary after a sibling supplies its family's event
 
 If survey refinement loses a primary's ridge and an accepted sibling supplies the family

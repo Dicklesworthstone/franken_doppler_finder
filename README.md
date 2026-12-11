@@ -2623,7 +2623,14 @@ Design notes:
   and its retained observations cover less than 8 s on either side, the ridge is followed by its own slope from that trace's
   first, strongest and last points, inside the event's analysis window. The free trace is fitted, and the guided
   rounds start again from that fit if it is plausible. The second attempt replaces the first only if every gate
-  accepts it; `reseeded` in `events.json` marks it. Side coverage uses the continuous stretch of the fitter's
+  accepts it; `reseeded` in `events.json` marks it. If the initial guide was too short to
+  fit and its merged free trace fails, the same first, strongest and last observed seeds
+  can be traced and fitted separately, in their original order, at most three times.
+  This can recover an aircraft ridge overwritten by a louder unrelated tone in the merged
+  trace. An accepted merged recovery keeps priority; every existing quality and continuous-support
+  gate still applies, and failed alternatives leave the original result unchanged. Fitted
+  one-sided guides retain their existing recovery path. No additional event or detection is admitted.
+  Side coverage uses the continuous stretch of the fitter's
   retained timestamps through the fitted closest approach. Discarded frequency outliers or retained points
   beyond a gap longer than three seconds cannot create apparent side support or block this retry.
   A recovery starting from fewer than 20 points must also retain a continuous ridge through its fitted

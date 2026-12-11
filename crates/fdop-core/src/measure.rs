@@ -1053,10 +1053,15 @@ fn raw_calibrated_rounds(
 /// the ridge without the model, by its own local slope ([`ridge_trace`]), inside the analysis
 /// window, and fits what it finds; guided rounds then start from that fit. A steady tone, a
 /// rising one or noise gives a fit the gates refuse again, and the first rounds stand.
+/// A louder unrelated seed can overwrite a real pass in the merged free trace. Preserve that
+/// established recovery whenever it qualifies; otherwise try its same observed seeds separately,
+/// at most three times, with the caller's unchanged final acceptance test.
 fn reseeded_rounds(
     fr: &Frames,
     trace: &Trace,
     p: &MeasureParams,
+    recover_individual: bool,
+    accepted: impl Fn(&Guided) -> bool,
     fit_trace: &mut impl FnMut(&[f64], &[f64], f64, Side) -> Result<PreparedFit, String>,
 ) -> Option<Guided> {
     let c = p.c;
@@ -1071,35 +1076,46 @@ fn reseeded_rounds(
     let spec = fr.spec;
     let (a, b) = (spec.frame_index(fr.ta), spec.frame_index(fr.tb) + 1);
     let window = spec.crop(a, b, 0, spec.nf());
-    let free = ridge_trace(
-        &window,
-        &seeds,
-        &TraceParams {
-            min_snr: p.min_snr,
-            min_z: p.min_z,
-            integ_s: FREE_INTEG_S,
-            ..Default::default()
-        },
-    );
-    if free.len() < MIN_GUIDED_POINTS {
-        return None;
+    let tp = TraceParams {
+        min_snr: p.min_snr,
+        min_z: p.min_z,
+        integ_s: FREE_INTEG_S,
+        ..Default::default()
+    };
+    let mut attempt = |seeds: &[(f64, f64)]| {
+        let free = ridge_trace(&window, seeds, &tp);
+        if free.len() < MIN_GUIDED_POINTS {
+            return None;
+        }
+        let b = fit_trace(&free.t, &free.f, c, Side::Both).ok()?.best();
+        let plausible = b.f0.is_finite()
+            && b.t0r.is_finite()
+            && (15.0..=0.8 * c).contains(&b.v)
+            && (60.0..=25_000.0).contains(&b.d);
+        plausible.then(|| {
+            guided_rounds(
+                fr,
+                (b.f0, b.v, b.d, b.t0r),
+                (0.04 * b.f0).clamp(3.0, 12.0),
+                peak_received_chirp(b.f0, b.v, b.d, c),
+                p,
+                None,
+                fit_trace,
+            )
+        })
+    };
+    let original = attempt(&seeds);
+    if !recover_individual || seeds.len() <= 1 || original.as_ref().is_some_and(&accepted) {
+        return original;
     }
-    let b = fit_trace(&free.t, &free.f, c, Side::Both).ok()?.best();
-    let plausible = b.f0.is_finite()
-        && b.t0r.is_finite()
-        && (15.0..=0.8 * c).contains(&b.v)
-        && (60.0..=25_000.0).contains(&b.d);
-    plausible.then(|| {
-        guided_rounds(
-            fr,
-            (b.f0, b.v, b.d, b.t0r),
-            (0.04 * b.f0).clamp(3.0, 12.0),
-            peak_received_chirp(b.f0, b.v, b.d, c),
-            p,
-            None,
-            fit_trace,
-        )
-    })
+    for seed in &seeds {
+        if let Some(candidate) = attempt(std::slice::from_ref(seed))
+            && accepted(&candidate)
+        {
+            return Some(candidate);
+        }
+    }
+    original
 }
 
 /// Restore spectral support once for a steep fast fit whose only refusal is side or drop coverage.
@@ -1406,10 +1422,13 @@ fn measure_with_recovery(
         })
     };
     let mut chosen = first;
+    let accepts_reseed = |second: &Guided| {
+        passes(second, det.t0r, span, p) && (!partial || supports_cpa(second))
+    };
     if refused
-        && let Some(second) = reseeded_rounds(&frames, &chosen.trace, p, &mut fit_trace)
-        && passes(&second, det.t0r, span, p)
-        && (!partial || supports_cpa(&second))
+        && let Some(second) =
+            reseeded_rounds(&frames, &chosen.trace, p, partial, &accepts_reseed, &mut fit_trace)
+        && accepts_reseed(&second)
     {
         chosen = second;
         quality.reseeded = true;
@@ -5403,6 +5422,264 @@ mod tests {
 
     /// `dur` s at 4 kHz: uniform noise of amplitude 0.3 and, unless `pass` is None, the tone of a
     /// constant-velocity pass (f0, v, d) heard at its CPA at `t0r`, or a steady tone at `steady`.
+    /// Independent light-time trajectory rendered as spectral evidence, not PCM.
+    /// The unrelated ridge is louder but outside the aircraft's received band.
+    fn separate_seed_scene(kind: &str) -> (Spec, Trace, Vec<f64>) {
+        let t: Vec<_> = (0..=1200).map(|i| i as f64 * 0.1).collect();
+        let f: Vec<_> = (0..=640).map(|i| 40.0 + i as f64 * 0.25).collect();
+        let truth: Vec<_> = t
+            .iter()
+            .map(|&heard| {
+                let (c, v, d) = (343.0_f64, 100.0_f64, 2000.0_f64);
+                let relative = heard - (60.0 - d / c);
+                let (mut lo, mut hi) = (-10_000.0, relative);
+                for _ in 0..60 {
+                    let emitted = 0.5 * (lo + hi);
+                    if emitted + d.hypot(v * emitted) / c < relative {
+                        lo = emitted;
+                    } else {
+                        hi = emitted;
+                    }
+                }
+                let emitted = 0.5 * (lo + hi);
+                100.0 * c / (c + v * v * emitted / d.hypot(v * emitted))
+            })
+            .collect();
+        let db = f
+            .iter()
+            .flat_map(|&frequency| {
+                t.iter().zip(&truth).map(move |(&time, &ridge)| {
+                    let moving = kind != "hum"
+                        && kind != "noise"
+                        && !(kind == "gap" && (55.0..=65.0).contains(&time));
+                    let hum = kind != "pass" && kind != "noise";
+                    let signal = if moving {
+                        12.0 * (-0.5 * ((frequency - ridge) / 0.5).powi(2)).exp()
+                    } else {
+                        0.0
+                    };
+                    let interference = if hum {
+                        30.0 * (-0.5 * ((frequency - 160.0) / 0.5).powi(2)).exp()
+                    } else {
+                        0.0
+                    };
+                    (signal + interference
+                        + 0.2 * (std::f64::consts::PI * frequency).cos() * (0.17 * time).cos())
+                        as f32
+                })
+            })
+            .collect();
+        let observations = Trace {
+            t: vec![40.0, 50.0, 80.0],
+            f: match kind {
+                "hum" => vec![160.0; 3],
+                "pass" => vec![truth[400], truth[500], truth[800]],
+                _ => vec![truth[400], 160.0, truth[800]],
+            },
+            snr: if kind == "pass" {
+                vec![12.0; 3]
+            } else {
+                vec![12.0, 30.0, 12.0]
+            },
+        };
+        (
+            Spec {
+                t,
+                f,
+                db,
+                meta: crate::spectro::SpecMeta {
+                    sr: 4000,
+                    win_s: 1.0,
+                    hop_s: 0.1,
+                    nfft: 16_000,
+                    df: 0.25,
+                    fmin: 40.0,
+                    fmax: 200.0,
+                    norm: "independent physical ridge with separate interference".into(),
+                },
+            },
+            observations,
+            truth,
+        )
+    }
+
+    fn accepts_partial_seed_recovery(g: &Guided, p: &MeasureParams) -> bool {
+        passes(g, 60.0, 80.0, p)
+            && g.prepared.as_ref().is_some_and(|fit| {
+                contiguous_side_support(fit.inlier_times(), fit.best().t0r)
+                    .complete(p.min_side_s)
+            })
+    }
+
+    fn separate_seed_attempt(
+        spec: &Spec,
+        observations: &Trace,
+        recover_individual: bool,
+    ) -> (Option<Guided>, usize) {
+        let p = MeasureParams::default();
+        let background = vec![0.0; spec.nf()];
+        // This fixture exercises the real spectral tracer and fitter. No PCM is
+        // claimed: these gentle fits need no supplementary short-window transform.
+        let frames = Frames {
+            x: &[],
+            sr: 4000,
+            s0: 0,
+            s1: 0,
+            ca: 0.0,
+            fmin: 40.0,
+            fmax: 200.0,
+            spec,
+            background: &background,
+            raw_only: false,
+            recover_main: false,
+            ta: 0.0,
+            tb: 120.0,
+        };
+        let mut fits = 0;
+        let result = reseeded_rounds(
+            &frames,
+            observations,
+            &p,
+            recover_individual,
+            |g| accepts_partial_seed_recovery(g, &p),
+            &mut |t, f, c, side| {
+                fits += 1;
+                prepare_constant_velocity(t, f, c, side)
+            },
+        );
+        (result, fits)
+    }
+
+    fn serialized_seed_recovery(result: Option<Guided>) -> serde_json::Value {
+        result.map_or(serde_json::Value::Null, |g| {
+            let Guided {
+                trace,
+                prepared,
+                reasons,
+                band,
+                raw_calibration_window_s,
+            } = g;
+            serde_json::json!({
+                "trace": trace,
+                "fit": prepared.map(PreparedFit::complete),
+                "reasons": reasons,
+                "band": band,
+                "raw_calibration_window_s": raw_calibration_window_s,
+            })
+        })
+    }
+
+    #[test]
+    fn separate_observed_seeds_recover_a_pass_hidden_by_the_merged_trace() {
+        let (spec, observations, truth) = separate_seed_scene("mixed");
+        let p = MeasureParams::default();
+        assert!(observations.len() < MIN_GUIDED_POINTS);
+        let seeds: Vec<_> = observations
+            .t
+            .iter()
+            .copied()
+            .zip(observations.f.iter().copied())
+            .collect();
+        let tp = TraceParams {
+            integ_s: FREE_INTEG_S,
+            ..Default::default()
+        };
+        let merged = ridge_trace(&spec, &seeds, &tp);
+        let isolated = ridge_trace(&spec, &seeds[..1], &tp);
+        let physical_rms = |trace: &Trace| {
+            (trace
+                .t
+                .iter()
+                .zip(&trace.f)
+                .map(|(&time, &frequency)| {
+                    (frequency - truth[spec.frame_index(time)]).powi(2)
+                })
+                .sum::<f64>()
+                / trace.len() as f64)
+                .sqrt()
+        };
+        assert!(merged.len() >= p.min_points);
+        assert!(isolated.len() >= p.min_points);
+        assert!(
+            physical_rms(&merged) > 20.0,
+            "the merged trace must actually lose the aircraft ridge"
+        );
+        assert!(
+            physical_rms(&isolated) < 0.5,
+            "the individual seed must follow observed physical motion"
+        );
+
+        let (original, original_fits) = separate_seed_attempt(&spec, &observations, false);
+        assert!(
+            !original
+                .as_ref()
+                .is_some_and(|g| accepts_partial_seed_recovery(g, &p))
+        );
+        let (recovered, recovered_fits) = separate_seed_attempt(&spec, &observations, true);
+        let recovered = recovered.expect("an observed seed must recover the complete pass");
+        assert!(
+            accepts_partial_seed_recovery(&recovered, &p),
+            "{:?}",
+            recovered.reasons
+        );
+        assert!(physical_rms(&recovered.trace) < 0.5);
+        let best = recovered.prepared.as_ref().unwrap().best();
+        assert!((best.f0 - 100.0).abs() <= 0.5, "{best:?}");
+        assert!((best.v - 100.0).abs() <= 3.0, "{best:?}");
+        assert!((best.d - 2000.0).abs() <= 100.0, "{best:?}");
+        assert!((best.t0r - 60.0).abs() <= 0.5, "{best:?}");
+        assert!(recovered_fits > original_fits);
+        assert!(recovered_fits <= original_fits + 3 * (1 + p.rounds));
+    }
+
+    #[test]
+    fn individual_seed_recovery_preserves_accepted_results_and_failed_controls() {
+        let p = MeasureParams::default();
+        for kind in ["pass", "hum", "noise", "gap"] {
+            let (spec, observations, _) = separate_seed_scene(kind);
+            let (original, original_fits) = separate_seed_attempt(&spec, &observations, false);
+            let (attempted, attempted_fits) = separate_seed_attempt(&spec, &observations, true);
+            if kind == "pass" {
+                assert!(
+                    original
+                        .as_ref()
+                        .is_some_and(|g| accepts_partial_seed_recovery(g, &p))
+                );
+                assert_eq!(
+                    attempted_fits, original_fits,
+                    "an accepted merged recovery must not start another fit"
+                );
+            } else {
+                assert!(
+                    !original
+                        .as_ref()
+                        .is_some_and(|g| accepts_partial_seed_recovery(g, &p)),
+                    "{kind}"
+                );
+                assert!(
+                    !attempted
+                        .as_ref()
+                        .is_some_and(|g| accepts_partial_seed_recovery(g, &p)),
+                    "{kind}"
+                );
+                if kind == "noise" {
+                    assert_eq!(original_fits, 0);
+                    assert_eq!(attempted_fits, 0);
+                }
+            }
+            assert!(
+                attempted_fits <= original_fits + 3 * (1 + p.rounds),
+                "{kind}"
+            );
+            // Include the complete actual fit diagnostics, not just its best parameters.
+            assert_eq!(
+                serialized_seed_recovery(original),
+                serialized_seed_recovery(attempted),
+                "{kind}"
+            );
+        }
+    }
+
     fn wrong_shape_audio(
         pass: Option<(f64, f64, f64)>,
         steady: Option<f64>,
