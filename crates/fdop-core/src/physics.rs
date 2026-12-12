@@ -11,7 +11,15 @@
 pub fn retarded_tau(t_r: f64, t0e: f64, v: f64, d: f64, c: f64) -> f64 {
     let u = t_r - t0e;
     let (c2, v2) = (c * c, v * v);
-    (c2 * u - (c2 * v2 * u * u + d * d * (c2 - v2)).sqrt()) / (c2 - v2)
+    let q = (c2 * v2 * u * u + d * d * (c2 - v2)).sqrt();
+    if u > 0.0 {
+        // Rationalize the positive-time root. Direct subtraction of c²u - q
+        // loses all useful digits far after CPA (and near the zero crossing
+        // u = d/c). Factoring the numerator preserves precision at CPA.
+        ((c * u - d) * (c * u + d)) / (c2 * u + q)
+    } else {
+        (c2 * u - q) / (c2 - v2)
+    }
 }
 
 /// Range and radial velocity at emission offset tau.
@@ -105,6 +113,27 @@ mod tests {
             let tau = retarded_tau(t_r, t0e, v, d, C);
             let r = (d * d + v * v * tau * tau).sqrt();
             assert!((t0e + tau + r / C - t_r).abs() < 1e-9, "t_r={t_r}");
+        }
+    }
+
+    #[test]
+    fn retarded_time_is_stable_near_and_far_after_received_cpa() {
+        // The arrival time at emission CPA is d/c. The physical root is
+        // exactly zero there, even when d/c is not representable in binary.
+        for (v, d) in [(0.0, 2500.0), (80.0, 2500.0), (250.0, 25.0)] {
+            let heard_cpa = d / C;
+            let tau = retarded_tau(heard_cpa, 0.0, v, d, C);
+            assert!(tau.abs() < 1e-12 * heard_cpa, "v={v} d={d} tau={tau}");
+            for scale in [1.0 + 1e-12, 2.0, 100.0, 1e8] {
+                let tr = heard_cpa * scale;
+                let te = retarded_tau(tr, 0.0, v, d, C);
+                let reconstructed = te + (d.hypot(v * te)) / C;
+                assert!(
+                    (reconstructed - tr).abs() <= 5e-13 * tr,
+                    "v={v} d={d} scale={scale} te={te} reconstructed={reconstructed}"
+                );
+                assert!(te >= 0.0, "emission after heard CPA must follow CPA");
+            }
         }
     }
 
