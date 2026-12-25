@@ -36,6 +36,12 @@ finding the faint curves in a spectrogram to naming the town.
 > (2026-11-02). colsto released no code; `fdop` is an independent re-implementation from the video. It is not
 > affiliated with colsto, adsb.lol or any data provider named here.
 
+### Companion skill
+
+The [Doppler geolocation skill](https://jeffreys-skills.md/skills/doppler-sounds-for-geolocation?utm_source=github&utm_campaign=franken_doppler_finder) on Jeffrey's Skills.md teaches Claude Code, Codex and other coding
+agents to run `fdop` on a recording and to check your own footage for location leaks before you publish it.
+It needs a paid subscription; `fdop` works without it.
+
 ---
 
 ## Honest status
